@@ -928,9 +928,10 @@ impl AsyncRuntimeSessionActor {
                         },
                         Err(error) => (Err(error), None),
                     };
-                    let policy = history.is_ok().then(|| policy_work.observe());
-                    let receipt =
-                        claim.commit(policy.as_ref().is_some_and(|policy| policy.admits_prompt()));
+                    // Trust contraction is independent of a successful history
+                    // or context read. A refusal can carry policy evidence.
+                    let policy = policy_work.observe();
+                    let receipt = claim.commit(history.is_ok() && policy.admits_prompt());
                     let elapsed_ms =
                         u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                     #[cfg(test)]
@@ -943,7 +944,7 @@ impl AsyncRuntimeSessionActor {
                 .await;
                 let (history, worker_elapsed_ms) = match prepared {
                     Ok((history, policy, context_inputs, receipt, elapsed_ms)) => {
-                        dispatch.policy_observation = policy;
+                        dispatch.policy_observation = Some(policy);
                         dispatch.context_inputs = context_inputs;
                         dispatch.worker_receipt = receipt;
                         (history, Some(elapsed_ms))

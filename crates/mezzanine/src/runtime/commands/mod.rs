@@ -2530,7 +2530,14 @@ impl RuntimeSessionService {
         }
         // A new unchecked candidate can arrive without changing the pane's
         // transcript count. Recheck live history custody before admission.
-        let history = match history.and_then(|history| {
+        let history = match (|| {
+            // A failed physical worker cannot report policy. Preserve its
+            // original diagnostic rather than manufacturing an observation.
+            let history = if dispatch.policy_observation.is_none() {
+                Ok(history?)
+            } else {
+                history
+            };
             if !self
                 .agent
                 .consume_prompt_worker_decision(&dispatch.pane_id, dispatch.worker_receipt.as_ref())
@@ -2564,6 +2571,7 @@ impl RuntimeSessionService {
                 })?,
                 dispatch.config_generation,
             )?;
+            let history = history?;
             if dispatch
                 .worker_receipt
                 .as_ref()
@@ -2582,7 +2590,7 @@ impl RuntimeSessionService {
                 }
             };
             Ok((history, context_inputs))
-        }) {
+        })() {
             Ok(history) => history,
             Err(error) => {
                 self.settle_deferred_history_receipts(dispatch);

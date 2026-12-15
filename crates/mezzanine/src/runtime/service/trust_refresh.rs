@@ -12,6 +12,7 @@ use super::{
 use crate::security::project::{
     ProjectTrustProvenance, ProjectTrustSnapshot, resolve_project_trust_provenance,
 };
+use std::{collections::BTreeMap, path::PathBuf};
 
 /// Reads one persisted trust image without access to live runtime state.
 pub(super) fn observe_project_trust(path: Option<&Path>) -> Result<Option<ProjectTrustSnapshot>> {
@@ -33,7 +34,7 @@ impl RuntimeSessionService {
     /// update the retained revision without invalidating runtime caches.
     pub(crate) fn refresh_project_trust_store_from_disk_if_changed(&mut self) -> Result<bool> {
         let observation = observe_project_trust(self.integration.project_trust_database_path());
-        self.apply_observed_project_trust(observation)
+        self.apply_observed_project_trust(observation, None)
     }
 
     /// Applies an observation from the current trust owner without reading the
@@ -41,6 +42,7 @@ impl RuntimeSessionService {
     pub(super) fn apply_observed_project_trust(
         &mut self,
         observation: Result<Option<ProjectTrustSnapshot>>,
+        layer_trust: Option<&BTreeMap<PathBuf, bool>>,
     ) -> Result<bool> {
         let snapshot = match observation {
             Ok(Some(snapshot)) => snapshot,
@@ -57,16 +59,16 @@ impl RuntimeSessionService {
             self.retry_pending_project_trust_config()?;
             return Ok(false);
         }
-        self.install_project_trust_snapshot(snapshot, "external_project_trust_refresh")
+        let changed_layers =
+            self.reconcile_project_trust_snapshot_with_layers(snapshot, layer_trust)?;
+        self.finish_project_trust_refresh(changed_layers, "external_project_trust_refresh")
     }
 
-    /// Installs one persisted snapshot and reconciles all trust-derived state.
-    pub(crate) fn install_project_trust_snapshot(
+    fn finish_project_trust_refresh(
         &mut self,
-        snapshot: ProjectTrustSnapshot,
+        changed_layers: Option<Vec<String>>,
         event_source: &str,
     ) -> Result<bool> {
-        let changed_layers = self.reconcile_project_trust_snapshot(snapshot)?;
         self.retry_pending_project_trust_config()?;
         let Some(changed_layers) = changed_layers else {
             return Ok(false);
@@ -103,6 +105,14 @@ impl RuntimeSessionService {
         &mut self,
         snapshot: ProjectTrustSnapshot,
     ) -> Result<Option<Vec<String>>> {
+        self.reconcile_project_trust_snapshot_with_layers(snapshot, None)
+    }
+
+    fn reconcile_project_trust_snapshot_with_layers(
+        &mut self,
+        snapshot: ProjectTrustSnapshot,
+        layer_trust: Option<&BTreeMap<PathBuf, bool>>,
+    ) -> Result<Option<Vec<String>>> {
         let semantic_change = self
             .integration
             .project_trust_store()
@@ -135,7 +145,12 @@ impl RuntimeSessionService {
         self.integration
             .set_project_trust_revision(Some(snapshot.revision));
         self.integration.clear_project_trust_root_announcements();
-        let changed_layers = self.reconcile_project_overlay_trust();
+        let changed_layers = match layer_trust {
+            Some(trust) => {
+                self.apply_project_overlay_trust(|path| trust.get(path).copied().unwrap_or(false))
+            }
+            None => self.reconcile_project_overlay_trust(),
+        };
         self.session.advance_config_generation();
 
         for root in revoked_roots {
@@ -157,7 +172,7 @@ impl RuntimeSessionService {
             .set_project_trust_store(Some(ProjectTrustStore::default()));
         self.integration.set_project_trust_revision(None);
         self.integration.clear_project_trust_root_announcements();
-        let changed_layers = self.reconcile_project_overlay_trust();
+        let changed_layers = self.apply_project_overlay_trust(|_| false);
         if had_state || !changed_layers.is_empty() {
             self.session.advance_config_generation();
             let _ = self.apply_project_trust_config();
@@ -173,6 +188,19 @@ impl RuntimeSessionService {
     /// its own.
     pub(crate) fn reconcile_project_overlay_trust(&mut self) -> Vec<String> {
         let store = self.integration.project_trust_store().cloned();
+        self.apply_project_overlay_trust(|path| {
+            path.parent().is_some_and(|directory| {
+                store.as_ref().is_some_and(|store| {
+                    matches!(
+                        resolve_project_trust_provenance(store, directory),
+                        ProjectTrustProvenance::TrustedRoot(_)
+                    )
+                })
+            })
+        })
+    }
+
+    fn apply_project_overlay_trust(&mut self, trusted: impl Fn(&Path) -> bool) -> Vec<String> {
         let mut changed = Vec::new();
         for layer in self.integration.config_layers_mut() {
             if layer.scope != ConfigScope::ProjectOverlay {
@@ -181,14 +209,7 @@ impl RuntimeSessionService {
             let Some(path) = layer.path.as_ref() else {
                 continue;
             };
-            let trusted = path.parent().is_some_and(|directory| {
-                store.as_ref().is_some_and(|store| {
-                    matches!(
-                        resolve_project_trust_provenance(store, directory),
-                        ProjectTrustProvenance::TrustedRoot(_)
-                    )
-                })
-            });
+            let trusted = trusted(path);
             if layer.trusted != trusted {
                 layer.trusted = trusted;
                 changed.push(layer.name.clone());

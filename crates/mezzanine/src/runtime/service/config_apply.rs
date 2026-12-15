@@ -230,10 +230,40 @@ pub(crate) struct RuntimePromptHistoryPolicyWork {
 pub(crate) struct RuntimePromptHistoryPolicyObservation {
     source: RuntimePromptOverlayWork,
     trust: Result<Option<crate::security::project::ProjectTrustSnapshot>>,
+    layer_trust: BTreeMap<PathBuf, bool>,
     overlays: Result<()>,
 }
 
 impl RuntimePromptHistoryPolicyObservation {
+    fn new(
+        source: RuntimePromptOverlayWork,
+        trust: Result<Option<crate::security::project::ProjectTrustSnapshot>>,
+        overlays: Result<()>,
+    ) -> Self {
+        // Reconcile only the captured installed image, not an unpublished candidate.
+        let layer_trust = match &trust {
+            Ok(Some(snapshot)) if Some(&snapshot.store) != source.trust.as_ref() => source
+                .installed
+                .iter()
+                .filter(|layer| layer.scope == ConfigScope::ProjectOverlay)
+                .filter_map(|layer| layer.path.as_ref())
+                .map(|path| {
+                    (
+                        path.clone(),
+                        project_overlay_is_trusted(Some(&snapshot.store), path),
+                    )
+                })
+                .collect(),
+            _ => BTreeMap::new(),
+        };
+        Self {
+            source,
+            trust,
+            layer_trust,
+            overlays,
+        }
+    }
+
     /// A policy change may be reconciled, but cannot admit the original prompt.
     pub(crate) fn admits_prompt(&self) -> bool {
         self.overlays.is_ok()
@@ -267,11 +297,7 @@ impl RuntimePromptHistoryPolicyWork {
             }
             Ok(())
         })();
-        RuntimePromptHistoryPolicyObservation {
-            source: self.overlay,
-            trust,
-            overlays,
-        }
+        RuntimePromptHistoryPolicyObservation::new(self.overlay, trust, overlays)
     }
 }
 
@@ -355,11 +381,11 @@ impl RuntimePreparedPromptOverlay {
                 });
             self.pending_trust = collect_pending_overlay_trust(layers, self.source.trust.as_ref());
         }
-        self.observation = Some(RuntimePromptHistoryPolicyObservation {
-            source: self.source.clone(),
+        self.observation = Some(RuntimePromptHistoryPolicyObservation::new(
+            self.source.clone(),
             trust,
             overlays,
-        });
+        ));
         self
     }
 }
@@ -743,7 +769,7 @@ impl RuntimeSessionService {
         {
             return Err(MezError::conflict("prompt history policy source changed"));
         }
-        self.apply_observed_project_trust(observation.trust)?;
+        self.apply_observed_project_trust(observation.trust, Some(&observation.layer_trust))?;
         if self.session.config_generation != generation {
             return Err(MezError::conflict(
                 "project trust changed during prompt history preparation",
@@ -786,7 +812,7 @@ impl RuntimeSessionService {
         let observation = prepared.observation.take().ok_or_else(|| {
             MezError::invalid_state("prompt overlay policy observation is missing")
         })?;
-        self.apply_observed_project_trust(observation.trust)?;
+        self.apply_observed_project_trust(observation.trust, Some(&observation.layer_trust))?;
         let candidate = prepared.prepared?;
         if self.session.config_generation != prepared.source.generation {
             return Err(MezError::conflict("prompt overlay preparation is stale"));

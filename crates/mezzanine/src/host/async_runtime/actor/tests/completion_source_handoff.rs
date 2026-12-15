@@ -503,12 +503,14 @@ async fn prompt_history_worker_is_fenced_across_source_replacement() {
         Store,
         AttachStore,
         Policy,
+        Objective,
     }
     for (change, commit_first) in [
         Change::Detach,
         Change::Store,
         Change::AttachStore,
         Change::Policy,
+        Change::Objective,
     ]
     .into_iter()
     .flat_map(|change| [(change, false), (change, true)])
@@ -564,6 +566,13 @@ async fn prompt_history_worker_is_fenced_across_source_replacement() {
             Change::Store | Change::AttachStore => actor.service.set_agent_transcript_store(
                 crate::storage::transcript::AgentTranscriptStore::new(root.0.join("replacement")),
             ),
+            Change::Objective => {
+                let reply = actor
+                    .service
+                    .execute_agent_shell_control_command(&primary, "/objective Preserve the latest objective")
+                    .unwrap();
+                assert!(reply.contains("source=user"), "{reply}");
+            }
             Change::Policy => {
                 actor
                     .service
