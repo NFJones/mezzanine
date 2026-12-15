@@ -1188,7 +1188,11 @@ context_window_tokens = 128000
         release.notify_one();
         (outcome, handle.shutdown().await)
     };
-    let ((outcome, shutdown), mut exit) = tokio::join!(client, actor.run());
+    // Poll the large client and actor futures indirectly rather than embedding
+    // both in the join future and each caller's debug test frame.
+    let client = Box::pin(client);
+    let actor = Box::pin(async move { Box::new(actor.run().await) });
+    let ((outcome, shutdown), mut exit) = tokio::join!(client, actor);
     let retirement = exit.service.terminate_all_pane_processes();
     let joined = tokio::time::timeout(Duration::from_secs(5), workers.join())
         .await
