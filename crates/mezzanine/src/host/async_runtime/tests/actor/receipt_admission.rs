@@ -382,6 +382,8 @@ async fn assert_live_receipt_identity_with_sibling(
     let path = store
         .transcript_path(&original_row.conversation_id)
         .unwrap();
+    let placement =
+        std::path::PathBuf::from(&original_row.conversation_id).join("row-origins.sqlite3");
     let service = RuntimeSessionService::for_agent_presentation_projection(
         SessionFixture::new().build(),
         root.join("unused.sock"),
@@ -459,6 +461,11 @@ async fn assert_live_receipt_identity_with_sibling(
         .await
         .unwrap();
         if queue_sibling {
+            assert!(
+                root.join(&sibling.conversation_id)
+                    .join("row-origins.sqlite3")
+                    .is_file()
+            );
             assert_eq!(store.inspect(&sibling.conversation_id).unwrap(), [sibling]);
             assert!(
                 !handle
@@ -490,6 +497,7 @@ async fn assert_live_receipt_identity_with_sibling(
     }
     assert!(retained);
     assert!(!path.exists());
+    assert!(!root.join(&placement).try_exists().unwrap());
     assert_eq!(std::fs::read(original).unwrap(), bytes);
     if matches!(change, ReceiptIdentityChange::MissingJournal) {
         assert!(!journal.try_exists().unwrap());
@@ -497,6 +505,13 @@ async fn assert_live_receipt_identity_with_sibling(
         assert_eq!(std::fs::read(journal).unwrap(), bytes);
     }
     if matches!(change, ReceiptIdentityChange::ReplacedRoot) {
+        assert!(
+            !scratch
+                .join("original-root")
+                .join(&placement)
+                .try_exists()
+                .unwrap()
+        );
         assert!(
             !scratch
                 .join("original-root")
