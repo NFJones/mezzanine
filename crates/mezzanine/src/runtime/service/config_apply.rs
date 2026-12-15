@@ -210,6 +210,7 @@ pub(crate) struct RuntimePromptOverlayWork {
     trust_path: Option<PathBuf>,
     trust_apply_pending: bool,
     auth_store: Option<Arc<crate::security::auth::AuthStore>>,
+    outgoing_catalogs: PromptOutgoingCatalogSource,
 }
 
 /// A worker result whose source must be checked again before submit hooks run.
@@ -219,6 +220,7 @@ pub(crate) struct RuntimePreparedPromptOverlay {
     resolved_sources: Vec<PathBuf>,
     pending_trust: BTreeMap<PathBuf, Vec<PathBuf>>,
     observation: Option<RuntimePromptHistoryPolicyObservation>,
+    outgoing_catalogs: Result<PromptOutgoingCatalogObservation>,
 }
 
 /// Immutable policy input for the history worker's final source observation.
@@ -384,6 +386,7 @@ impl RuntimePromptOverlayWork {
             resolved_sources,
             pending_trust: BTreeMap::new(),
             observation: None,
+            outgoing_catalogs: Ok(Default::default()),
         })
     }
 }
@@ -392,6 +395,7 @@ impl RuntimePreparedPromptOverlay {
     /// Parse and fresh policy observation must both permit admission.
     pub(crate) fn admits_prompt(&self) -> bool {
         self.prepared.is_ok()
+            && self.outgoing_catalogs.is_ok()
             && self
                 .observation
                 .as_ref()
@@ -444,6 +448,15 @@ impl RuntimePreparedPromptOverlay {
             overlays,
             self.prepared.as_ref().is_ok_and(Option::is_some),
         ));
+        if self.admits_prompt()
+            && let Ok(Some(candidate)) = &self.prepared
+        {
+            self.outgoing_catalogs = self.source.outgoing_catalogs.observe(
+                &candidate.structured,
+                &self.source.installed,
+                self.source.trust.as_ref(),
+            );
+        }
         self
     }
 }
@@ -483,6 +496,108 @@ struct AgentActionCatalogFreezeRecord {
     conversation_id: String,
     previous_live_catalog: Option<mez_agent::AllowedActionSet>,
     previous_durable_catalog: Option<mez_agent::AllowedActionSet>,
+}
+
+/// Owned inputs for reading the previous sidecars without holding the actor.
+#[derive(Debug, Clone)]
+struct PromptOutgoingCatalogSource {
+    store: Option<crate::storage::transcript::AgentTranscriptStore>,
+    actions: mez_agent::AllowedActionSet,
+    config_root: Option<PathBuf>,
+    unbound: Vec<(CatalogOwner, Option<PathBuf>)>,
+}
+
+type CatalogOwner = (String, String, [u8; 16]);
+type ObservedCatalogs = BTreeMap<CatalogOwner, ObservedCatalog>;
+
+#[derive(Debug)]
+struct ObservedCatalog {
+    previous: Option<mez_agent::AllowedActionSet>,
+    saved_name: Option<String>,
+    skills_available: bool,
+    cwd: Option<PathBuf>,
+}
+
+#[derive(Debug, Default)]
+enum PromptOutgoingCatalogObservation {
+    #[default]
+    Unchanged,
+    Observed(ObservedCatalogs),
+}
+
+impl PromptOutgoingCatalogSource {
+    fn observe(
+        &self,
+        candidate: &serde_json::Value,
+        installed: &[ConfigLayer],
+        trust: Option<&crate::security::project::ProjectTrustStore>,
+    ) -> Result<PromptOutgoingCatalogObservation> {
+        use mez_agent::AllowedAction;
+
+        if preserves_static_action_catalog(&self.actions, candidate)? {
+            return Ok(PromptOutgoingCatalogObservation::Unchanged);
+        }
+        let skill_policy = (self.actions.contains(AllowedAction::RequestSkills)
+            && self.actions.contains(AllowedAction::CallSkill))
+        .then(|| compose_effective_config(installed))
+        .transpose()?
+        .as_ref()
+        .map(crate::config::skill_discovery_policy)
+        .filter(|policy| policy.global != Some(false));
+        self.unbound
+            .iter()
+            .map(|(key, cwd)| {
+                let previous = self
+                    .store
+                    .as_ref()
+                    .map(|store| store.conversation_allowed_actions(&key.1))
+                    .transpose()?
+                    .flatten();
+                let saved_name = self
+                    .store
+                    .as_ref()
+                    .map(|store| store.conversation_primary_display_name(&key.1))
+                    .transpose()?
+                    .flatten();
+                let skills_available = skill_policy.as_ref().is_some_and(|policy| {
+                    let provenance = trust
+                        .zip(cwd.as_deref())
+                        .map(|(trust, cwd)| resolve_project_trust_provenance(trust, cwd));
+                    let project_root = provenance.as_ref().and_then(|value| value.trusted_root());
+                    let catalog = crate::integrations::skills::discover_skill_catalog(
+                        self.config_root.as_deref(),
+                        project_root,
+                    );
+                    !policy.project(&catalog).is_empty()
+                });
+                Ok((
+                    key.clone(),
+                    ObservedCatalog {
+                        previous,
+                        saved_name,
+                        skills_available,
+                        cwd: cwd.clone(),
+                    },
+                ))
+            })
+            .collect::<Result<_>>()
+            .map(PromptOutgoingCatalogObservation::Observed)
+    }
+}
+
+/// Complete equality is known from static actions only when neither
+/// pane-local sizing nor skill discovery can affect the result.
+fn preserves_static_action_catalog(
+    outgoing: &mez_agent::AllowedActionSet,
+    structured: &serde_json::Value,
+) -> Result<bool> {
+    use mez_agent::AllowedAction;
+
+    let incoming = runtime_agent_enabled_actions_from_config(structured)?;
+    Ok(outgoing == &incoming
+        && !outgoing.contains(AllowedAction::SpawnAgent)
+        && !(outgoing.contains(AllowedAction::RequestSkills)
+            && outgoing.contains(AllowedAction::CallSkill)))
 }
 
 impl RuntimeSessionService {
@@ -552,6 +667,13 @@ impl RuntimeSessionService {
     fn freeze_unbound_agent_session_action_catalogs(
         &mut self,
     ) -> Result<Vec<AgentActionCatalogFreezeRecord>> {
+        self.freeze_unbound_agent_session_action_catalogs_with_observation(None)
+    }
+
+    fn freeze_unbound_agent_session_action_catalogs_with_observation(
+        &mut self,
+        observed: Option<&ObservedCatalogs>,
+    ) -> Result<Vec<AgentActionCatalogFreezeRecord>> {
         let sessions = self
             .agent_shell_store()
             .sessions()
@@ -560,28 +682,62 @@ impl RuntimeSessionService {
                 (
                     session.pane_id.clone(),
                     session.session_id.clone(),
-                    session.allowed_actions.clone(),
+                    session.native_message_incarnation.snapshot_identity(),
                 )
             })
             .collect::<Vec<_>>();
         let store = self.persistence.cloned_transcript_store();
-        let mut records = Vec::with_capacity(sessions.len());
-        for (pane_id, conversation_id, previous_live_catalog) in sessions {
-            let previous_durable_catalog = store
-                .as_ref()
-                .map(|store| store.conversation_allowed_actions(&conversation_id))
-                .transpose()?
-                .flatten();
-            if let Err(error) = self.capture_agent_session_allowed_actions_for_pane(&pane_id) {
+        // Qualify every participant before touching the first live catalog.
+        let prepared = sessions
+            .into_iter()
+            .map(|key| {
+                let (previous_durable_catalog, catalog_inputs) = if let Some(observed) = observed {
+                    let catalog = observed.get(&key).ok_or_else(|| {
+                        MezError::conflict(
+                            "unbound action catalog owner changed during preparation",
+                        )
+                    })?;
+                    if self.agent_effective_working_directory(&key.0) != catalog.cwd {
+                        return Err(MezError::conflict(
+                            "unbound action catalog working directory changed during preparation",
+                        ));
+                    }
+                    (
+                        catalog.previous.clone(),
+                        Some((catalog.saved_name.clone(), catalog.skills_available)),
+                    )
+                } else {
+                    (
+                        store
+                            .as_ref()
+                            .map(|store| store.conversation_allowed_actions(&key.1))
+                            .transpose()?
+                            .flatten(),
+                        None,
+                    )
+                };
+                let (pane_id, conversation_id, _) = key;
+                Ok((
+                    AgentActionCatalogFreezeRecord {
+                        pane_id,
+                        conversation_id,
+                        previous_live_catalog: None,
+                        previous_durable_catalog,
+                    },
+                    catalog_inputs,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut records: Vec<_> = Vec::with_capacity(prepared.len());
+        for (record, catalog_inputs) in prepared {
+            if let Err(error) = self.capture_agent_session_allowed_actions_with_observation(
+                &record.pane_id,
+                catalog_inputs,
+            ) {
                 let _ = self.rollback_unbound_agent_session_action_catalog_freeze(&records);
                 return Err(error);
             }
-            records.push(AgentActionCatalogFreezeRecord {
-                pane_id,
-                conversation_id,
-                previous_live_catalog,
-                previous_durable_catalog,
-            });
+            records.push(record);
         }
         if records.is_empty() {
             return Ok(records);
@@ -815,6 +971,26 @@ impl RuntimeSessionService {
                 .map(Path::to_path_buf),
             trust_apply_pending: self.integration.project_trust_config_apply_pending,
             auth_store: self.integration.auth_store_binding().cloned(),
+            outgoing_catalogs: PromptOutgoingCatalogSource {
+                store: self.persistence.cloned_transcript_store(),
+                actions: self.agent_enabled_actions().clone(),
+                config_root: self.integration.config_root().map(Path::to_path_buf),
+                unbound: self
+                    .agent_shell_store()
+                    .sessions()
+                    .filter(|session| session.allowed_actions.is_none())
+                    .map(|session| {
+                        (
+                            (
+                                session.pane_id.clone(),
+                                session.session_id.clone(),
+                                session.native_message_incarnation.snapshot_identity(),
+                            ),
+                            self.agent_effective_working_directory(&session.pane_id),
+                        )
+                    })
+                    .collect(),
+            },
         }
     }
 
@@ -905,14 +1081,28 @@ impl RuntimeSessionService {
             return Err(MezError::conflict("prompt overlay preparation is stale"));
         }
         observation.overlays?;
+        let outgoing_catalogs = prepared.outgoing_catalogs?;
         if !admitted {
             return Err(MezError::conflict("prompt overlay admission was refused"));
         }
         if let Some(config) = candidate {
+            let source = &prepared.source.outgoing_catalogs;
+            let same_store = match (self.persistence.transcript_store(), &source.store) {
+                (Some(live), Some(captured)) => live.shares_handle_identity(captured),
+                (None, None) => true,
+                _ => false,
+            };
+            if !same_store
+                || self.agent_enabled_actions() != &source.actions
+                || self.integration.config_root() != source.config_root.as_deref()
+            {
+                return Err(MezError::conflict("outgoing action catalog source changed"));
+            }
             self.install_project_overlay_with_pending_trust(
                 config,
                 Some(&prepared.pending_trust),
                 Some(&observation.installed_inputs),
+                Some(&outgoing_catalogs),
             )?;
         }
         if let Some(root) = prepared.pending_trust.keys().next() {
@@ -990,7 +1180,7 @@ impl RuntimeSessionService {
         &mut self,
         prepared: PreparedProjectOverlay,
     ) -> Result<usize> {
-        self.install_project_overlay_with_pending_trust(prepared, None, None)
+        self.install_project_overlay_with_pending_trust(prepared, None, None, None)
     }
 
     fn install_project_overlay_with_pending_trust(
@@ -998,15 +1188,16 @@ impl RuntimeSessionService {
         prepared: PreparedProjectOverlay,
         pending_trust: Option<&BTreeMap<PathBuf, Vec<PathBuf>>>,
         installed_inputs: Option<&PreparedPromptConfigInputs>,
+        outgoing_catalogs: Option<&PromptOutgoingCatalogObservation>,
     ) -> Result<usize> {
         // A refused catalog freeze must not leave candidate layers looking
         // installed: a retry with identical bytes would skip applying them.
-        let frozen_catalogs = if installed_inputs.is_some()
-            && self.prompt_overlay_preserves_static_action_catalog(&prepared.structured)?
-        {
-            Vec::new()
-        } else {
-            self.freeze_unbound_agent_session_action_catalogs()?
+        let frozen_catalogs = match outgoing_catalogs {
+            Some(PromptOutgoingCatalogObservation::Unchanged) => Vec::new(),
+            Some(PromptOutgoingCatalogObservation::Observed(catalogs)) => {
+                self.freeze_unbound_agent_session_action_catalogs_with_observation(Some(catalogs))?
+            }
+            None => self.freeze_unbound_agent_session_action_catalogs()?,
         };
         // Applying a new policy can change live state before returning an
         // error. Fence work captured under the old layers before publication.
@@ -1038,23 +1229,6 @@ impl RuntimeSessionService {
         Ok(prepared
             .removal_count
             .unwrap_or_else(|| report.applied_layers.len() + report.skipped_layers.len()))
-    }
-
-    /// The static action set completely determines the catalog only when no
-    /// pane-local sizing or on-disk skill discovery can affect the projection.
-    /// Config-change setting guidance is a build constant in either image.
-    fn prompt_overlay_preserves_static_action_catalog(
-        &self,
-        structured: &serde_json::Value,
-    ) -> Result<bool> {
-        use mez_agent::AllowedAction;
-
-        let outgoing = self.agent_enabled_actions();
-        let incoming = runtime_agent_enabled_actions_from_config(structured)?;
-        Ok(outgoing == &incoming
-            && !outgoing.contains(AllowedAction::SpawnAgent)
-            && !(outgoing.contains(AllowedAction::RequestSkills)
-                && outgoing.contains(AllowedAction::CallSkill)))
     }
 
     /// Reads and validates project overlays against captured configuration and

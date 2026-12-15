@@ -1245,19 +1245,82 @@ fn runtime_prompt_overlay_freezes_only_changed_static_catalog() {
             }])
             .unwrap();
         let outgoing = service.agent_enabled_actions().clone();
+        let store_root = root.join("transcripts");
+        let store = AgentTranscriptStore::new(store_root.clone());
+        service.set_agent_transcript_store(store.clone());
         service
             .agent_shell_store_mut()
             .enter_or_resume("%1")
             .unwrap();
-        let observation = service
-            .capture_prompt_overlay_work("%1")
-            .execute()
+        let conversation = service
+            .agent_shell_store()
+            .get("%1")
             .unwrap()
-            .observe_for_adoption();
+            .session_id
+            .clone();
+        let before = service.config_layers().to_vec();
+        let prepare = |service: &RuntimeSessionService| {
+            service
+                .capture_prompt_overlay_work("%1")
+                .execute()
+                .unwrap()
+                .observe_for_adoption()
+        };
+        if changes_catalog {
+            let stale = prepare(&service);
+            assert!(stale.admits_prompt());
+            let replacement = AgentTranscriptStore::new(store_root);
+            service.set_agent_transcript_store(replacement.clone());
+            let error = service
+                .adopt_prompt_overlay("%1", Ok(stale), true)
+                .unwrap_err();
+            assert!(
+                error.message().contains("catalog source changed"),
+                "{error}"
+            );
+            assert_eq!(service.config_layers(), before);
+            assert!(
+                service
+                    .agent_shell_store()
+                    .get("%1")
+                    .unwrap()
+                    .allowed_actions
+                    .is_none()
+            );
+
+            let refused = prepare(&service);
+            assert!(refused.admits_prompt());
+            replacement.fail_next_agent_session_metadata_write();
+            assert!(
+                service
+                    .adopt_prompt_overlay("%1", Ok(refused), true)
+                    .is_err()
+            );
+            assert_eq!(service.config_layers(), before);
+            assert!(
+                service
+                    .agent_shell_store()
+                    .get("%1")
+                    .unwrap()
+                    .allowed_actions
+                    .is_none()
+            );
+            assert_eq!(
+                replacement
+                    .conversation_allowed_actions(&conversation)
+                    .unwrap(),
+                None
+            );
+        }
+        let observation = prepare(&service);
         assert!(observation.admits_prompt());
         let result = service.adopt_prompt_overlay("%1", Ok(observation), true);
-        fs::remove_dir_all(root).unwrap();
         result.unwrap();
+        assert_eq!(
+            store.conversation_allowed_actions(&conversation).unwrap(),
+            changes_catalog.then(|| outgoing.clone()),
+        );
+        fs::remove_dir_all(root).unwrap();
 
         assert_eq!(service.terminal_history_limit(), 7);
         assert_eq!(
