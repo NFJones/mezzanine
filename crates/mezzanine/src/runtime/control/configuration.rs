@@ -99,7 +99,7 @@ impl RuntimeSessionService {
             let previous_layers = self.integration.config_layers().to_vec();
             let previous_permission_policy = self.permission_policy().clone();
             self.integration.replace_config_layers(layers);
-            let report = match self.apply_prepared_runtime_config(effective, structured, affected) {
+            let report = match self.project_prepared_runtime_config(effective, structured, affected) {
                 Ok(report) => report,
                 Err(error) => {
                     self.integration.replace_config_layers(previous_layers);
@@ -119,6 +119,9 @@ impl RuntimeSessionService {
                 &previous_permission_policy,
                 &request.method,
             )?;
+            if affected.agents {
+                self.release_ready_agent_work_after_config_apply();
+            }
             Ok(result)
         });
         let response = match result {

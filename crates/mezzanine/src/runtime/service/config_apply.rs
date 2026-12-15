@@ -251,12 +251,23 @@ pub(super) struct PreparedPromptConfigInputs {
 }
 
 impl RuntimePromptHistoryPolicyObservation {
-    fn new(
+    fn observe(
         source: RuntimePromptOverlayWork,
-        trust: Result<Option<crate::security::project::ProjectTrustSnapshot>>,
-        overlays: Result<()>,
+        layers: &[ConfigLayer],
+        resolved_sources: Option<&[PathBuf]>,
         install_candidate: bool,
+        mismatch: &'static str,
     ) -> Self {
+        // A candidate install may need to restore the prior runtime image.
+        // Read its external inputs before the final observations on any path
+        // that can admit the prompt. Trust reconciliation below needs extra
+        // reads only on paths that already refuse the original submission.
+        let candidate_inputs = install_candidate.then(|| PreparedPromptConfigInputs {
+            authenticated_providers: read_authenticated_provider_ids(source.auth_store.as_deref()),
+            pending_trust: collect_pending_overlay_trust(&source.installed, source.trust.as_ref()),
+            trust_reapply_catalogs: None,
+        });
+        let trust = super::trust_refresh::observe_project_trust(source.trust_path.as_deref());
         let may_reapply_trust = source.trust_apply_pending
             || match &trust {
                 Ok(Some(snapshot)) => Some(&snapshot.store) != source.trust.as_ref(),
@@ -287,7 +298,7 @@ impl RuntimePromptHistoryPolicyObservation {
             }
             _ => Default::default(),
         };
-        let installed_inputs = if install_candidate || may_reapply_trust {
+        let installed_inputs = if may_reapply_trust {
             let observed_trust = match &trust {
                 Ok(Some(snapshot)) => Some(&snapshot.store),
                 Ok(None) => source.trust.as_ref(),
@@ -331,8 +342,24 @@ impl RuntimePromptHistoryPolicyObservation {
                 trust_reapply_catalogs,
             }
         } else {
-            PreparedPromptConfigInputs::default()
+            candidate_inputs.unwrap_or_default()
         };
+        let overlays = (|| {
+            if let (Some(cwd), Ok(observed)) = (source.cwd.as_deref(), &trust)
+                && !RuntimeSessionService::prompt_overlay_sources_match(
+                    cwd,
+                    layers,
+                    resolved_sources,
+                    observed
+                        .as_ref()
+                        .map(|snapshot| &snapshot.store)
+                        .or(source.trust.as_ref()),
+                )?
+            {
+                return Err(MezError::conflict(mismatch));
+            }
+            Ok(())
+        })();
         Self {
             source,
             trust,
@@ -357,26 +384,14 @@ impl RuntimePromptHistoryPolicyObservation {
 impl RuntimePromptHistoryPolicyWork {
     /// Rechecks disk policy after history preparation, without using live state.
     pub(crate) fn observe(self) -> RuntimePromptHistoryPolicyObservation {
-        let trust = super::trust_refresh::observe_project_trust(self.overlay.trust_path.as_deref());
-        let overlays = (|| {
-            if let (Some(cwd), Ok(observed)) = (self.overlay.cwd.as_deref(), &trust)
-                && !RuntimeSessionService::prompt_overlay_sources_match(
-                    cwd,
-                    &self.overlay.installed,
-                    self.resolved_sources.as_deref(),
-                    observed
-                        .as_ref()
-                        .map(|snapshot| &snapshot.store)
-                        .or(self.overlay.trust.as_ref()),
-                )?
-            {
-                return Err(MezError::conflict(
-                    "project overlays changed during prompt history preparation",
-                ));
-            }
-            Ok(())
-        })();
-        RuntimePromptHistoryPolicyObservation::new(self.overlay, trust, overlays, false)
+        let installed = self.overlay.installed.clone();
+        RuntimePromptHistoryPolicyObservation::observe(
+            self.overlay,
+            &installed,
+            self.resolved_sources.as_deref(),
+            false,
+            "project overlays changed during prompt history preparation",
+        )
     }
 }
 
@@ -425,35 +440,6 @@ impl RuntimePreparedPromptOverlay {
     /// Reobserves the source after parsing, rather than using the parse as a
     /// freshness check. A conflicting observation can still contract trust.
     pub(crate) fn observe_for_adoption(mut self) -> Self {
-        let trust = super::trust_refresh::observe_project_trust(self.source.trust_path.as_deref());
-        let overlays = (|| {
-            let Ok(prepared) = &self.prepared else {
-                // A failed parse cannot authorize overlays, but still carries
-                // the independent trust observation for reconciliation.
-                return Ok(());
-            };
-            let layers = prepared
-                .as_ref()
-                .map_or(self.source.installed.as_slice(), |config| {
-                    config.layers.as_slice()
-                });
-            if let (Some(cwd), Ok(observed)) = (self.source.cwd.as_deref(), &trust)
-                && !RuntimeSessionService::prompt_overlay_sources_match(
-                    cwd,
-                    layers,
-                    Some(&self.resolved_sources),
-                    observed
-                        .as_ref()
-                        .map(|snapshot| &snapshot.store)
-                        .or(self.source.trust.as_ref()),
-                )?
-            {
-                return Err(MezError::conflict(
-                    "project overlays changed during prompt preparation",
-                ));
-            }
-            Ok(())
-        })();
         if let Ok(candidate) = &self.prepared {
             let layers = candidate
                 .as_ref()
@@ -461,22 +447,32 @@ impl RuntimePreparedPromptOverlay {
                     config.layers.as_slice()
                 });
             self.pending_trust = collect_pending_overlay_trust(layers, self.source.trust.as_ref());
+            if !self.source.trust_apply_pending
+                && let Some(candidate) = candidate
+            {
+                self.outgoing_catalogs = self.source.outgoing_catalogs.observe(
+                    &candidate.structured,
+                    &self.source.installed,
+                    self.source.trust.as_ref(),
+                );
+            }
         }
-        self.observation = Some(RuntimePromptHistoryPolicyObservation::new(
+        // Even a parse or catalog error must carry independent trust evidence.
+        let layers = self
+            .prepared
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .map_or(self.source.installed.as_slice(), |config| {
+                config.layers.as_slice()
+            });
+        self.observation = Some(RuntimePromptHistoryPolicyObservation::observe(
             self.source.clone(),
-            trust,
-            overlays,
+            layers,
+            Some(&self.resolved_sources),
             self.prepared.as_ref().is_ok_and(Option::is_some),
+            "project overlays changed during prompt preparation",
         ));
-        if self.admits_prompt()
-            && let Ok(Some(candidate)) = &self.prepared
-        {
-            self.outgoing_catalogs = self.source.outgoing_catalogs.observe(
-                &candidate.structured,
-                &self.source.installed,
-                self.source.trust.as_ref(),
-            );
-        }
         self
     }
 }
@@ -1298,6 +1294,7 @@ impl RuntimeSessionService {
                 return Err(error);
             }
         };
+        self.release_ready_agent_work_after_config_apply();
         Ok(prepared
             .removal_count
             .unwrap_or_else(|| report.applied_layers.len() + report.skipped_layers.len()))
@@ -1509,7 +1506,9 @@ impl RuntimeSessionService {
     /// the owning module so callers receive typed results instead of relying
     /// on duplicated control-flow logic.
     pub fn apply_runtime_config_layers(&mut self) -> Result<RuntimeConfigApplyReport> {
-        self.apply_runtime_config_layers_with_inputs(None)
+        let report = self.apply_runtime_config_layers_with_inputs(None)?;
+        self.release_ready_agent_work_after_config_apply();
+        Ok(report)
     }
 
     pub(super) fn apply_runtime_config_layers_with_inputs(
@@ -1558,7 +1557,33 @@ impl RuntimeSessionService {
         structured: serde_json::Value,
         affected: RuntimeConfigAffectedSubsystems,
     ) -> Result<RuntimeConfigApplyReport> {
+        let report = self.project_prepared_runtime_config(effective, structured, affected)?;
+        if affected.agents {
+            self.release_ready_agent_work_after_config_apply();
+        }
+        Ok(report)
+    }
+
+    /// Projects runtime configuration while the caller still owns a larger
+    /// transaction. Only the caller's commit boundary may release ready work.
+    pub(crate) fn project_prepared_runtime_config(
+        &mut self,
+        effective: crate::config::EffectiveConfig,
+        structured: serde_json::Value,
+        affected: RuntimeConfigAffectedSubsystems,
+    ) -> Result<RuntimeConfigApplyReport> {
         self.apply_prepared_runtime_config_with_inputs(effective, structured, affected, None)
+    }
+
+    /// Startup failure settles the affected turn; it does not undo a policy
+    /// that has already been installed or authorize replay of its apply.
+    pub(crate) fn release_ready_agent_work_after_config_apply(&mut self) {
+        if let Err(error) = self.start_ready_agent_turns() {
+            let _ = self.append_runtime_diagnostic_event(format!(
+                r#"{{"kind":"config_apply_ready_work_failed","error_kind":"{:?}"}}"#,
+                error.kind(),
+            ));
+        }
     }
 
     fn apply_prepared_runtime_config_with_inputs(
@@ -1753,7 +1778,6 @@ impl RuntimeSessionService {
             )?;
             self.set_agent_maap_repair_attempt_limit(maap_repair_attempt_limit);
             self.configure_provider_retry_policy(provider_retry_policy);
-            self.start_ready_agent_turns()?;
             self.integration
                 .replace_subagent_profiles(runtime_subagent_profiles_from_config(&structured)?);
             let (personality_profiles, default_personality) =

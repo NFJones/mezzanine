@@ -345,7 +345,7 @@ impl RuntimeSessionService {
         let affected =
             crate::runtime::RuntimeConfigAffectedSubsystems::between(&previous, &read.structured);
         *self.integration.config_layers_mut() = read.layers.clone();
-        if let Err(error) = self.apply_prepared_runtime_config(
+        if let Err(error) = self.project_prepared_runtime_config(
             read.effective.clone(),
             read.structured.clone(),
             affected,
@@ -371,6 +371,9 @@ impl RuntimeSessionService {
             return Err(error.into());
         }
         self.invalidate_agent_prompt_selector_extra_candidates();
+        if affected.agents {
+            self.release_ready_agent_work_after_config_apply();
+        }
         Ok(super::AgentShellCommandOutcome::Mutated {
             command: "cd".to_string(),
             body: format!("agent working directory: {}", read.directory.display()),

@@ -139,6 +139,7 @@ impl RuntimeSessionService {
     ) -> Result<super::RuntimeConfigApplyReport> {
         let report = self.apply_runtime_config_layers_with_inputs(inputs)?;
         self.integration.project_trust_config_apply_pending = false;
+        self.release_ready_agent_work_after_config_apply();
         Ok(report)
     }
 
