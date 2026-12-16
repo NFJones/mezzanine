@@ -1397,11 +1397,13 @@ impl RuntimeSessionService {
         let project_root = discover_project_root(current_dir);
         let overlay_files = discover_existing_overlays(&project_root, current_dir)?;
 
-        // Assemble a fresh project suffix in root-to-leaf order. Reusing
-        // positions from the installed image can put a new parent after its child.
+        // Order the project group root to leaf, between primary configuration
+        // and live overrides. Reusing old project positions can put a newly
+        // discovered parent after its child; appending after live overrides
+        // would silently undo an explicit live setting on the next prompt.
         let mut layers = installed
             .iter()
-            .filter(|layer| layer.scope != ConfigScope::ProjectOverlay)
+            .filter(|layer| layer.scope == ConfigScope::Primary)
             .map(Cow::Borrowed)
             .collect::<Vec<_>>();
 
@@ -1428,6 +1430,12 @@ impl RuntimeSessionService {
             layers.push(Cow::Owned(refreshed));
         }
 
+        layers.extend(
+            installed
+                .iter()
+                .filter(|layer| layer.scope == ConfigScope::LiveOverride)
+                .map(Cow::Borrowed),
+        );
         let removal_count = (overlay_count == 0).then(|| installed.len() - layers.len());
         Ok((layers, removal_count))
     }

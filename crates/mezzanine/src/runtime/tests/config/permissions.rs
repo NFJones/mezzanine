@@ -1205,6 +1205,89 @@ fn runtime_prompt_overlay_uses_observed_provider_metadata() {
     }
 }
 
+/// Deferred refresh keeps live overrides above the root-to-leaf project group.
+#[test]
+fn runtime_prompt_overlay_preserves_live_override_across_parent_insertion() {
+    use crate::security::project::{ProjectTrustStore, TrustDecision};
+
+    let mut service = test_runtime_service();
+    let primary = service
+        .attach_primary("primary", true, Size::new(100, 40).unwrap(), 120)
+        .unwrap();
+    let root = temp_root("prompt-overlay-live-precedence");
+    let child = root.join("child");
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::create_dir_all(child.join(".mezzanine")).unwrap();
+    let write_overlay = |dir: &Path, lines| {
+        fs::write(
+            dir.join(".mezzanine/config.toml"),
+            format!(
+                "version = {}\n[history]\nlines = {lines}\n",
+                crate::config::CURRENT_CONFIG_SCHEMA_VERSION
+            ),
+        )
+        .unwrap();
+    };
+    write_overlay(&child, 7);
+    let mut trust = ProjectTrustStore::default();
+    trust
+        .decide(root.clone(), TrustDecision::Trusted, None)
+        .unwrap();
+    trust
+        .decide(child.clone(), TrustDecision::Trusted, None)
+        .unwrap();
+    service.set_project_trust_store(trust, None);
+    service.set_pane_current_working_directory("%1", child.clone());
+    let refresh = |service: &mut RuntimeSessionService| {
+        let observed = service
+            .capture_prompt_overlay_work("%1")
+            .execute()
+            .unwrap()
+            .observe_for_adoption();
+        assert!(observed.admits_prompt());
+        service
+            .adopt_prompt_overlay("%1", Ok(observed), true)
+            .unwrap();
+    };
+    refresh(&mut service);
+    assert_eq!(service.terminal_history_limit(), 7);
+    let reply = service.dispatch_runtime_control_body(
+        r#"{"jsonrpc":"2.0","id":"set","method":"config/set","params":{"path":"history.lines","value":5,"persist":{"scope":"live"},"idempotency_key":"overlay-live-set"}}"#,
+        &primary,
+    );
+    assert!(reply.contains(r#""applied":true"#), "{reply}");
+    let generation = service.session.config_generation;
+    assert_eq!(service.terminal_history_limit(), 5);
+    refresh(&mut service);
+    assert_eq!(service.terminal_history_limit(), 5);
+    assert_eq!(service.session.config_generation, generation);
+
+    fs::create_dir_all(root.join(".mezzanine")).unwrap();
+    write_overlay(&root, 9);
+    refresh(&mut service);
+    assert_eq!(service.terminal_history_limit(), 5);
+    let project_paths: Vec<_> = service
+        .config_layers()
+        .iter()
+        .filter(|layer| layer.scope == ConfigScope::ProjectOverlay)
+        .map(|layer| layer.path.clone().unwrap())
+        .collect();
+    assert_eq!(
+        project_paths,
+        [
+            root.join(".mezzanine/config.toml"),
+            child.join(".mezzanine/config.toml")
+        ]
+    );
+    let reply = service.dispatch_runtime_control_body(
+        r#"{"jsonrpc":"2.0","id":"unset","method":"config/unset","params":{"path":"history.lines","persist":{"scope":"live"},"idempotency_key":"overlay-live-unset"}}"#,
+        &primary,
+    );
+    assert!(reply.contains(r#""applied":true"#), "{reply}");
+    assert_eq!(service.terminal_history_limit(), 7);
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// Only an overlay that can change the full action catalog needs to bind an
 /// otherwise unbound conversation to the outgoing catalog.
 #[test]
