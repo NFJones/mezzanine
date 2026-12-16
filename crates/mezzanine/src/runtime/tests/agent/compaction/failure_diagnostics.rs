@@ -1560,7 +1560,9 @@ async fn qualify_failed_compaction_ingress(
         AsyncRuntimeSessionActor, AsyncRuntimeSideEffectServiceConfig,
         run_async_hook_side_effect_service,
     };
+    use crate::host::terminal::TerminalClientLoopConfig;
     use crate::runtime::{RuntimeEvent, RuntimeEventBatch};
+    use mez_mux::{layout::Size, presentation::ClientViewRole};
 
     let (handle, actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
     let client = async {
@@ -1576,16 +1578,50 @@ async fn qualify_failed_compaction_ingress(
             .submit_runtime_events(repeated)
             .await
             .map(|report| report.applied);
-        let hooks = run_async_hook_side_effect_service(
+        let settled = std::cell::Cell::new(false);
+        let drive_hooks = run_async_hook_side_effect_service(
             &handle,
             AsyncRuntimeSideEffectServiceConfig {
-                max_polls: 4,
                 drain_limit: 8,
-                idle_interval: std::time::Duration::from_millis(1),
+                idle_interval: std::time::Duration::from_millis(5),
+                ..Default::default()
             },
-            |_, _| false,
-        )
+            |_, _| settled.get(),
+        );
+        // Applying the final program result only queues the policy observation.
+        // Observe refusal from the joined continuation before ending the actor.
+        let observe_settlement = async {
+            loop {
+                let view = handle
+                    .render_client_view(
+                        ClientViewRole::Primary,
+                        Size::new(100, 30).unwrap(),
+                        TerminalClientLoopConfig::default(),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let text: String = view
+                    .lines
+                    .iter()
+                    .flat_map(|line| line.split_whitespace())
+                    .collect();
+                if text.contains("steeringretained,notsubmitted:") {
+                    settled.set(true);
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        let hooks = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (hooks, ()) = tokio::try_join!(drive_hooks, async {
+                observe_settlement.await;
+                Ok(())
+            })?;
+            Ok::<_, MezError>(hooks)
+        })
         .await
+        .expect("blocking hook continuation did not settle before shutdown")
         .unwrap();
         assert_eq!(hooks.completed, 2);
         assert_eq!(hooks.failed, 0, "both programs must return a result");
