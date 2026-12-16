@@ -1283,6 +1283,24 @@ impl RuntimeAgentComponent {
         pane_id: &str,
         conversation_id: &str,
     ) -> Result<u64> {
+        self.begin_agent_command(pane_id, conversation_id, false)
+    }
+
+    /// Reserves the overlay owner from source capture through worker issuance.
+    pub(in crate::runtime) fn begin_agent_prompt_overlay_claim(
+        &mut self,
+        pane_id: &str,
+        conversation_id: &str,
+    ) -> Result<u64> {
+        self.begin_agent_command(pane_id, conversation_id, true)
+    }
+
+    fn begin_agent_command(
+        &mut self,
+        pane_id: &str,
+        conversation_id: &str,
+        prompt_overlay: bool,
+    ) -> Result<u64> {
         if self
             .agent_command_lifecycles
             .get(pane_id)
@@ -1304,6 +1322,7 @@ impl RuntimeAgentComponent {
                 command_id: generation,
                 conversation_id: conversation_id.to_string(),
                 phase: RuntimeAgentCommandLifecyclePhase::Queued,
+                prompt_overlay,
                 prompt_claim: None,
             },
         );
@@ -1362,6 +1381,33 @@ impl RuntimeAgentComponent {
                 claim.revoke();
             }
         }
+    }
+
+    /// A queued overlay still owns its captured source even before it has a
+    /// worker claim. Cancel only if the changed binding affects that owner.
+    fn cancel_queued_prompt_overlay_for_frozen_replay_change(
+        &mut self,
+        pane: &str,
+        replacement: Option<&crate::runtime::control::RuntimeFrozenReplayHistory>,
+    ) -> bool {
+        let Some(owner) = self.agent_command_lifecycles.get(pane) else {
+            return false;
+        };
+        let affects_owner = |source: &crate::runtime::control::RuntimeFrozenReplayHistory| {
+            source.conversation().as_str() == owner.conversation_id
+        };
+        if !owner.prompt_overlay
+            || owner.phase != RuntimeAgentCommandLifecyclePhase::Queued
+            || !(self
+                .frozen_replay_bindings
+                .get(pane)
+                .is_some_and(affects_owner)
+                || replacement.is_some_and(affects_owner))
+        {
+            return false;
+        }
+        let conversation = owner.conversation_id.clone();
+        self.cancel_matching_agent_command(pane, &conversation, owner.command_id)
     }
 
     /// Prevents an issued preparation from authorizing effects for an old pane

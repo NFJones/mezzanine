@@ -1904,7 +1904,9 @@ impl RuntimeSessionService {
         } else {
             self.persistence.prompt_without_store_epoch()
         };
-        let claim_generation = self.begin_agent_command_claim(pane_id, &conversation_id)?;
+        let claim_generation = self
+            .agent
+            .begin_agent_prompt_overlay_claim(pane_id, &conversation_id)?;
         self.retain_deferred_history_receipts(
             pane_id,
             &conversation_id,

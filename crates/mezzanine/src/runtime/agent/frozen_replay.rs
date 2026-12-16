@@ -104,6 +104,13 @@ impl RuntimeSessionService {
         }
         // Source replacement can leave the conversation and row count intact.
         self.agent.revoke_prompt_worker_for_pane(pane);
+        // Equality at dispatch cannot detect a replacement followed by rollback.
+        if self
+            .agent
+            .cancel_queued_prompt_overlay_for_frozen_replay_change(pane, source.as_ref())
+        {
+            self.retire_cancelled_prompt_preparations(pane);
+        }
         if let Some(source) = source {
             self.agent
                 .frozen_replay_bindings

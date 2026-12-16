@@ -719,6 +719,8 @@ pub(crate) struct RuntimeAgentCommandLifecycle {
     pub conversation_id: String,
     /// Current non-terminal transaction phase.
     pub phase: RuntimeAgentCommandLifecyclePhase,
+    /// An overlay captures its frozen replay source before a worker is issued.
+    pub prompt_overlay: bool,
     /// Only issued prompt preparation owns an off-actor decision.
     pub prompt_claim: Option<(mez_core::ids::ClientId, RuntimePromptWorkerClaim)>,
 }
@@ -892,6 +894,7 @@ mod prompt_worker_claim_tests {
                 command_id: 1,
                 conversation_id: "original".into(),
                 phase: RuntimeAgentCommandLifecyclePhase::Claimed,
+                prompt_overlay: false,
                 prompt_claim: Some((mez_core::ids::ClientId::new('c', 1), worker.clone())),
             };
             let committed = commit_first.then(|| worker.clone().commit(true).unwrap());

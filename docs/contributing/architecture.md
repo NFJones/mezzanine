@@ -79,7 +79,9 @@ uses the single-use receipt only while live custody still matches. An overlay
 change observed by the history worker refuses that submission rather than
 installing new policy or rerunning its submit hooks. An external edit after the
 last observation may escape that check; this does not bypass in-process
-invalidation. Neither submission feedback nor a worker receipt acknowledges peer
+invalidation. Changing a queued overlay's frozen replay binding cancels its
+exact command before a worker starts. Restoring the old binding does not revive
+that command. Neither submission feedback nor a worker receipt acknowledges peer
 messages or authorizes inference. Those effects require turn admission.
 
 Warm transcript reads may reuse bounded decoded metadata and rows only after

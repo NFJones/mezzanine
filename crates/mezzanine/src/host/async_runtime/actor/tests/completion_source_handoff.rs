@@ -686,32 +686,59 @@ async fn prompt_history_worker_is_fenced_across_source_replacement() {
     }
 }
 
-/// Removing a frozen source must invalidate the queued overlay before any worker starts.
+/// A frozen source change invalidates queued work even if the exact source is
+/// restored before dispatch, when there is still no worker claim to revoke.
 #[tokio::test(flavor = "current_thread")]
-async fn queued_prompt_overlay_refuses_removed_frozen_replay_binding() {
-    let (_fixture, mut service, primary) = super::replay_epoch_publication::setup();
-    let original = service.freeze_agent_replay_history("%1").unwrap().unwrap();
-    let target = String::from(mez_agent::ContextBlockOccurrenceId::allocate());
-    service
-        .bind_ephemeral_replay_history("%1", &target, &original, None)
-        .unwrap();
-    let (_handle, mut actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
-    let workers = actor.retain_history_workers_for_tests();
-    actor
-        .service
-        .execute_agent_shell_control_command(&primary, "queued frozen history")
-        .unwrap();
-    assert!(actor.service.agent_command_is_active("%1"));
+async fn queued_prompt_overlay_refuses_changed_frozen_replay_binding() {
+    for (restore, transferred) in [(false, false), (true, false), (true, true)] {
+        let (_fixture, mut service, primary) = super::replay_epoch_publication::setup();
+        let original = service.freeze_agent_replay_history("%1").unwrap().unwrap();
+        let target = String::from(mez_agent::ContextBlockOccurrenceId::allocate());
+        service
+            .bind_ephemeral_replay_history("%1", &target, &original, None)
+            .unwrap();
+        let binding = service
+            .frozen_replay_binding("%1", &target)
+            .unwrap()
+            .clone();
+        let (_handle, mut actor) =
+            AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+        let workers = actor.retain_history_workers_for_tests();
+        actor
+            .service
+            .execute_agent_shell_control_command(&primary, "queued frozen history")
+            .unwrap();
+        actor
+            .service
+            .set_frozen_replay_binding("%1", Some(binding.clone()));
+        assert!(actor.service.agent_command_is_active("%1"));
 
-    actor.service.set_frozen_replay_binding("%1", None);
-    actor.dispatch_pending_agent_prompt_history();
-    assert!(!actor.service.agent_command_is_active("%1"));
-    drop(actor);
-    let started = tokio::time::timeout(std::time::Duration::from_secs(5), workers.join())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(started, 0);
+        // The command still owns the overlay between queue transfer and claim.
+        let dispatch = transferred.then(|| {
+            let dispatch = actor.service.take_pending_agent_history_preparations();
+            assert_eq!(dispatch.len(), 1);
+            dispatch
+        });
+        actor.service.set_frozen_replay_binding("%1", None);
+        if restore {
+            actor.service.set_frozen_replay_binding("%1", Some(binding));
+        }
+        if let Some(dispatch) = dispatch {
+            actor.dispatch_agent_history_preparations(dispatch);
+        } else {
+            actor.dispatch_pending_agent_prompt_history();
+        }
+        let active = actor.service.agent_command_is_active("%1");
+        assert!(actor.service.agent_turn_ledger().turns().is_empty());
+        assert!(actor.service.pending_agent_provider_tasks().is_empty());
+        drop(actor);
+        let started = tokio::time::timeout(std::time::Duration::from_secs(5), workers.join())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(started, 0, "restore={restore}, transferred={transferred}");
+        assert!(!active, "restore={restore}, transferred={transferred}");
+    }
 }
 
 /// A NoStore binding can change without changing pane, CID, counters, or policy.
