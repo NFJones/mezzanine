@@ -2045,9 +2045,10 @@ impl RuntimeSessionService {
         let decision_current = self
             .agent
             .consume_prompt_worker_decision(pane, dispatch.worker_receipt.as_ref());
-        let result = self
-            .check_deferred_prompt_preconditions(pane)
-            .and_then(|()| {
+        use crate::runtime::service::PromptOverlayAdoption::{Ready, Refused};
+        let result = self.check_deferred_prompt_preconditions(pane).map_or_else(
+            |error| Ok(Refused(error)),
+            |()| {
                 let prepared = outcome?;
                 if !decision_current {
                     return Err(MezError::conflict(
@@ -2059,7 +2060,8 @@ impl RuntimeSessionService {
                     .as_ref()
                     .is_none_or(|receipt| receipt.admitted());
                 self.adopt_prompt_overlay_for_submission(pane, prepared, admitted)
-            });
+            },
+        );
         if !receipts.is_empty() {
             if !decision_current {
                 self.agent
@@ -2069,14 +2071,30 @@ impl RuntimeSessionService {
                 }
                 return result.map(|_| false);
             }
+            let result = match result {
+                Ok(adoption) => adoption,
+                Err(error) => {
+                    self.agent
+                        .settle_agent_command(pane, conversation, generation, Failed);
+                    let reason: String = error.message().chars().take(256).collect();
+                    let _ = self.append_agent_error_text_to_terminal_buffer(
+                        pane,
+                        &format!(
+                            "agent: steering not submitted; policy preparation failed: {reason}"
+                        ),
+                    );
+                    return Err(error);
+                }
+            };
             return self.complete_retained_prompt_overlay(dispatch, receipts, result);
         }
-        let result = result.and_then(|(sources, pending_root)| {
-            if let Some(root) = pending_root {
-                return Err(Self::deferred_prompt_trust_error(&root));
+        let result = result.and_then(|adoption| match adoption {
+            Ready(_, Some(root)) => Err(Self::deferred_prompt_trust_error(&root)),
+            Ready(sources, None) => {
+                self.check_deferred_prompt_hooks(pane, &dispatch.prompt)?;
+                Ok(sources)
             }
-            self.check_deferred_prompt_hooks(pane, &dispatch.prompt)?;
-            Ok(sources)
+            Refused(error) => Err(error),
         });
         self.agent.settle_agent_command(
             pane,
@@ -2109,8 +2127,9 @@ impl RuntimeSessionService {
         &mut self,
         dispatch: crate::runtime::RuntimeAgentPromptOverlayDispatch,
         receipts: Vec<crate::runtime::agent::RuntimeSteeringReceipt>,
-        result: Result<(Vec<PathBuf>, Option<PathBuf>)>,
+        result: crate::runtime::service::PromptOverlayAdoption,
     ) -> Result<bool> {
+        use crate::runtime::service::PromptOverlayAdoption::{Ready, Refused};
         let pane = &dispatch.pane_id;
         // Release the old command owner before transferring these occurrences
         // to a new history claim or restoring them as a pre-hook hold.
@@ -2121,7 +2140,7 @@ impl RuntimeSessionService {
             crate::runtime::RuntimeAgentCommandLifecyclePhase::Completed,
         );
         let admission = match result {
-            Ok((sources, None)) => self.reserve_prompt_and_enter_hooks(
+            Ready(sources, None) => self.reserve_prompt_and_enter_hooks(
                 dispatch.primary_client_id.clone(),
                 pane,
                 &dispatch.prompt,
@@ -2129,11 +2148,11 @@ impl RuntimeSessionService {
                 Some(dispatch.permit),
                 Some(sources),
             ),
-            Ok((_, Some(root))) => {
+            Ready(_, Some(root)) => {
                 let error = Self::deferred_prompt_trust_error(&root);
                 Ok(DeferredPromptAdmission::HeldForTrust(root, error))
             }
-            Err(error) => Ok(DeferredPromptAdmission::HeldBeforeHooks(error)),
+            Refused(error) => Ok(DeferredPromptAdmission::HeldBeforeHooks(error)),
         };
         let steering = receipts
             .into_iter()

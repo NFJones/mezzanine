@@ -745,6 +745,99 @@ fn retained_steering_revoked_overlay_does_not_requeue() {
     );
 }
 
+/// A shared trust read failure must settle the original input. A malformed
+/// local overlay is a pre-hook hold and must not consume that input.
+#[test]
+fn retained_steering_distinguishes_trust_failure_from_local_overlay_refusal() {
+    use crate::security::project::{ProjectTrustStore, TrustDecision};
+
+    for corrupt_trust in [false, true] {
+        let (mut service, store, _) = queued_source(true);
+        let project = store.root().join("retained-policy-failure");
+        let overlay = project.join(".mezzanine/config.toml");
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        std::fs::create_dir_all(overlay.parent().unwrap()).unwrap();
+        let trust_path = project.join("trust.json");
+        let mut trust = ProjectTrustStore::default();
+        trust
+            .decide(project.to_path_buf(), TrustDecision::Trusted, None)
+            .unwrap();
+        trust.save_to_file(&trust_path).unwrap();
+        service.set_project_trust_store(trust, Some(trust_path.clone()));
+        service.set_pane_current_working_directory("%1", project.to_path_buf());
+        let primary = service.session.layout_owner_client_id().unwrap().clone();
+        service
+            .execute_agent_shell_command(&primary, "steering with changed policy inputs")
+            .unwrap();
+        let mut expected = service.steering_presentation_receipts("%1").unwrap();
+        assert_eq!(expected.len(), 1);
+        service.cancel_current_agent_compaction_task("%1");
+        service.use_agent_source_preparation_adapter();
+        assert!(service.resume_agent_compaction_steering("%1").unwrap());
+        let mut queued = service.take_pending_agent_history_preparations();
+        assert_eq!(queued.len(), 1);
+        let crate::runtime::RuntimeAgentHistoryPreparationDispatch::PromptOverlay(mut dispatch) =
+            queued.pop().unwrap()
+        else {
+            panic!("expected a retained prompt overlay");
+        };
+        assert!(service.claim_agent_prompt_overlay_preparation(&dispatch));
+        let claim = service
+            .issue_prompt_worker_claim(
+                &dispatch.pane_id,
+                &dispatch.conversation_id,
+                dispatch.claim_generation,
+                &dispatch.primary_client_id,
+                dispatch.history_epoch.take(),
+            )
+            .unwrap();
+        std::fs::write(
+            if corrupt_trust { &trust_path } else { &overlay },
+            "[unterminated\n",
+        )
+        .unwrap();
+        let work = dispatch.work.take().unwrap();
+        let (prepared, receipt) = std::thread::spawn(move || {
+            let prepared = work.execute().unwrap().observe_for_adoption();
+            assert!(!prepared.admits_prompt());
+            (prepared, claim.commit(false).unwrap())
+        })
+        .join()
+        .unwrap();
+        dispatch.worker_receipt = Some(receipt);
+        let result = service.complete_agent_prompt_overlay_preparation(*dispatch, Ok(prepared));
+        assert!(!service.agent_command_is_active("%1"));
+        assert!(service.take_pending_agent_history_preparations().is_empty());
+        assert!(
+            service
+                .drain_program_hook_transition()
+                .side_effects
+                .is_empty()
+        );
+        assert!(service.pending_agent_provider_tasks().is_empty());
+        if corrupt_trust {
+            assert!(
+                result
+                    .unwrap_err()
+                    .message()
+                    .contains("failed to reload project trust")
+            );
+            expected[0].status = mez_agent::transcript::SteeringRecoveryStatus::NotSent;
+            assert!(service.take_agent_compaction_steering("%1").is_empty());
+        } else {
+            assert!(result.unwrap());
+            let held = service.take_agent_compaction_steering("%1");
+            assert_eq!(held.len(), 1);
+            assert_eq!(held[0].receipt.id, expected[0].id);
+            service.restore_agent_compaction_steering("%1", held);
+        }
+        assert_eq!(
+            service.steering_presentation_receipts("%1").unwrap(),
+            expected
+        );
+    }
+}
+
 /// A different command on the pane must prevent hook entry, not cause the
 /// same retained input to dispatch the observer again when the pane frees up.
 #[test]

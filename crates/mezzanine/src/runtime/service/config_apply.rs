@@ -199,6 +199,13 @@ pub(in crate::runtime) enum ProjectOverlayRefresh {
     Refused(MezError),
 }
 
+/// Local disposition of one deferred prompt. Outer errors are failures of
+/// shared policy reconciliation or installation, not retryable prompt holds.
+pub(in crate::runtime) enum PromptOverlayAdoption {
+    Ready(Vec<PathBuf>, Option<PathBuf>),
+    Refused(MezError),
+}
+
 /// Immutable inputs for an interactive prompt's overlay parse. Reading and
 /// validating these inputs does not authorize any prompt or config change.
 #[derive(Debug, Clone)]
@@ -1188,24 +1195,28 @@ impl RuntimeSessionService {
         outcome: Result<RuntimePreparedPromptOverlay>,
         admitted: bool,
     ) -> Result<Vec<PathBuf>> {
-        let (sources, pending_root) =
-            self.adopt_prompt_overlay_for_submission(pane, outcome?, admitted)?;
-        match pending_root {
-            Some(root) => Err(Self::deferred_prompt_trust_error(&root)),
-            None => Ok(sources),
+        match self.adopt_prompt_overlay_for_submission(pane, outcome?, admitted)? {
+            PromptOverlayAdoption::Ready(_, Some(root)) => {
+                Err(Self::deferred_prompt_trust_error(&root))
+            }
+            PromptOverlayAdoption::Ready(sources, None) => Ok(sources),
+            PromptOverlayAdoption::Refused(error) => Err(error),
         }
     }
 
     /// Applies the observed policy only while the original live owner is current.
     /// The source observation ends on the worker; it is not a filesystem lease.
-    pub(crate) fn adopt_prompt_overlay_for_submission(
+    pub(in crate::runtime) fn adopt_prompt_overlay_for_submission(
         &mut self,
         pane: &str,
         mut prepared: RuntimePreparedPromptOverlay,
         admitted: bool,
-    ) -> Result<(Vec<PathBuf>, Option<PathBuf>)> {
+    ) -> Result<PromptOverlayAdoption> {
+        use PromptOverlayAdoption::{Ready, Refused};
         if !self.prompt_overlay_work_is_current(pane, &prepared.source) {
-            return Err(MezError::conflict("prompt overlay preparation is stale"));
+            return Ok(Refused(MezError::conflict(
+                "prompt overlay preparation is stale",
+            )));
         }
         let observation = prepared.observation.take().ok_or_else(|| {
             MezError::invalid_state("prompt overlay policy observation is missing")
@@ -1215,17 +1226,33 @@ impl RuntimeSessionService {
             Some(observation.reconciliation),
             Some(&observation.installed_inputs),
         )?;
-        let candidate = prepared.prepared?;
+        let candidate = match prepared.prepared {
+            Ok(candidate) => candidate,
+            Err(error) => return Ok(Refused(error)),
+        };
         if self.session.config_generation != prepared.source.generation {
-            return Err(MezError::conflict("prompt overlay preparation is stale"));
+            return Ok(Refused(MezError::conflict(
+                "prompt overlay preparation is stale",
+            )));
         }
-        observation.overlays?;
-        let outgoing_catalogs = prepared.outgoing_catalogs?;
+        if let Err(error) = observation.overlays {
+            return Ok(Refused(error));
+        }
+        let outgoing_catalogs = match prepared.outgoing_catalogs {
+            Ok(observed) => observed,
+            Err(error) => return Ok(Refused(error)),
+        };
         if !admitted {
-            return Err(MezError::conflict("prompt overlay admission was refused"));
+            return Ok(Refused(MezError::conflict(
+                "prompt overlay admission was refused",
+            )));
         }
         if let Some(config) = candidate {
-            self.qualify_prompt_outgoing_catalog_source(&prepared.source.outgoing_catalogs)?;
+            if let Err(error) =
+                self.qualify_prompt_outgoing_catalog_source(&prepared.source.outgoing_catalogs)
+            {
+                return Ok(Refused(error));
+            }
             self.install_project_overlay_with_pending_trust(
                 config,
                 Some(&prepared.pending_trust),
@@ -1233,7 +1260,7 @@ impl RuntimeSessionService {
                 Some(&outgoing_catalogs),
             )?;
         }
-        Ok((
+        Ok(Ready(
             prepared.resolved_sources,
             prepared.pending_trust.into_keys().next(),
         ))
