@@ -391,11 +391,20 @@ impl PublicationOffer {
     }
 
     pub(super) fn execute(self) -> PublicationResult {
+        self.execute_attempt(crate::runtime::RuntimeReplayEpochAttempt::execute)
+    }
+
+    fn execute_attempt(
+        self,
+        execute: impl FnOnce(
+            crate::runtime::RuntimeReplayEpochAttempt,
+        ) -> crate::runtime::RuntimeReplayEpochCompletion,
+    ) -> PublicationResult {
         let witness = self.1.map(|attempt| {
             attempt.begin_history_write();
             (attempt.claim_id, attempt.occurrence, attempt.physical)
         });
-        let completion = self.0.execute();
+        let completion = execute(self.0);
         PublicationResult {
             completion,
             witness: witness.map(|(id, occurrence, _physical)| (id, occurrence)),
@@ -801,8 +810,8 @@ async fn exhausts_recovery_without_daemon_failure(raw: bool) {
     );
 }
 
-/// Cancellation does not release the physical guard. A worker already waiting
-/// behind the real conversation lease cannot publish after it is cancelled.
+/// Cancellation cannot publish a prepared proposal when the real conversation
+/// lease becomes available to its original physical writer.
 #[tokio::test(flavor = "current_thread")]
 async fn async_replay_epoch_publication_cancelled_physical_write_cannot_publish() {
     cancelled_physical_write_cannot_publish(false).await;
@@ -827,22 +836,35 @@ async fn cancelled_physical_write_cannot_publish(raw: bool) {
                 .join(format!("{CONVERSATION}.lock")),
         )
         .unwrap();
-    rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
     let attempt = complete(&mut case).await;
     let (started, ready) = tokio::sync::oneshot::channel();
+    let (release, proceed) = tokio::sync::oneshot::channel();
     let worker = tokio::task::spawn_blocking(move || {
-        let _ = started.send(());
-        attempt.execute()
+        attempt.execute_attempt(|attempt| {
+            attempt.execute_with_writer_probe(|| {
+                let _ = started.send(());
+                let _ = proceed.blocking_recv();
+            })
+        })
     });
-    ready.await.unwrap();
+    // Preparation may need this same lease. Hold it only after the worker
+    // passes its early cancellation checks and reaches the physical write.
+    tokio::time::timeout(std::time::Duration::from_secs(5), ready)
+        .await
+        .expect("publication did not reach the writer boundary")
+        .unwrap();
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
     case.actor
         .service
         .finish_agent_compaction_task("%1", case.generation);
-    let blocked = !worker.is_finished();
+    release.send(()).unwrap();
     drop(lock);
     let completion = worker.await.unwrap();
-    assert!(blocked);
-    assert!(completion.error().is_some());
+    assert!(completion.error().is_some_and(|error| {
+        error
+            .message()
+            .contains("canonical publication cancelled before commit")
+    }));
     deliver(&mut case, completion).await;
     assert_eq!(
         case.actor.service.agent_turn_contexts()[&case.turn],
