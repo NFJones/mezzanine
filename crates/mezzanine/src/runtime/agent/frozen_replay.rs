@@ -99,6 +99,11 @@ impl RuntimeSessionService {
         pane: &str,
         source: Option<crate::runtime::control::RuntimeFrozenReplayHistory>,
     ) {
+        if self.agent.frozen_replay_bindings.get(pane) == source.as_ref() {
+            return;
+        }
+        // Source replacement can leave the conversation and row count intact.
+        self.agent.revoke_prompt_worker_for_pane(pane);
         if let Some(source) = source {
             self.agent
                 .frozen_replay_bindings

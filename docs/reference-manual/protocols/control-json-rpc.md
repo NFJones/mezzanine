@@ -571,6 +571,13 @@ preparation failures are reported in the source shell. An
 idempotency-key replay returns the original reply even after preparation
 finishes. A prompt admitted inline may still return `kind: "turn_started"`.
 
+For deferred prompts, bounded workers check project policy before submit hooks
+and again after history preparation. Each check commits a decision for the
+original submission; cancellation or a change to its live owner can still
+prevent effects that have not started. External file edits after a worker's
+last read may not be detected by that check. Neither a worker decision nor the
+submission reply means the provider has started.
+
 The asynchronous host writes shared readline recall for framed prompts and
 slash commands through its ordered persistence worker. A command reply does
 not mean that its recall entry has reached disk.

@@ -423,6 +423,7 @@ impl RuntimeSessionService {
             });
         }
         if arguments == "--clear" {
+            self.integration.prompt_policy_epoch.advance();
             let changed = store.save_user_objective(&conversation_id, None)?;
             self.sync_runtime_agent_objectives_for_conversation(&conversation_id, None)?;
             return Ok(AgentShellCommandOutcome::Mutated {
@@ -438,6 +439,7 @@ impl RuntimeSessionService {
             return Err(MezError::invalid_args("usage: /objective [<text>|--clear]"));
         }
         let objective = mez_agent::messaging::normalize_objective(arguments)?;
+        self.integration.prompt_policy_epoch.advance();
         let changed = store.save_user_objective(&conversation_id, Some(&objective))?;
         self.sync_runtime_agent_objectives_for_conversation(&conversation_id, Some(&objective))?;
         Ok(AgentShellCommandOutcome::Mutated {

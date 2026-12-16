@@ -1146,6 +1146,406 @@ fn runtime_unknown_project_trust_method_uses_generic_method_not_found() {
     assert!(!response.contains("project trust method"), "{response}");
 }
 
+/// Deferred configuration consumes the worker's provider list, but only for
+/// the original installed store. Neither a second read nor matching paths
+/// can substitute for that observation.
+#[test]
+fn runtime_prompt_overlay_uses_observed_provider_metadata() {
+    use crate::security::auth::{AuthMetadata, AuthPaths, AuthStore};
+    use crate::security::project::{ProjectTrustStore, TrustDecision};
+
+    for replace_store in [false, true] {
+        let mut service = test_runtime_service();
+        let root = temp_root("prompt-overlay-provider-metadata");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join(".mezzanine")).unwrap();
+        fs::write(
+            root.join(".mezzanine/config.toml"),
+            format!(
+                "version = {}\n[history]\nlines = 7\n",
+                crate::config::CURRENT_CONFIG_SCHEMA_VERSION
+            ),
+        )
+        .unwrap();
+        let mut trust = ProjectTrustStore::default();
+        trust
+            .decide(root.clone(), TrustDecision::Trusted, None)
+            .unwrap();
+        service.set_project_trust_store(trust, None);
+        service.set_pane_current_working_directory("%1".to_string(), root.clone());
+        let auth_root = root.join("user");
+        let auth = AuthStore::new(AuthPaths::under_config_root(&auth_root));
+        let metadata = auth
+            .write_metadata(&AuthMetadata::new("anthropic", "default"))
+            .unwrap();
+        service.set_auth_store(auth);
+        let before = service.config_layers().to_vec();
+        let observation = service
+            .capture_prompt_overlay_work("%1")
+            .execute()
+            .unwrap()
+            .observe_for_adoption();
+        assert!(observation.admits_prompt());
+
+        fs::remove_file(metadata).unwrap();
+        if replace_store {
+            service.set_auth_store(AuthStore::new(AuthPaths::under_config_root(&auth_root)));
+        }
+        let result = service.adopt_prompt_overlay("%1", Ok(observation), true);
+        fs::remove_dir_all(root).unwrap();
+
+        if replace_store {
+            assert!(result.is_err());
+            assert_eq!(service.config_layers(), before);
+        } else {
+            result.unwrap();
+            assert_ne!(service.config_layers(), before);
+            assert!(service.provider_registry().provider("anthropic").is_some());
+        }
+    }
+}
+
+/// Only an overlay that can change the full action catalog needs to bind an
+/// otherwise unbound conversation to the outgoing catalog.
+#[test]
+fn runtime_prompt_overlay_freezes_only_changed_static_catalog() {
+    for changes_catalog in [false, true] {
+        let mut service = test_runtime_service();
+        let root = temp_root("prompt-overlay-static-catalog");
+        fs::create_dir(root.join(".git")).unwrap();
+        let overlay_dir = root.join(".mezzanine");
+        fs::create_dir(&overlay_dir).unwrap();
+        let actions = if changes_catalog {
+            r#"["say"]"#
+        } else {
+            r#"["say", "shell_command"]"#
+        };
+        fs::write(
+            overlay_dir.join("config.toml"),
+            format!(
+                "version = {}\n[history]\nlines = 7\n[agents]\nenabled_actions = {actions}\n",
+                crate::config::CURRENT_CONFIG_SCHEMA_VERSION
+            ),
+        )
+        .unwrap();
+        let mut trust = ProjectTrustStore::default();
+        trust
+            .decide(root.clone(), TrustDecision::Trusted, None)
+            .unwrap();
+        service.set_project_trust_store(trust, None);
+        service.set_pane_current_working_directory("%1".to_string(), root.clone());
+        service
+            .replace_config_layers(vec![ConfigLayer {
+                name: "primary".into(),
+                path: None,
+                format: ConfigFormat::Toml,
+                scope: ConfigScope::Primary,
+                trusted: true,
+                text: "[agents]\nenabled_actions = [\"say\", \"shell_command\"]\n".into(),
+            }])
+            .unwrap();
+        let outgoing = service.agent_enabled_actions().clone();
+        let store_root = root.join("transcripts");
+        let store = AgentTranscriptStore::new(store_root.clone());
+        service.set_agent_transcript_store(store.clone());
+        service
+            .agent_shell_store_mut()
+            .enter_or_resume("%1")
+            .unwrap();
+        let conversation = service
+            .agent_shell_store()
+            .get("%1")
+            .unwrap()
+            .session_id
+            .clone();
+        let before = service.config_layers().to_vec();
+        let prepare = |service: &RuntimeSessionService| {
+            service
+                .capture_prompt_overlay_work("%1")
+                .execute()
+                .unwrap()
+                .observe_for_adoption()
+        };
+        if changes_catalog {
+            let stale = prepare(&service);
+            assert!(stale.admits_prompt());
+            let replacement = AgentTranscriptStore::new(store_root);
+            service.set_agent_transcript_store(replacement.clone());
+            let error = service
+                .adopt_prompt_overlay("%1", Ok(stale), true)
+                .unwrap_err();
+            assert!(
+                error.message().contains("catalog source changed"),
+                "{error}"
+            );
+            assert_eq!(service.config_layers(), before);
+            assert!(
+                service
+                    .agent_shell_store()
+                    .get("%1")
+                    .unwrap()
+                    .allowed_actions
+                    .is_none()
+            );
+
+            let refused = prepare(&service);
+            assert!(refused.admits_prompt());
+            replacement.fail_next_agent_session_metadata_write();
+            assert!(
+                service
+                    .adopt_prompt_overlay("%1", Ok(refused), true)
+                    .is_err()
+            );
+            assert_eq!(service.config_layers(), before);
+            assert!(
+                service
+                    .agent_shell_store()
+                    .get("%1")
+                    .unwrap()
+                    .allowed_actions
+                    .is_none()
+            );
+            assert_eq!(
+                replacement
+                    .conversation_allowed_actions(&conversation)
+                    .unwrap(),
+                None
+            );
+
+            let observed_before_write = prepare(&service);
+            assert!(observed_before_write.admits_prompt());
+            let independently_written = mez_agent::AllowedActionSet::say_only();
+            replacement
+                .save_conversation_allowed_actions(
+                    &conversation,
+                    Some(independently_written.clone()),
+                )
+                .unwrap();
+            let error = service
+                .adopt_prompt_overlay("%1", Ok(observed_before_write), true)
+                .unwrap_err();
+            assert!(
+                error.message().contains("catalog cannot be overwritten"),
+                "{error}"
+            );
+            assert_eq!(service.config_layers(), before);
+            assert!(
+                service
+                    .agent_shell_store()
+                    .get("%1")
+                    .unwrap()
+                    .allowed_actions
+                    .is_none()
+            );
+            assert_eq!(
+                replacement
+                    .conversation_allowed_actions(&conversation)
+                    .unwrap(),
+                Some(independently_written),
+            );
+            // Undo the fixture's independent write before testing a clean retry.
+            replacement
+                .restore_conversation_allowed_actions(&conversation, None)
+                .unwrap();
+        }
+        let observation = prepare(&service);
+        assert!(observation.admits_prompt());
+        let result = service.adopt_prompt_overlay("%1", Ok(observation), true);
+        result.unwrap();
+        assert_eq!(
+            store.conversation_allowed_actions(&conversation).unwrap(),
+            changes_catalog.then(|| outgoing.clone()),
+        );
+        fs::remove_dir_all(root).unwrap();
+
+        assert_eq!(service.terminal_history_limit(), 7);
+        assert_eq!(
+            service
+                .agent_shell_store()
+                .get("%1")
+                .unwrap()
+                .allowed_actions,
+            changes_catalog.then_some(outgoing),
+        );
+    }
+}
+
+/// A deferred refusal contracts live trust immediately but leaves home
+/// maintenance to the persistence worker, qualified by the adopted revision.
+#[test]
+fn runtime_prompt_overlay_queues_revision_bound_home_maintenance() {
+    for (retrust, replace_root) in [(false, false), (true, false), (false, true)] {
+        let mut service = test_runtime_service();
+        let root = temp_root("prompt-trust-maintenance");
+        let config_root = root.join("config");
+        let project = root.join("project");
+        fs::create_dir_all(project.join(".git")).unwrap();
+        service.set_config_root(config_root.clone());
+        service.set_pane_current_working_directory("%1", project.clone());
+        let home =
+            crate::security::sandbox::prepare_bubblewrap_managed_home(&config_root, &project)
+                .unwrap();
+        let database = config_root.join("project-trust.sqlite");
+        let mut trust = ProjectTrustStore::default();
+        trust
+            .decide(project.clone(), TrustDecision::Trusted, None)
+            .unwrap();
+        trust.save_to_file(&database).unwrap();
+        service.set_project_trust_store(trust.clone(), Some(database.clone()));
+
+        let work = service.capture_prompt_overlay_work("%1").execute().unwrap();
+        ProjectTrustStore::default()
+            .save_to_file(&database)
+            .unwrap();
+        let observation = work.observe_for_adoption();
+        assert!(!observation.admits_prompt());
+        assert!(
+            service
+                .adopt_prompt_overlay("%1", Ok(observation), false)
+                .is_err()
+        );
+        assert!(
+            service
+                .project_trust_store()
+                .unwrap()
+                .records()
+                .next()
+                .is_none()
+        );
+        assert!(home.host_path.exists(), "adoption must not run maintenance");
+
+        let effects = service.drain_config_persistence_transition().side_effects;
+        let [RuntimeSideEffect::MaintainRevokedHomes { work }] = effects.as_slice() else {
+            panic!("expected one qualified maintenance effect: {effects:?}");
+        };
+        if retrust {
+            trust.save_to_file(&database).unwrap();
+        }
+        if replace_root {
+            service.set_config_root(root.join("replacement-config"));
+        }
+        work.clone().execute().unwrap();
+        assert_eq!(home.host_path.exists(), retrust || replace_root);
+        if !retrust && !replace_root {
+            let replacement =
+                crate::security::sandbox::prepare_bubblewrap_managed_home(&config_root, &project)
+                    .unwrap();
+            work.clone().execute().unwrap();
+            assert!(
+                replacement.host_path.exists(),
+                "delivery does not replay maintenance"
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+/// Trust reapply announces the root selected on the worker, even if the
+/// repository marker goes away after the observation cutoff.
+#[test]
+fn runtime_prompt_overlay_trust_reapply_uses_observed_notification_root() {
+    let mut service = test_runtime_service();
+    service
+        .attach_primary("primary", true, Size::new(100, 40).unwrap(), 120)
+        .unwrap();
+    let root = temp_root("prompt-trust-reapply-notification");
+    fs::create_dir(root.join(".git")).unwrap();
+    let overlay_dir = root.join(".mezzanine");
+    fs::create_dir(&overlay_dir).unwrap();
+    let overlay = overlay_dir.join("config.toml");
+    let text = format!(
+        "version = {}\n[history]\nlines = 7\n",
+        crate::config::CURRENT_CONFIG_SCHEMA_VERSION
+    );
+    fs::write(&overlay, &text).unwrap();
+    let trust_path = root.join("trust.tsv");
+    let mut trust = ProjectTrustStore::default();
+    trust
+        .decide(root.clone(), TrustDecision::Trusted, None)
+        .unwrap();
+    trust.save_to_file(&trust_path).unwrap();
+    service.set_project_trust_store(trust, Some(trust_path.clone()));
+    service.set_pane_current_working_directory("%1".to_string(), root.clone());
+    service
+        .replace_config_layers(vec![ConfigLayer {
+            name: "project".into(),
+            path: Some(overlay),
+            format: ConfigFormat::Toml,
+            scope: ConfigScope::ProjectOverlay,
+            trusted: true,
+            text,
+        }])
+        .unwrap();
+    assert_eq!(service.terminal_history_limit(), 7);
+
+    let store = AgentTranscriptStore::new(root.join("transcripts"));
+    service.set_agent_transcript_store(store.clone());
+    service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap();
+    let work = service.capture_prompt_overlay_work("%1").execute().unwrap();
+    ProjectTrustStore::default()
+        .save_to_file(&trust_path)
+        .unwrap();
+    let observation = work.observe_for_adoption();
+    assert!(!observation.admits_prompt());
+    store.fail_next_agent_session_metadata_write();
+    assert!(
+        service
+            .adopt_prompt_overlay("%1", Ok(observation), false)
+            .is_err()
+    );
+    assert!(
+        service
+            .project_trust_store()
+            .unwrap()
+            .records()
+            .next()
+            .is_none()
+    );
+    assert!(!service.config_layers()[0].trusted);
+    assert!(service.integration.project_trust_config_apply_pending);
+    assert_eq!(service.terminal_history_limit(), 7);
+
+    // The unchanged database revision must still finish the pending apply.
+    let before_retry = service.session.config_generation;
+    let observation = service
+        .capture_prompt_overlay_work("%1")
+        .execute()
+        .unwrap()
+        .observe_for_adoption();
+    assert!(!observation.admits_prompt());
+    fs::remove_dir(root.join(".git")).unwrap();
+    let result = service.adopt_prompt_overlay("%1", Ok(observation), false);
+    fs::remove_dir_all(&root).unwrap();
+
+    let error = result.unwrap_err();
+    assert!(
+        error
+            .message()
+            .contains("prompt overlay preparation is stale"),
+        "{error}"
+    );
+    assert!(service.session.config_generation > before_retry);
+    assert!(!service.integration.project_trust_config_apply_pending);
+    assert_ne!(service.terminal_history_limit(), 7);
+    let observed_root = format!(
+        r#""project_root":"{}""#,
+        json_escape(&root.to_string_lossy())
+    );
+    assert!(
+        service
+            .event_log()
+            .unwrap()
+            .replay_for(&EventAudience::AllPrimaries)
+            .iter()
+            .any(|event| event.kind == EventKind::ConfigChanged
+                && event.payload.contains(r#""state":"pending""#)
+                && event.payload.contains(&observed_root))
+    );
+}
+
 /// A failed read of the newly selected overlay must not remove the previous
 /// layer from the configuration that is still installed.
 #[test]

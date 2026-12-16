@@ -131,20 +131,12 @@ impl RuntimeSessionService {
                     continuation,
                     Some(ProgramHookContinuation::RetainedPrompt { .. })
                 ) {
-                    // The worker result is already audited. A later authority
-                    // or audit failure belongs to the next admission phase,
-                    // not to recovery of this completed append.
-                    return self
-                        .apply_async_program_hook_result(
-                            *plan,
-                            *result,
-                            triggering_event_completed,
-                            continuation,
-                        )
-                        .map(|applied| RuntimeTransition {
-                            applied,
-                            side_effects: Vec::new(),
-                        });
+                    // Acknowledge the audited outcome. The actor separately
+                    // prepares policy before allowing the continuation to run.
+                    return Ok(RuntimeTransition {
+                        applied: true,
+                        side_effects: Vec::new(),
+                    });
                 }
                 match self.apply_async_program_hook_result(
                     (*plan).clone(),
@@ -475,21 +467,6 @@ impl RuntimeSessionService {
                 self.record_agent_pre_shell_hook_completed(&shell_continuation, &plan.hook_id);
                 let _ = self.dispatch_stored_running_shell_actions(&continuation.turn_id)?;
             }
-        } else if let Some(ProgramHookContinuation::RetainedPrompt {
-            pane,
-            conversation,
-            command,
-            plan_index,
-        }) = continuation
-        {
-            return self.complete_retained_prompt_submit_hook(
-                &pane,
-                &conversation,
-                command,
-                plan_index,
-                &plan,
-                &result,
-            );
         } else {
             let _ = self.record_async_program_hook_diagnostic(
                 &plan,

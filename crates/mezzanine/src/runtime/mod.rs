@@ -473,7 +473,9 @@ mod service;
 #[cfg(test)]
 pub(crate) use service::coalesce_config_persistence_effects;
 pub(crate) use service::{
-    PreparedNativeCustodyContext, RuntimePreparedPromptOverlay, RuntimePromptOverlayWork,
+    PreparedNativeCustodyContext, RuntimePreparedPromptOverlay,
+    RuntimePromptHistoryPolicyObservation, RuntimePromptHistoryPolicyWork,
+    RuntimePromptOverlayWork,
 };
 /// Exposes the types module boundary.
 ///

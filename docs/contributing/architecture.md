@@ -72,12 +72,15 @@ byte-exact projection contracts. `mez-transcript-store` owns transcript reposito
 I/O; product code retains scheduling, live state application and receipt adoption.
 
 Interactive prompt admission can acknowledge preparation before a turn exists.
-Workers receive captured inputs for project-overlay preparation and canonical
-history reads. The actor validates the original pane, conversation, command
-generation, and policy before adopting the results. An overlay change observed
-at history commit refuses that submission rather than installing new policy or
-rerunning its submit hooks. Preparation feedback does not acknowledge peer
-messages or authorize inference; those effects belong to turn admission.
+Bounded workers use captured inputs for project-overlay preparation and canonical
+history reads. Each worker freshly observes the policy sources and commits its
+decision against a revocable claim bound to the original submission. The actor
+uses the single-use receipt only while live custody still matches. An overlay
+change observed by the history worker refuses that submission rather than
+installing new policy or rerunning its submit hooks. An external edit after the
+last observation may escape that check; this does not bypass in-process
+invalidation. Neither submission feedback nor a worker receipt acknowledges peer
+messages or authorizes inference. Those effects require turn admission.
 
 Warm transcript reads may reuse bounded decoded metadata and rows only after
 matching freshly read bytes. The typed tail cache is scoped to the conversation,

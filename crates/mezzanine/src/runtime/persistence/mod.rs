@@ -93,6 +93,8 @@ pub(crate) struct RuntimePersistenceComponent {
     objective_mirrors: objective_mirrors::ObjectiveMirrorQueue,
     snapshot_repository: Option<SnapshotRepository>,
     agent_transcript_store: Option<AgentTranscriptStore>,
+    /// Revokes ordinary prompt work that captured the absence of a store.
+    prompt_without_store_epoch: crate::runtime::service_state::RuntimePromptWorkerEpoch,
     token_usage_store: Option<TokenUsageStore>,
     /// Qualified mapping cache; missing means unavailable, not an empty inventory.
     accounting_projects: Option<Vec<crate::storage::token_usage::AccountingProjectRecord>>,

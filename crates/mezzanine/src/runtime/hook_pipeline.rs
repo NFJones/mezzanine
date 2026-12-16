@@ -454,30 +454,24 @@ impl RuntimeSessionService {
                 .deferred_steering_roots_are_current(&dispatch.pane_id, &dispatch.steering_receipts)
     }
 
-    /// Recheck actor-owned and external policy before advancing an exact prompt.
-    /// Local refusal is evidence about this prompt; a shared trust refresh
-    /// can change runtime policy and remains in the outer error channel.
+    /// Requalify live custody and apply only a bounded worker observation.
+    /// A shared trust failure remains distinct from a prompt-local refusal.
     fn check_retained_hook_authority(
         &mut self,
         dispatch: &super::RuntimeAgentPromptHistoryDispatch,
+        observation: Result<super::RuntimePromptHistoryPolicyObservation>,
     ) -> Result<Option<MezError>> {
         if self.require_live().is_err() || !self.retained_hook_dispatch_is_current(dispatch) {
             return Ok(Some(MezError::conflict(
                 "retained submit hook owner changed",
             )));
         }
-        self.refresh_project_trust_store_from_disk_if_changed()?;
-        if !self.retained_hook_dispatch_is_current(dispatch)
-            || self.deferred_prompt_trust_pending().is_some()
-        {
-            return Ok(Some(MezError::conflict(
-                "project trust changed during retained submission",
-            )));
+        match observation {
+            Ok(observation) => {
+                self.reconcile_prompt_policy_observation(observation, dispatch.config_generation)
+            }
+            Err(error) => Ok(Some(error)),
         }
-        if let Some(cwd) = dispatch.working_directory.as_deref() {
-            return Ok(self.check_prompt_overlay_is_current(cwd).err());
-        }
-        Ok(None)
     }
 
     fn matching_retained_prompt_hook(
@@ -530,10 +524,39 @@ impl RuntimeSessionService {
         }
     }
 
+    /// Captures policy without reading it on the actor. A cancelled prompt's
+    /// blocking check keeps its capacity until the physical worker returns.
+    pub(crate) fn capture_retained_hook_policy(
+        &self,
+        continuation: &super::ProgramHookContinuation,
+    ) -> Result<
+        Option<(
+            super::RuntimePromptHistoryPolicyWork,
+            std::sync::Arc<tokio::sync::OwnedSemaphorePermit>,
+        )>,
+    > {
+        let Some(owner) = self.matching_retained_prompt_hook(continuation) else {
+            return Ok(None);
+        };
+        if self.require_live().is_err() || !self.retained_hook_dispatch_is_current(&owner.dispatch)
+        {
+            return Ok(None);
+        }
+        let permit = match &owner.dispatch.permit {
+            Some(permit) => permit.clone(),
+            None => self.reserve_agent_source_preparation()?,
+        };
+        Ok(Some((
+            self.capture_prompt_history_policy_work(&owner.dispatch),
+            permit,
+        )))
+    }
+
     /// An already offered effect still needs its original prompt owner to issue.
     pub(crate) fn authorize_retained_prompt_hook(
         &mut self,
         continuation: &super::ProgramHookContinuation,
+        observation: Result<super::RuntimePromptHistoryPolicyObservation>,
     ) -> Result<bool> {
         let super::ProgramHookContinuation::RetainedPrompt {
             pane,
@@ -554,7 +577,7 @@ impl RuntimeSessionService {
             return Ok(false);
         }
         let dispatch = owner.dispatch.clone();
-        match self.check_retained_hook_authority(&dispatch) {
+        match self.check_retained_hook_authority(&dispatch, observation) {
             Ok(None) => Ok(true),
             refusal => {
                 self.integration.retained_prompt_hooks().remove(pane);
@@ -608,28 +631,28 @@ impl RuntimeSessionService {
     }
 
     /// Called only after the actor has authenticated and audited the worker result.
-    pub(super) fn complete_retained_prompt_submit_hook(
+    pub(crate) fn complete_retained_prompt_submit_hook(
         &mut self,
-        pane: &str,
-        conversation: &str,
-        command: u64,
-        plan_index: usize,
+        continuation: &super::ProgramHookContinuation,
         plan: &HookExecutionPlan,
         result: &HookExecutionResult,
+        observation: Result<super::RuntimePromptHistoryPolicyObservation>,
     ) -> Result<bool> {
-        let hooks = self.integration.retained_prompt_hooks();
-        if !hooks.get(pane).is_some_and(|owner| {
-            owner.dispatch.conversation_id == conversation
-                && owner.dispatch.claim_generation == command
-                && owner.plan_index == plan_index
-        }) {
+        let super::ProgramHookContinuation::RetainedPrompt {
+            pane, plan_index, ..
+        } = continuation
+        else {
+            return Ok(false);
+        };
+        if self.matching_retained_prompt_hook(continuation).is_none() {
             return Ok(false);
         }
+        let hooks = self.integration.retained_prompt_hooks();
         let Some(owner) = hooks.remove(pane) else {
             return Ok(false);
         };
         let dispatch = owner.dispatch;
-        let authority = self.check_retained_hook_authority(&dispatch);
+        let authority = self.check_retained_hook_authority(&dispatch, observation);
         if !matches!(authority, Ok(None)) {
             self.cancel_retained_hook_dispatch(&dispatch);
             if let Some(error) = authority? {

@@ -187,6 +187,7 @@ impl RuntimePersistenceComponent {
             persistence_key: candidate.persistence_key.clone(),
             checked_source,
         };
+        self.invalidate_prompt_history_for_bookkeeping(&candidate);
         self.bookkeeping_candidates.push(candidate);
         self.next_bookkeeping_generation = generation;
         Ok(RuntimeCompletionCandidateAcceptance::Accepted(witness))
@@ -201,7 +202,25 @@ impl RuntimePersistenceComponent {
         candidate.generation = self.next_bookkeeping_generation;
         // Legacy retention cannot import another generation's checked receipt.
         candidate.checked_source = None;
+        self.invalidate_prompt_history_for_bookkeeping(&candidate);
         self.bookkeeping_candidates.push(candidate);
+    }
+
+    /// Orders new unchecked authority against a prompt's worker commit, even
+    /// when accepting the candidate has not allocated any transcript rows yet.
+    fn invalidate_prompt_history_for_bookkeeping(
+        &mut self,
+        candidate: &RuntimeBookkeepingCandidate,
+    ) {
+        let conversation = &candidate.turn.conversation_id;
+        let Some(store) = self.transcript_store() else {
+            return;
+        };
+        if candidate.fences_history_at(conversation, Some(store))
+            && let Ok(path) = store.transcript_path(conversation)
+        {
+            self.invalidate_prompt_history_at_path(&path, conversation);
+        }
     }
 
     /// Claims the oldest unblocked candidate for each ordering domain.

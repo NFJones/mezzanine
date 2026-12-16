@@ -507,6 +507,53 @@ fn overlay_layer_is_trusted(service: &RuntimeSessionService, overlay_path: &Path
         .trusted
 }
 
+/// Incremental discovery must compose the same root-to-leaf order as a cold load.
+#[test]
+fn prompt_overlay_parent_insertion_preserves_nested_precedence() {
+    let root = temp_root("runtime-overlay-parent-insertion");
+    let project = root.join("repo");
+    let nested = project.join("sub");
+    let parent_overlay = project.join(".mezzanine/config.toml");
+    let child_overlay = nested.join(".mezzanine/config.toml");
+    fs::create_dir_all(project.join(".git")).unwrap();
+    let write_overlay = |path: &Path, lines| {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let version = crate::config::CURRENT_CONFIG_SCHEMA_VERSION;
+        fs::write(
+            path,
+            format!("version = {version}\n[history]\nlines = {lines}\n"),
+        )
+        .unwrap();
+    };
+    write_overlay(&child_overlay, 11);
+    let make_service = || {
+        let mut service = test_runtime_service();
+        service.set_pane_current_working_directory("%1".to_string(), nested.clone());
+        service.set_project_trust_store(overlay_trust_store(&project, &nested, None), None);
+        service
+    };
+    let mut warm = make_service();
+    warm.refresh_project_config_layers_for_pane("%1").unwrap();
+    assert_eq!(warm.terminal_history_limit(), 11);
+
+    write_overlay(&parent_overlay, 13);
+    let mut cold = make_service();
+    cold.refresh_project_config_layers_for_pane("%1").unwrap();
+    warm.refresh_project_config_layers_for_pane("%1").unwrap();
+    assert_eq!(cold.terminal_history_limit(), 11);
+    assert_eq!(warm.terminal_history_limit(), cold.terminal_history_limit());
+    let overlay_order = |service: &crate::runtime::RuntimeSessionService| {
+        service
+            .config_layers()
+            .iter()
+            .filter(|layer| layer.scope == ConfigScope::ProjectOverlay)
+            .map(|layer| layer.path.clone().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(overlay_order(&warm), [parent_overlay, child_overlay]);
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// Verifies an overlay under a marker-less nested root never applies while the
 /// deepest stored decision for that root is rejected or revoked.
 ///

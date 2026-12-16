@@ -628,6 +628,10 @@ pub(crate) struct RuntimeAgentPromptOverlayDispatch {
     pub claim_generation: u64,
     pub prompt: String,
     pub work: Option<crate::runtime::RuntimePromptOverlayWork>,
+    /// Exact immutable selection at submission, before the worker is issued.
+    pub frozen_history: Option<crate::runtime::control::RuntimeFrozenReplayHistory>,
+    pub history_epoch: Option<RuntimePromptWorkerEpoch>,
+    pub worker_receipt: Option<RuntimePromptWorkerReceipt>,
     pub permit: std::sync::Arc<tokio::sync::OwnedSemaphorePermit>,
 }
 
@@ -649,6 +653,8 @@ pub(crate) struct RuntimeAgentPromptHistoryDispatch {
     pub config_generation: u64,
     /// Effective workspace whose configuration and submit hooks admitted the prompt.
     pub working_directory: Option<std::path::PathBuf>,
+    /// Ordered targets verified before the original submit hooks ran.
+    pub resolved_overlay_sources: Option<Vec<std::path::PathBuf>>,
     /// Compaction epoch that admitted the prompt-history worker.
     pub compaction_epoch: u64,
     /// Retained transcript count visible when history work was captured.
@@ -663,6 +669,14 @@ pub(crate) struct RuntimeAgentPromptHistoryDispatch {
     pub history_work: crate::runtime::control::RuntimeAgentPromptHistoryWork,
     /// Exact disk source pinned at dispatch; retained after worker inputs move.
     pub history_admission: Option<crate::runtime::persistence::RuntimeTranscriptAdmissionStamp>,
+    /// The ordinary source at dispatch, including an absent transcript store.
+    pub history_epoch: Option<RuntimePromptWorkerEpoch>,
+    /// Source observation installed only by the history worker before handoff.
+    pub policy_observation: Option<Box<crate::runtime::RuntimePromptHistoryPolicyObservation>>,
+    /// Context documents and durable objective read by the same worker.
+    pub context_inputs: Option<crate::runtime::agent::RuntimePreparedPromptContextInputs>,
+    /// Issued only after the original worker finishes its source comparison.
+    pub worker_receipt: Option<RuntimePromptWorkerReceipt>,
     /// Shared preparation slot until the native read exits. Non-adapter
     /// service callers can still execute their captured history directly.
     pub permit: Option<std::sync::Arc<tokio::sync::OwnedSemaphorePermit>>,
@@ -697,7 +711,7 @@ impl RuntimeAgentCommandLifecyclePhase {
 }
 
 /// Identity and phase retained while one pane owns a deferred command.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) struct RuntimeAgentCommandLifecycle {
     /// Unique pane-local command identity.
     pub command_id: u64,
@@ -705,6 +719,190 @@ pub(crate) struct RuntimeAgentCommandLifecycle {
     pub conversation_id: String,
     /// Current non-terminal transaction phase.
     pub phase: RuntimeAgentCommandLifecyclePhase,
+    /// Only issued prompt preparation owns an off-actor decision.
+    pub prompt_claim: Option<(mez_core::ids::ClientId, RuntimePromptWorkerClaim)>,
+}
+
+impl Drop for RuntimeAgentCommandLifecycle {
+    fn drop(&mut self) {
+        // Actor cancellation can drop the service without running its normal
+        // command drain. A detached worker must lose the original claim too.
+        if let Some((_, claim)) = self.prompt_claim.take() {
+            claim.revoke();
+        }
+    }
+}
+
+/// A worker decision is single-use and shares its state with the exact actor
+/// lifecycle that can revoke it. No filesystem or actor data is behind it.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RuntimePromptWorkerClaim {
+    state: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    policy: RuntimePromptWorkerEpoch,
+    history: Option<RuntimePromptWorkerEpoch>,
+}
+
+/// Shared ordering point for a captured policy image. The live owner retires
+/// the old epoch before changing policy; workers only lock it at commit.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RuntimePromptWorkerEpoch(std::sync::Arc<std::sync::Mutex<bool>>);
+
+impl RuntimePromptWorkerEpoch {
+    pub(crate) fn advance(&mut self) {
+        self.invalidate();
+        *self = Self::default();
+    }
+
+    pub(crate) fn invalidate(&self) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+    }
+
+    /// Checks whether an actor-owned source still permits a physical start.
+    /// The epoch lock is released before the caller performs any I/O.
+    pub(crate) fn is_current(&self) -> bool {
+        self.while_current(|| true)
+    }
+
+    fn while_current(&self, action: impl FnOnce() -> bool) -> bool {
+        let Ok(invalidated) = self.0.lock() else {
+            return false;
+        };
+        !*invalidated && action()
+    }
+}
+
+/// Proof of a worker decision, tied to the exact original claim allocation.
+/// Cloning a dispatch does not duplicate the right to consume this receipt.
+#[derive(Debug, Clone)]
+pub(crate) struct RuntimePromptWorkerReceipt {
+    claim: RuntimePromptWorkerClaim,
+    admitted: bool,
+}
+
+impl RuntimePromptWorkerReceipt {
+    /// A refusal may carry trust evidence but cannot authorize prompt effects.
+    pub(crate) fn admitted(&self) -> bool {
+        self.admitted
+    }
+}
+
+impl RuntimePromptWorkerClaim {
+    const PENDING: u8 = 0;
+    const COMMITTED: u8 = 1;
+    const REVOKED: u8 = 2;
+    const CONSUMED: u8 = 3;
+
+    pub(crate) fn new(
+        policy: RuntimePromptWorkerEpoch,
+        history: Option<RuntimePromptWorkerEpoch>,
+    ) -> Self {
+        Self {
+            policy,
+            history,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn commit(self, admitted: bool) -> Option<RuntimePromptWorkerReceipt> {
+        self.advance_current(Self::PENDING, Self::COMMITTED)
+            .then_some(RuntimePromptWorkerReceipt {
+                claim: self,
+                admitted,
+            })
+    }
+
+    pub(crate) fn consume(&self, receipt: &RuntimePromptWorkerReceipt) -> bool {
+        std::sync::Arc::ptr_eq(&self.state, &receipt.claim.state)
+            && self.advance_current(Self::COMMITTED, Self::CONSUMED)
+    }
+
+    // Commit and consumption take both locks in policy/history order.
+    // No actor mutation or filesystem work runs inside this critical section.
+    fn advance_current(&self, from: u8, to: u8) -> bool {
+        self.policy.while_current(|| match &self.history {
+            Some(history) => history.while_current(|| self.transition(from, to)),
+            None => self.transition(from, to),
+        })
+    }
+
+    pub(crate) fn revoke(&self) {
+        // If the worker already committed, this inhibits the still-unissued
+        // actor effects without pretending the worker decision never happened.
+        self.transition(Self::PENDING, Self::REVOKED);
+        self.transition(Self::COMMITTED, Self::REVOKED);
+    }
+
+    fn transition(&self, from: u8, to: u8) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.state
+            .compare_exchange(from, to, Relaxed, Relaxed)
+            .is_ok()
+    }
+}
+
+#[cfg(test)]
+mod prompt_worker_claim_tests {
+    use super::*;
+
+    #[test]
+    fn prompt_worker_receipt_is_exact_and_consumed_once() {
+        let owner = RuntimePromptWorkerClaim::default();
+        let foreign = RuntimePromptWorkerClaim::default();
+        let receipt = owner.clone().commit(false).unwrap();
+        assert!(!receipt.admitted());
+        assert!(owner.clone().commit(true).is_none());
+        assert!(!foreign.consume(&receipt));
+        assert!(owner.consume(&receipt));
+        assert!(!owner.consume(&receipt.clone()));
+    }
+
+    #[test]
+    fn prompt_worker_receipt_is_fenced_by_both_source_epochs() {
+        for invalidate_policy in [false, true] {
+            for commit_first in [false, true] {
+                let mut policy = RuntimePromptWorkerEpoch::default();
+                let mut history = RuntimePromptWorkerEpoch::default();
+                let old = RuntimePromptWorkerClaim::new(policy.clone(), Some(history.clone()));
+                let receipt = commit_first.then(|| old.clone().commit(true).unwrap());
+                if invalidate_policy {
+                    policy.advance();
+                } else {
+                    history.advance();
+                }
+                match receipt {
+                    Some(receipt) => assert!(!old.consume(&receipt)),
+                    None => assert!(old.commit(true).is_none()),
+                }
+                let current = RuntimePromptWorkerClaim::new(policy, Some(history));
+                let receipt = current.clone().commit(true).unwrap();
+                assert!(receipt.admitted());
+                assert!(current.consume(&receipt));
+            }
+        }
+    }
+
+    #[test]
+    fn prompt_worker_claim_drops_with_original_command_owner() {
+        for commit_first in [false, true] {
+            let worker = RuntimePromptWorkerClaim::default();
+            let owner = RuntimeAgentCommandLifecycle {
+                command_id: 1,
+                conversation_id: "original".into(),
+                phase: RuntimeAgentCommandLifecyclePhase::Claimed,
+                prompt_claim: Some((mez_core::ids::ClientId::new('c', 1), worker.clone())),
+            };
+            let committed = commit_first.then(|| worker.clone().commit(true).unwrap());
+            drop(owner);
+            if let Some(receipt) = committed {
+                assert!(!worker.consume(&receipt));
+            } else {
+                assert!(worker.commit(true).is_none());
+            }
+        }
+    }
 }
 
 /// One deferred record-browser refresh handed to a worker.

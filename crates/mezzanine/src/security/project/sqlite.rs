@@ -156,6 +156,37 @@ pub(super) fn save(database_path: &Path, store: &ProjectTrustStore) -> Result<()
     save_once(database_path, store)
 }
 
+/// Runs maintenance only against an existing, fully published trust image.
+/// The immediate transaction orders the action against trust writers in other
+/// processes without creating, migrating, or changing trust records.
+pub(super) fn with_current_revision(
+    path: &Path,
+    expected: &ProjectTrustRevision,
+    maintain: impl FnOnce(),
+) -> Result<()> {
+    reject_symlink(path)?;
+    if !path_exists(path) {
+        return Ok(());
+    }
+    let mut connection =
+        Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .map_err(database_error)?;
+    // Maintenance is best effort; don't queue behind a competing trust writer.
+    connection
+        .busy_timeout(Duration::ZERO)
+        .map_err(database_error)?;
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(database_error)?;
+    if schema_version(&transaction)? == TRUST_SCHEMA_VERSION
+        && migration_completed(&transaction, LEGACY_TRUST_FILE_NAME)?
+        && &snapshot(read_store(&transaction)?).revision == expected
+    {
+        maintain();
+    }
+    Ok(())
+}
+
 /// Creates the trust schema and publishes its version atomically.
 fn create_schema(connection: &mut Connection) -> Result<()> {
     let transaction = connection

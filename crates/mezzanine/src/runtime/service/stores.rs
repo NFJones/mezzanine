@@ -168,7 +168,7 @@ impl RuntimeSessionService {
         &mut self,
         event: crate::runtime::PersistenceEvent,
     ) -> Result<crate::runtime::RuntimeTransition> {
-        self.apply_persistence_transition_from_store(event, None, None)
+        self.apply_persistence_transition_from_store(event, None, None, false)
     }
 
     /// A physical ordinary callback carries the store of the actor-authenticated
@@ -179,6 +179,7 @@ impl RuntimeSessionService {
         event: crate::runtime::PersistenceEvent,
         transcript_store: Option<&crate::storage::transcript::AgentTranscriptStore>,
         observed_write_failure: Option<(bool, MezError)>,
+        defer_retained_trust_wake: bool,
     ) -> Result<crate::runtime::RuntimeTransition> {
         let completed_transcript = match &event {
             crate::runtime::PersistenceEvent::TranscriptCompleted {
@@ -218,7 +219,11 @@ impl RuntimeSessionService {
                     Ok(false) => "unchanged_or_unowned",
                     Err(_) => "failed",
                 };
-                self.observe_retained_steering_trust_audit(&receipt)?;
+                if !defer_retained_trust_wake
+                    || !matches!(receipt.status(), AuditAppendStatus::Accepted)
+                {
+                    self.observe_retained_steering_trust_audit(&receipt)?;
+                }
                 // The physical failure is evidence in its own right. A Stop
                 // can retire the prompt's wake claim, not its audit result.
                 if receipt.worker_joined()

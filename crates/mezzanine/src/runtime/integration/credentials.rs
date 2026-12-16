@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::security::auth::{AuthStore, DEFAULT_PROVIDER_AUTH_REFRESH_LEEWAY_SECONDS};
 use crate::security::project::{ProjectTrustRevision, ProjectTrustStore};
@@ -9,7 +10,7 @@ use crate::security::project::{ProjectTrustRevision, ProjectTrustStore};
 /// Owns credential and trust-store bindings used by product integrations.
 #[derive(Debug)]
 pub(super) struct RuntimeCredentialState {
-    auth_store: Option<AuthStore>,
+    auth_store: Option<Arc<AuthStore>>,
     provider_auth_refresh_leeway_seconds: u64,
     project_trust_store: Option<ProjectTrustStore>,
     project_trust_database_path: Option<PathBuf>,
@@ -31,12 +32,16 @@ impl Default for RuntimeCredentialState {
 }
 
 impl RuntimeCredentialState {
-    pub(super) fn auth_store(&self) -> Option<&AuthStore> {
+    pub(super) fn auth_store_binding(&self) -> Option<&Arc<AuthStore>> {
         self.auth_store.as_ref()
     }
 
+    pub(super) fn auth_store(&self) -> Option<&AuthStore> {
+        self.auth_store.as_deref()
+    }
+
     pub(super) fn set_auth_store(&mut self, store: Option<AuthStore>) {
-        self.auth_store = store;
+        self.auth_store = store.map(Arc::new);
     }
 
     pub(super) fn provider_auth_refresh_leeway_seconds(&self) -> u64 {

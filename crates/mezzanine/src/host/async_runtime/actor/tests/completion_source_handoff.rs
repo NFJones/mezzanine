@@ -23,9 +23,47 @@ impl Drop for FixtureRoot {
 
 /// With only one slot free, the overlay must transfer it to prompt history.
 /// Stop cancels adoption, not custody of the running native worker's slot.
+/// Only the replacement prompt may commit the waiting peer occurrence.
 #[tokio::test(flavor = "current_thread")]
 async fn prompt_history_native_worker_retains_capacity_after_stop() {
+    qualify_prompt_history_peer_receipt(PromptReceiveFault::Presentation).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn prompt_history_peer_receipt_recovers_original_turn() {
+    for fault in [
+        PromptReceiveFault::AfterContext,
+        PromptReceiveFault::AfterCursor,
+    ] {
+        qualify_prompt_history_peer_receipt(fault).await;
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn prompt_history_peer_precommit_refusal_preserves_unread_message() {
+    qualify_prompt_history_peer_receipt(PromptReceiveFault::BeforeCommit).await;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PromptReceiveFault {
+    Presentation,
+    BeforeCommit,
+    AfterContext,
+    AfterCursor,
+}
+
+async fn qualify_prompt_history_peer_receipt(fault: PromptReceiveFault) {
+    use crate::config::{ConfigFormat, ConfigLayer, ConfigScope};
+    use crate::host::async_runtime::{
+        AsyncAgentProviderServiceConfig, AsyncRuntimeSideEffectServiceConfig,
+        run_async_agent_provider_service, run_async_persistence_side_effect_service,
+        tests::fixtures::{
+            async_provider_concurrency_read_http_request,
+            async_provider_concurrency_write_chat_content_response,
+        },
+    };
     use futures_util::FutureExt;
+    use mez_agent::messaging::{Envelope, MessageScope, Recipient};
 
     let root = FixtureRoot(std::env::temp_dir().join(format!(
         "mez-prompt-native-capacity-{:032x}",
@@ -37,14 +75,60 @@ async fn prompt_history_native_worker_retains_capacity_after_stop() {
     service.set_agent_transcript_store(crate::storage::transcript::AgentTranscriptStore::new(
         root.0.join("transcripts"),
     ));
+    let listener = if matches!(
+        fault,
+        PromptReceiveFault::Presentation | PromptReceiveFault::BeforeCommit
+    ) {
+        None
+    } else {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        service.set_auth_store(crate::security::auth::AuthStore::new(
+            crate::security::auth::AuthPaths::under_config_root(&root.0),
+        ));
+        service
+            .replace_config_layers(vec![ConfigLayer {
+                name: "prompt-receive-provider".into(),
+                path: None,
+                format: ConfigFormat::Toml,
+                scope: ConfigScope::Primary,
+                trusted: true,
+                text: format!(
+                    r#"
+[agents]
+default_provider = "local-chat"
+default_model_profile = "default"
+session_title_policy = "first_prompt"
+[providers.local-chat]
+kind = "openai-compatible"
+base_url = "http://{address}/v1"
+models = ["local-chat-model"]
+default_model = "local-chat-model"
+[providers.local-chat.options]
+maap_output = "structured_json"
+structured_output = "json_schema"
+[model_profiles.default]
+provider = "local-chat"
+model = "local-chat-model"
+"#
+                ),
+            }])
+            .unwrap();
+        Some(listener)
+    };
     let primary = service
         .attach_primary("prompt-primary", true, Size::new(160, 24).unwrap(), 10)
         .unwrap();
+    if listener.is_some() {
+        service
+            .start_initial_pane_process(Some("cat >/dev/null"))
+            .unwrap();
+    }
     service
         .agent_shell_store_mut()
         .enter_or_resume("%1")
         .unwrap();
-    let (_handle, mut actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+    let (handle, mut actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
     let held = (0..7)
         .map(|_| actor.service.reserve_agent_source_preparation().unwrap())
         .collect::<Vec<_>>();
@@ -93,6 +177,58 @@ async fn prompt_history_native_worker_retains_capacity_after_stop() {
         Box::pin(actor.handle_request(overlay)).await;
         started.notified().await;
 
+        // Put one original occurrence in the delivery ledger without running a
+        // separate idle-receive sweep. Only prompt admission may consume it.
+        let now = crate::runtime::current_unix_millis();
+        let recipient = actor
+            .service
+            .ensure_runtime_message_identity("agent-%1", None, "agent", &[], now)
+            .unwrap()
+            .agent_id;
+        let sender = actor
+            .service
+            .ensure_runtime_message_identity("agent-prompt-fixture", None, "agent", &[], now)
+            .unwrap();
+        actor
+            .service
+            .message_service_mut()
+            .subscribe_from_retained_start(&recipient)
+            .unwrap();
+        let cursor = |service: &crate::runtime::RuntimeSessionService| {
+            service
+                .message_service()
+                .subscription(&recipient)
+                .unwrap()
+                .last_sequence
+        };
+        let before = cursor(&actor.service);
+        let payload = "one retained prompt message";
+        let message_id = "prompt-fixture-mail";
+        let sender_id = sender.agent_id.clone();
+        let accepted = actor
+            .service
+            .message_service_mut()
+            .accept_at_with_scope(
+                &sender_id,
+                Envelope {
+                    protocol: "mmp/1",
+                    id: message_id.into(),
+                    message_type: "send".into(),
+                    time: format!("runtime:{now}"),
+                    sender,
+                    recipient: Recipient::Agent(recipient.clone()),
+                    correlation_id: None,
+                    ttl_ms: None,
+                    content_type: "text/plain; charset=utf-8".into(),
+                    payload: payload.into(),
+                    extension_fields: Vec::new(),
+                },
+                MessageScope::Session,
+                now,
+            )
+            .unwrap();
+        assert_eq!(cursor(&actor.service), before);
+
         let stop = actor
             .service
             .execute_agent_shell_command(&primary, "/stop")
@@ -104,35 +240,853 @@ async fn prompt_history_native_worker_retains_capacity_after_stop() {
 
         let history = next_completion(&mut actor).await;
         assert!(
-            matches!(&history, AsyncRuntimeRequest::CompleteAgentPromptHistoryPreparation { history, worker_elapsed_ms: Some(_), .. } if history.is_ok())
+            matches!(&history, AsyncRuntimeRequest::CompleteAgentPromptHistoryPreparation { dispatch, history, worker_elapsed_ms: Some(_), .. }
+                if history.is_ok() && dispatch.worker_receipt.is_none()),
+            "the cancelled worker can finish the read but must not commit"
         );
         // Capacity comes back when native work exits, not when the actor
         // processes the callback (which is still held by this fixture).
         assert!(actor.service.reserve_agent_source_preparation().is_ok());
         Box::pin(actor.handle_request(history)).await;
         assert!(actor.service.agent_turn_ledger().turns().is_empty());
+        assert!(actor.service.agent_turn_contexts().is_empty());
         assert!(actor.service.pending_agent_provider_tasks().is_empty());
+        assert!(
+            actor
+                .service
+                .snapshot_unsettled_received_peer_message_presentations()
+                .is_empty()
+        );
+        assert_eq!(cursor(&actor.service), before);
+        let pending = actor
+            .service
+            .message_service()
+            .receive_subscribed(&recipient, now, 2)
+            .unwrap();
+        assert_eq!(pending.messages.len(), 1);
+        assert_eq!(pending.messages[0].sequence, accepted.sequence);
+
+        match fault {
+            PromptReceiveFault::Presentation => actor
+                .service
+                .fail_next_received_peer_message_presentation_for_tests(),
+            PromptReceiveFault::BeforeCommit => {
+                actor.service.fail_next_peer_message_turn_commit_for_tests()
+            }
+            PromptReceiveFault::AfterContext => actor
+                .service
+                .fail_next_peer_message_receive_after_context_storage_for_tests(),
+            PromptReceiveFault::AfterCursor => actor
+                .service
+                .fail_next_peer_message_receive_after_cursor_advance_for_tests(),
+        }
+        actor
+            .service
+            .execute_agent_shell_control_command(&primary, "distinct replacement prompt")
+            .unwrap();
+        actor.dispatch_pending_agent_prompt_history();
+        let overlay = next_completion(&mut actor).await;
+        Box::pin(actor.handle_request(overlay)).await;
+        let history = next_completion(&mut actor).await;
+        assert!(
+            matches!(&history, AsyncRuntimeRequest::CompleteAgentPromptHistoryPreparation { dispatch, history, .. }
+                if history.is_ok() && dispatch.worker_receipt.as_ref().is_some_and(|receipt| receipt.admitted()))
+        );
+        assert_eq!(
+            cursor(&actor.service),
+            before,
+            "worker commit alone cannot acknowledge mail"
+        );
+        Box::pin(actor.handle_request(history)).await;
+        if fault == PromptReceiveFault::BeforeCommit {
+            assert_eq!(cursor(&actor.service), before);
+            assert!(actor.service.agent_turn_ledger().turns().is_empty());
+            assert!(actor.service.agent_turn_contexts().is_empty());
+            assert!(actor.service.pending_agent_provider_tasks().is_empty());
+            assert!(
+                actor
+                    .service
+                    .snapshot_unsettled_received_peer_message_presentations()
+                    .is_empty()
+            );
+            assert!(!actor.service.agent_command_is_active("%1"));
+
+            actor
+                .service
+                .execute_agent_shell_control_command(&primary, "retry after refused receive")
+                .unwrap();
+            actor.dispatch_pending_agent_prompt_history();
+            let overlay = next_completion(&mut actor).await;
+            Box::pin(actor.handle_request(overlay)).await;
+            let history = next_completion(&mut actor).await;
+            assert_eq!(cursor(&actor.service), before);
+            Box::pin(actor.handle_request(history)).await;
+        }
+        let [original] = actor.service.agent_turn_ledger().turns() else {
+            panic!("expected one replacement turn for {fault:?}");
+        };
+        let turn_id = original.turn_id.clone();
+        if matches!(
+            fault,
+            PromptReceiveFault::AfterContext | PromptReceiveFault::AfterCursor
+        ) {
+            assert!(actor.service.pending_agent_provider_tasks().is_empty());
+            assert_eq!(
+                cursor(&actor.service),
+                if fault == PromptReceiveFault::AfterContext {
+                    before
+                } else {
+                    accepted.sequence
+                },
+                "{fault:?}"
+            );
+            assert_eq!(
+                actor
+                    .service
+                    .snapshot_unsettled_received_peer_message_presentations()
+                    .len(),
+                usize::from(fault == PromptReceiveFault::AfterCursor),
+                "snapshots cannot publish a pre-cursor receipt"
+            );
+            assert!(actor.service.agent_turn_contexts().contains_key(&turn_id));
+
+            // Normal delivery maintenance reconciles the canonical receive,
+            // not the prompt. It must release the exact queued turn once.
+            for generation in [1, 2] {
+                let previous_sources = actor.ready_dispatch_sources();
+                actor
+                    .service
+                    .apply_peer_message_delivery_timer(now, generation)
+                    .unwrap();
+                actor.queue_newly_ready_dispatch_sources(previous_sources);
+                let tasks = actor.service.pending_agent_provider_tasks();
+                assert_eq!(tasks.len(), 1, "{fault:?}, sweep {generation}");
+                assert_eq!(tasks[0].turn_id, turn_id);
+            }
+        }
+        assert_eq!(cursor(&actor.service), accepted.sequence);
+        assert!(
+            actor
+                .service
+                .message_service()
+                .receive_subscribed(&recipient, now, 2)
+                .unwrap()
+                .messages
+                .is_empty()
+        );
+        let turns = actor.service.agent_turn_ledger().turns();
+        let [turn] = turns else {
+            panic!("expected only the replacement turn, got {turns:?}");
+        };
+        assert_eq!(turn.turn_id, turn_id);
+        if fault == PromptReceiveFault::Presentation {
+            let receipts = actor
+                .service
+                .snapshot_unsettled_received_peer_message_presentations();
+            let [receipt] = receipts.as_slice() else {
+                panic!("expected one retained receipt, got {receipts:?}");
+            };
+            assert_eq!(receipt.turn_id, turn.turn_id);
+            assert_eq!(receipt.conversation_id, turn.conversation_id);
+            assert_eq!(receipt.recipient_agent_id, recipient.as_str());
+            assert_eq!(receipt.sequence, accepted.sequence);
+            assert_eq!(
+                receipt.identity,
+                format!(
+                    "peer-message recipient={recipient} sequence={} id={message_id}",
+                    accepted.sequence
+                )
+            );
+        }
+        let context = &actor.service.agent_turn_contexts()[&turn.turn_id];
+        assert_eq!(
+            context
+                .blocks()
+                .iter()
+                .filter(|block| block.label.contains(message_id) && block.content.contains(payload))
+                .count(),
+            1
+        );
+        assert!(
+            !context
+                .blocks()
+                .iter()
+                .any(|block| block.content == "held prompt")
+        );
         assert!(
             still_occupied,
             "Stop released capacity before native history exited"
         );
+        (turn_id, payload)
     };
     let outcome = tokio::time::timeout(
         std::time::Duration::from_secs(12),
         std::panic::AssertUnwindSafe(scenario).catch_unwind(),
     )
     .await;
-    drop(actor);
     drop(held);
     let joined = tokio::time::timeout(std::time::Duration::from_secs(5), workers.join()).await;
-    if let Err(panic) = outcome.expect("native prompt capacity scenario timed out") {
-        std::panic::resume_unwind(panic);
+    let (turn_id, payload) = match outcome.expect("native prompt capacity scenario timed out") {
+        Ok(original) => original,
+        Err(panic) => std::panic::resume_unwind(panic),
+    };
+    assert_eq!(
+        joined.unwrap().unwrap(),
+        if fault == PromptReceiveFault::BeforeCommit {
+            6
+        } else {
+            4
+        }
+    );
+
+    if let Some(listener) = listener {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let client = async {
+            let done = AtomicBool::new(false);
+            let provider = Box::pin(run_async_agent_provider_service(
+                &handle,
+                AsyncAgentProviderServiceConfig::new(1)
+                    .unwrap()
+                    .with_idle_interval(Duration::from_millis(5))
+                    .unwrap(),
+                |_, _| done.load(Ordering::SeqCst),
+            ));
+            let observe = async {
+                loop {
+                    run_async_persistence_side_effect_service(
+                        &handle,
+                        AsyncRuntimeSideEffectServiceConfig {
+                            max_polls: 4,
+                            drain_limit: 64,
+                            idle_interval: Duration::from_millis(1),
+                        },
+                        |_, _| false,
+                    )
+                    .await
+                    .unwrap();
+                    let (state, _) = handle
+                        .provider_turn_state_and_ownership_for_tests(&turn_id)
+                        .await
+                        .unwrap();
+                    match state {
+                        Some(mez_agent::AgentTurnState::Completed) => break,
+                        Some(mez_agent::AgentTurnState::Running) => (),
+                        other => panic!("unexpected recovered turn state: {other:?}"),
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                done.store(true, Ordering::SeqCst);
+            };
+            let server = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let request = async_provider_concurrency_read_http_request(&mut stream).await;
+                assert_eq!(request.matches(payload).count(), 1);
+                assert_eq!(request.matches("distinct replacement prompt").count(), 1);
+                let response = serde_json::json!({
+                    "rationale": "complete the recovered prompt",
+                    "actions": [{
+                        "type": "say",
+                        "status": "final",
+                        "content_type": "text/plain; charset=utf-8",
+                        "text": "recovered prompt executed"
+                    }]
+                });
+                async_provider_concurrency_write_chat_content_response(
+                    &mut stream,
+                    "local-chat-model",
+                    &response.to_string(),
+                )
+                .await;
+            };
+            let provider_scenario = async { tokio::join!(provider, observe, server).0 };
+            let outcome = std::panic::AssertUnwindSafe(tokio::time::timeout(
+                Duration::from_secs(10),
+                provider_scenario,
+            ))
+            .catch_unwind()
+            .await;
+            handle.shutdown().await.unwrap();
+            outcome
+        };
+        let (outcome, mut exit) = tokio::join!(
+            Box::pin(client),
+            Box::pin(async move { Box::new(actor.run().await) })
+        );
+        let retirement = exit.service.terminate_all_pane_processes();
+        let diagnostic = || {
+            exit.service
+                .pane_screen("%1")
+                .map(|screen| screen.normal_content_lines())
+        };
+        let report = match outcome {
+            Ok(Ok(report)) => report.unwrap(),
+            Ok(Err(_)) => panic!(
+                "recovered provider timed out for {fault:?}: {:?}",
+                diagnostic()
+            ),
+            Err(panic) => {
+                eprintln!("{fault:?}: {:?}", diagnostic());
+                std::panic::resume_unwind(panic);
+            }
+        };
+        assert_eq!(report.executions, 1);
+        assert_eq!(exit.service.agent_turn_ledger().turns().len(), 1);
+        assert!(exit.service.pending_agent_provider_tasks().is_empty());
+        retirement.unwrap();
     }
-    assert_eq!(joined.unwrap().unwrap(), 2);
 }
 
-/// A disk edit which has not advanced the runtime configuration generation
-/// must still refuse the worker result before the prompt reaches history.
+/// Source replacement must prevent history adoption in either order. If the
+/// worker commits first, the actor must still refuse its undelivered receipt.
+#[tokio::test(flavor = "current_thread")]
+async fn prompt_history_worker_is_fenced_across_source_replacement() {
+    use crate::config::{ConfigFormat, ConfigLayer, ConfigScope};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Change {
+        Detach,
+        Store,
+        AttachStore,
+        Policy,
+        Objective,
+        ConfigRoot,
+        ContextDocument,
+    }
+    for (change, commit_first) in [
+        Change::Detach,
+        Change::Store,
+        Change::AttachStore,
+        Change::Policy,
+        Change::Objective,
+        Change::ConfigRoot,
+        Change::ContextDocument,
+    ]
+    .into_iter()
+    .flat_map(|change| [(change, false), (change, true)])
+    {
+        let root = FixtureRoot(std::env::temp_dir().join(format!(
+            "mez-prompt-source-replacement-{:032x}",
+            rand::random::<u128>()
+        )));
+        std::fs::create_dir(&root.0).unwrap();
+        let mut service = crate::test_support::runtime::RuntimeServiceFixture::new().build();
+        service.set_pane_current_working_directory("%1", root.0.clone());
+        if matches!(change, Change::ContextDocument) {
+            service.set_config_root(root.0.join("config"));
+        }
+        if !matches!(change, Change::AttachStore) {
+            service.set_agent_transcript_store(
+                crate::storage::transcript::AgentTranscriptStore::new(root.0.join("original")),
+            );
+        }
+        let size = Size::new(160, 24).unwrap();
+        let primary = service
+            .attach_primary("prompt-source", true, size, 10)
+            .unwrap();
+        service
+            .agent_shell_store_mut()
+            .enter_or_resume("%1")
+            .unwrap();
+        let (_handle, mut actor) =
+            AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+        let workers = actor.retain_history_workers_for_tests();
+        let (started, release) = workers.hold_next_native_prompt();
+
+        actor
+            .service
+            .execute_agent_shell_control_command(&primary, "held source")
+            .unwrap();
+        actor.dispatch_pending_agent_prompt_history();
+        let overlay = next_completion(&mut actor).await;
+        assert!(
+            matches!(&overlay, AsyncRuntimeRequest::CompleteAgentPromptOverlayPreparation { dispatch, .. }
+            if dispatch.worker_receipt.is_some())
+        );
+        Box::pin(actor.handle_request(overlay)).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+
+        let (committed, release) = if commit_first {
+            release.send(()).unwrap();
+            (Some(next_completion(&mut actor).await), None)
+        } else {
+            (None, Some(release))
+        };
+        match change {
+            Change::Detach => actor.service.detach_primary(&primary, size).unwrap(),
+            Change::Store | Change::AttachStore => actor.service.set_agent_transcript_store(
+                crate::storage::transcript::AgentTranscriptStore::new(root.0.join("replacement")),
+            ),
+            Change::ConfigRoot => actor.service.set_config_root(root.0.join("config-root")),
+            Change::ContextDocument => {
+                let reply = actor
+                    .service
+                    .execute_agent_shell_control_command(
+                        &primary,
+                        "/context-doc create --scope global --title 'Updated context'",
+                    )
+                    .unwrap();
+                assert!(reply.contains("context document created"), "{reply}");
+            }
+            Change::Objective => {
+                let reply = actor
+                    .service
+                    .execute_agent_shell_control_command(
+                        &primary,
+                        "/objective Preserve the latest objective",
+                    )
+                    .unwrap();
+                assert!(reply.contains("source=user"), "{reply}");
+            }
+            Change::Policy => {
+                actor
+                    .service
+                    .replace_config_layers(vec![ConfigLayer {
+                        name: "held-prompt-policy".into(),
+                        path: None,
+                        format: ConfigFormat::Toml,
+                        scope: ConfigScope::Primary,
+                        trusted: true,
+                        text: "[history]\nlines = 701\n".into(),
+                    }])
+                    .unwrap();
+                assert_eq!(actor.service.terminal_history_limit(), 701);
+            }
+        }
+        let completion = if let Some(completion) = committed {
+            completion
+        } else {
+            release.unwrap().send(()).unwrap();
+            next_completion(&mut actor).await
+        };
+        assert!(
+            matches!(&completion, AsyncRuntimeRequest::CompleteAgentPromptHistoryPreparation { dispatch, history, .. }
+            if history.is_ok() && dispatch.history_admission.is_some() != matches!(change, Change::AttachStore) &&
+                match &dispatch.worker_receipt {
+                    Some(receipt) => commit_first && receipt.admitted(),
+                    None => !commit_first,
+                }),
+            "{change:?}, commit_first={commit_first}"
+        );
+        Box::pin(actor.handle_request(completion)).await;
+        assert!(!actor.service.agent_command_is_active("%1"));
+        assert!(actor.service.agent_turn_ledger().turns().is_empty());
+        assert!(actor.service.pending_agent_provider_tasks().is_empty());
+        drop(actor);
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), workers.join())
+                .await
+                .unwrap()
+                .unwrap(),
+            2
+        );
+    }
+}
+
+/// Removing a frozen source must invalidate the queued overlay before any worker starts.
+#[tokio::test(flavor = "current_thread")]
+async fn queued_prompt_overlay_refuses_removed_frozen_replay_binding() {
+    let (_fixture, mut service, primary) = super::replay_epoch_publication::setup();
+    let original = service.freeze_agent_replay_history("%1").unwrap().unwrap();
+    let target = String::from(mez_agent::ContextBlockOccurrenceId::allocate());
+    service
+        .bind_ephemeral_replay_history("%1", &target, &original, None)
+        .unwrap();
+    let (_handle, mut actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+    let workers = actor.retain_history_workers_for_tests();
+    actor
+        .service
+        .execute_agent_shell_control_command(&primary, "queued frozen history")
+        .unwrap();
+    assert!(actor.service.agent_command_is_active("%1"));
+
+    actor.service.set_frozen_replay_binding("%1", None);
+    actor.dispatch_pending_agent_prompt_history();
+    assert!(!actor.service.agent_command_is_active("%1"));
+    drop(actor);
+    let started = tokio::time::timeout(std::time::Duration::from_secs(5), workers.join())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(started, 0);
+}
+
+/// A NoStore binding can change without changing pane, CID, counters, or policy.
+/// Neither committing a decision nor queuing its receipt defeats that fence.
+#[tokio::test(flavor = "current_thread")]
+async fn prompt_workers_are_fenced_when_frozen_replay_binding_is_removed() {
+    for (history_gate, commit_first) in [(false, false), (false, true), (true, false), (true, true)]
+    {
+        let (_fixture, mut service, primary) = super::replay_epoch_publication::setup();
+        let original = service.freeze_agent_replay_history("%1").unwrap().unwrap();
+        let target = String::from(mez_agent::ContextBlockOccurrenceId::allocate());
+        service
+            .bind_ephemeral_replay_history("%1", &target, &original, None)
+            .unwrap();
+        let (_handle, mut actor) =
+            AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+        let workers = actor.retain_history_workers_for_tests();
+        let overlay_gate = (!history_gate).then(|| workers.hold_next_overlay());
+        let history_worker_gate = history_gate.then(|| workers.hold_next_native_prompt());
+        actor
+            .service
+            .execute_agent_shell_control_command(&primary, "held frozen history")
+            .unwrap();
+        actor.dispatch_pending_agent_prompt_history();
+
+        let (started, release_worker): (_, Box<dyn FnOnce()>) =
+            if let Some((started, release)) = history_worker_gate {
+                let overlay = next_completion(&mut actor).await;
+                Box::pin(actor.handle_request(overlay)).await;
+                (started, Box::new(|| release.send(()).unwrap()))
+            } else {
+                let (started, release) = overlay_gate.unwrap();
+                (started, Box::new(move || release.notify_one()))
+            };
+        tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+        let mut release_worker = Some(release_worker);
+        let committed = if commit_first {
+            release_worker.take().unwrap()();
+            Some(next_completion(&mut actor).await)
+        } else {
+            None
+        };
+        actor.service.set_frozen_replay_binding("%1", None);
+        let completion = if let Some(completion) = committed {
+            completion
+        } else {
+            release_worker.take().unwrap()();
+            next_completion(&mut actor).await
+        };
+        let decision = match &completion {
+            AsyncRuntimeRequest::CompleteAgentPromptHistoryPreparation {
+                dispatch,
+                history,
+                ..
+            } if history_gate && history.is_ok() => dispatch.worker_receipt.as_ref(),
+            AsyncRuntimeRequest::CompleteAgentPromptOverlayPreparation {
+                dispatch,
+                outcome,
+                ..
+            } if !history_gate && outcome.is_ok() => dispatch.worker_receipt.as_ref(),
+            _ => panic!("expected successful source reads at gate history={history_gate}"),
+        };
+        let worker_admitted = decision.map(|receipt| receipt.admitted());
+        Box::pin(actor.handle_request(completion)).await;
+        let command_active = actor.service.agent_command_is_active("%1");
+        let turn_count = actor.service.agent_turn_ledger().turns().len();
+        let provider_pending = !actor.service.pending_agent_provider_tasks().is_empty();
+        drop(actor);
+        tokio::time::timeout(std::time::Duration::from_secs(5), workers.join())
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(worker_admitted, commit_first.then_some(true));
+        assert!(
+            !command_active,
+            "history={history_gate}, commit first={commit_first}"
+        );
+        assert_eq!(turn_count, 0);
+        assert!(!provider_pending);
+    }
+}
+
+/// Policy or history source replacement prevents the overlay decision from
+/// authorizing hooks, even if the worker already committed its receipt.
+#[tokio::test(flavor = "current_thread")]
+async fn prompt_overlay_worker_is_fenced_across_policy_replacement() {
+    use crate::config::{ConfigFormat, ConfigLayer, ConfigScope};
+
+    #[derive(Clone, Copy)]
+    enum Change {
+        Policy,
+        Store,
+        ConfigRoot,
+        ContextDocument,
+    }
+    for (change, commit_first) in [
+        Change::Policy,
+        Change::Store,
+        Change::ConfigRoot,
+        Change::ContextDocument,
+    ]
+    .into_iter()
+    .flat_map(|change| [(change, false), (change, true)])
+    {
+        let root = FixtureRoot(std::env::temp_dir().join(format!(
+            "mez-prompt-overlay-replacement-{:032x}",
+            rand::random::<u128>()
+        )));
+        std::fs::create_dir(&root.0).unwrap();
+        let mut service = crate::test_support::runtime::RuntimeServiceFixture::new().build();
+        service.set_pane_current_working_directory("%1", root.0.clone());
+        if matches!(change, Change::ContextDocument) {
+            service.set_config_root(root.0.join("config"));
+        }
+        let primary = service
+            .attach_primary("overlay-replacement", true, Size::new(160, 24).unwrap(), 10)
+            .unwrap();
+        service
+            .agent_shell_store_mut()
+            .enter_or_resume("%1")
+            .unwrap();
+        let (_handle, mut actor) =
+            AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+        let workers = actor.retain_history_workers_for_tests();
+        let (started, release) = workers.hold_next_overlay();
+        actor
+            .service
+            .execute_agent_shell_control_command(&primary, "held overlay policy")
+            .unwrap();
+        actor.dispatch_pending_agent_prompt_history();
+        tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+
+        let committed = if commit_first {
+            release.notify_one();
+            Some(next_completion(&mut actor).await)
+        } else {
+            None
+        };
+        match change {
+            Change::Store => actor.service.set_agent_transcript_store(
+                crate::storage::transcript::AgentTranscriptStore::new(root.0.join("replacement")),
+            ),
+            Change::ConfigRoot => actor.service.set_config_root(root.0.join("config-root")),
+            Change::ContextDocument => {
+                let reply = actor
+                    .service
+                    .execute_agent_shell_control_command(
+                        &primary,
+                        "/context-doc create --scope global --title 'Updated context'",
+                    )
+                    .unwrap();
+                assert!(reply.contains("context document created"), "{reply}");
+            }
+            Change::Policy => actor
+                .service
+                .replace_config_layers(vec![ConfigLayer {
+                    name: "replacement-policy".into(),
+                    path: None,
+                    format: ConfigFormat::Toml,
+                    scope: ConfigScope::Primary,
+                    trusted: true,
+                    text: "[history]\nlines = 702\n".into(),
+                }])
+                .map(|_| ())
+                .unwrap(),
+        }
+        let completion = if let Some(completion) = committed {
+            completion
+        } else {
+            release.notify_one();
+            next_completion(&mut actor).await
+        };
+        assert!(matches!(
+            &completion,
+            AsyncRuntimeRequest::CompleteAgentPromptOverlayPreparation { dispatch, outcome, .. }
+                if outcome.is_ok() && dispatch.worker_receipt.is_some() == commit_first
+        ));
+        Box::pin(actor.handle_request(completion)).await;
+        if matches!(change, Change::Policy) {
+            assert_eq!(actor.service.terminal_history_limit(), 702);
+        }
+        assert!(!actor.service.agent_command_is_active("%1"));
+        assert!(actor.service.agent_turn_ledger().turns().is_empty());
+        assert!(actor.service.pending_agent_provider_tasks().is_empty());
+        drop(actor);
+        assert_eq!(workers.join().await.unwrap(), 1);
+    }
+}
+
+/// Pause revokes a retained submission even when its overlay worker already
+/// committed. Later delivery cannot enter submit hooks or adopt a new owner.
+#[tokio::test(flavor = "current_thread")]
+async fn retained_steering_pause_fences_overlay_worker_after_resume() {
+    for commit_first in [false, true] {
+        let root = FixtureRoot(std::env::temp_dir().join(format!(
+            "mez-retained-overlay-pause-{:032x}",
+            rand::random::<u128>()
+        )));
+        std::fs::create_dir(&root.0).unwrap();
+        let mut service = crate::test_support::runtime::RuntimeServiceFixture::new().build();
+        service.set_pane_current_working_directory("%1", root.0.clone());
+        let primary = service
+            .attach_primary(
+                "retained-overlay-pause",
+                true,
+                Size::new(160, 24).unwrap(),
+                10,
+            )
+            .unwrap();
+        service
+            .session_mut_for_tests()
+            .set_pane_live_state("%1", false)
+            .unwrap();
+        let conversation = service
+            .agent_shell_store_mut()
+            .enter_or_resume("%1")
+            .unwrap()
+            .session_id
+            .clone();
+        service
+            .ensure_runtime_message_identity("agent-%1", None, "agent", &[], 10)
+            .unwrap();
+        let epoch = service.agent_compaction_epoch("%1");
+        service
+            .queue_agent_compaction_steering(
+                "%1",
+                primary.clone(),
+                conversation,
+                epoch,
+                "retained original".into(),
+                "retained original".into(),
+            )
+            .unwrap();
+        let original = service.steering_presentation_receipts("%1").unwrap();
+        let (_handle, mut actor) =
+            AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+        let workers = actor.retain_history_workers_for_tests();
+        let (started, release) = workers.hold_next_overlay();
+        assert!(
+            actor
+                .service
+                .resume_agent_compaction_steering("%1")
+                .unwrap()
+        );
+        actor.dispatch_pending_agent_prompt_history();
+        tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+        let committed = if commit_first {
+            release.notify_one();
+            Some(next_completion(&mut actor).await)
+        } else {
+            None
+        };
+
+        let target = actor
+            .service
+            .capture_agent_lifecycle_target(&primary, "%1")
+            .unwrap();
+        let pause = actor
+            .service
+            .pause_agent_lifecycle_target(&primary, &target)
+            .unwrap();
+        assert!(
+            actor
+                .service
+                .resume_agent_lifecycle_target(&primary, &target, pause)
+                .unwrap()
+        );
+        let completion = if let Some(completion) = committed {
+            completion
+        } else {
+            release.notify_one();
+            next_completion(&mut actor).await
+        };
+        assert!(matches!(
+            &completion,
+            AsyncRuntimeRequest::CompleteAgentPromptOverlayPreparation { dispatch, outcome, .. }
+                if outcome.is_ok() && dispatch.worker_receipt.is_some() == commit_first
+        ));
+        Box::pin(actor.handle_request(completion)).await;
+        assert!(!actor.service.agent_command_is_active("%1"));
+        assert!(
+            actor
+                .service
+                .take_pending_agent_history_preparations()
+                .is_empty()
+        );
+        assert!(actor.service.agent_turn_ledger().turns().is_empty());
+        let settled = actor.service.steering_presentation_receipts("%1").unwrap();
+        assert_eq!(settled.len(), 1);
+        assert_eq!(settled[0].id, original[0].id);
+        assert_eq!(
+            settled[0].status,
+            mez_agent::transcript::SteeringRecoveryStatus::NotSent
+        );
+        drop(actor);
+        assert_eq!(workers.join().await.unwrap(), 1);
+    }
+}
+
+/// Deliver the original worker result with another pane's accepted overlay
+/// still queued. Only the matching history stage may leave the actor.
+#[tokio::test(flavor = "current_thread")]
+async fn prompt_overlay_completion_leaves_sibling_preparation_queued() {
+    let root = FixtureRoot(std::env::temp_dir().join(format!(
+        "mez-prompt-overlay-sibling-{:032x}",
+        rand::random::<u128>()
+    )));
+    std::fs::create_dir(&root.0).unwrap();
+    let mut service = crate::test_support::runtime::RuntimeServiceFixture::new().build();
+    let primary = service
+        .attach_primary("overlay-sibling", true, Size::new(160, 24).unwrap(), 10)
+        .unwrap();
+    let sibling = service
+        .session_mut_for_tests()
+        .split_active_pane(&primary, mez_mux::layout::SplitDirection::Vertical)
+        .unwrap();
+    for pane in ["%1", sibling.as_str()] {
+        service.set_pane_current_working_directory(pane, root.0.clone());
+        service
+            .agent_shell_store_mut()
+            .enter_or_resume(pane)
+            .unwrap();
+    }
+    service
+        .session_mut_for_tests()
+        .select_pane(&primary, "%1")
+        .unwrap();
+    let (_handle, mut actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+    let workers = actor.retain_history_workers_for_tests();
+    actor
+        .service
+        .execute_agent_shell_control_command(&primary, "original pane prompt")
+        .unwrap();
+    actor.dispatch_pending_agent_prompt_history();
+    let overlay = next_completion(&mut actor).await;
+    assert!(matches!(
+        &overlay,
+        AsyncRuntimeRequest::CompleteAgentPromptOverlayPreparation { dispatch, outcome, .. }
+            if dispatch.pane_id == "%1" && outcome.is_ok()
+    ));
+
+    actor
+        .service
+        .session_mut_for_tests()
+        .select_pane(&primary, sibling.as_str())
+        .unwrap();
+    actor
+        .service
+        .execute_agent_shell_control_command(&primary, "sibling pane prompt")
+        .unwrap();
+    Box::pin(actor.handle_request(overlay)).await;
+    let queued = actor.service.take_pending_agent_history_preparations();
+    assert!(matches!(
+        queued.as_slice(),
+        [crate::runtime::RuntimeAgentHistoryPreparationDispatch::PromptOverlay(dispatch)]
+            if dispatch.pane_id == sibling.as_str() && dispatch.prompt == "sibling pane prompt"
+    ));
+    assert!(matches!(
+        next_completion(&mut actor).await,
+        AsyncRuntimeRequest::CompleteAgentPromptHistoryPreparation { dispatch, .. }
+            if dispatch.pane_id == "%1" && dispatch.prompt == "original pane prompt"
+    ));
+    drop(queued);
+    drop(actor);
+    assert_eq!(workers.join().await.unwrap(), 2);
+}
+
+/// An unobserved disk edit still refuses the worker result before history.
 #[tokio::test(flavor = "current_thread")]
 async fn prompt_overlay_completion_refuses_unobserved_edit() {
     assert_prompt_overlay_refuses_disk_change(Some(7), OverlayMutation::Write(9)).await;
@@ -153,10 +1107,16 @@ async fn prompt_overlay_completion_refuses_unreadable_source() {
     assert_prompt_overlay_refuses_disk_change(Some(7), OverlayMutation::SymlinkLoop).await;
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn prompt_overlay_completion_refuses_same_bytes_at_retargeted_alias() {
+    assert_prompt_overlay_refuses_disk_change(Some(7), OverlayMutation::RetargetAlias).await;
+}
+
 enum OverlayMutation {
     Write(u32),
     Remove,
     SymlinkLoop,
+    RetargetAlias,
 }
 
 async fn assert_prompt_overlay_refuses_disk_change(
@@ -177,7 +1137,14 @@ async fn assert_prompt_overlay_refuses_disk_change(
         )
     };
     if let Some(lines) = before_lines {
-        std::fs::write(&path, config(lines)).unwrap();
+        if matches!(mutation, OverlayMutation::RetargetAlias) {
+            for name in ["first.toml", "second.toml"] {
+                std::fs::write(root.0.join(".mezzanine").join(name), config(lines)).unwrap();
+            }
+            std::os::unix::fs::symlink("first.toml", &path).unwrap();
+        } else {
+            std::fs::write(&path, config(lines)).unwrap();
+        }
     }
     let mut service = crate::test_support::runtime::RuntimeServiceFixture::new().build();
     let primary = service
@@ -229,8 +1196,18 @@ async fn assert_prompt_overlay_refuses_disk_change(
             std::os::unix::fs::symlink("config.toml", &path).unwrap();
             "inspect project overlay"
         }
+        OverlayMutation::RetargetAlias => {
+            std::fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink("second.toml", &path).unwrap();
+            "project overlays changed during prompt preparation"
+        }
     };
     let workers = actor.retain_history_workers_for_tests();
+    let outcome = tokio::task::spawn_blocking(move || {
+        outcome.map(|prepared| prepared.observe_for_adoption())
+    })
+    .await
+    .unwrap();
     Box::pin(
         actor.handle_request(AsyncRuntimeRequest::CompleteAgentPromptOverlayPreparation {
             dispatch,
@@ -338,7 +1315,12 @@ async fn assert_failed_overlay_install_is_retryable(grant_during_preparation: bo
     let previous_limit = actor.service.terminal_history_limit();
     assert_ne!(previous_limit, 7);
 
-    for (attempt, fail) in [true, true, false].into_iter().enumerate() {
+    let failures: &[bool] = if grant_during_preparation {
+        &[true, true, false, false]
+    } else {
+        &[true, true, false]
+    };
+    for (attempt, &fail) in failures.iter().enumerate() {
         actor
             .service
             .execute_agent_shell_control_command(&primary, "check overlay policy")
@@ -360,15 +1342,15 @@ async fn assert_failed_overlay_install_is_retryable(grant_during_preparation: bo
             .await
             .unwrap();
         assert!(outcome.is_ok());
-        // The adapter queues checkpoint writes, but reads the old catalog
-        // synchronously during installation. Fail that exact read instead.
+        // Refuse the worker's outgoing catalog observation before any
+        // metadata checkpoint can be queued by the actor.
         let metadata = transcript_root
             .join(&dispatch.conversation_id)
             .join("metadata.json");
         if fail {
             std::fs::create_dir_all(metadata.parent().unwrap()).unwrap();
             std::fs::write(&metadata, "not conversation metadata").unwrap();
-        } else {
+        } else if attempt == 2 {
             std::fs::remove_file(&metadata).unwrap();
         }
         if grant_during_preparation && attempt == 0 {
@@ -377,6 +1359,11 @@ async fn assert_failed_overlay_install_is_retryable(grant_during_preparation: bo
                 .unwrap();
             trust.save_to_file(&trust_path).unwrap();
         }
+        let outcome = tokio::task::spawn_blocking(move || {
+            outcome.map(|prepared| prepared.observe_for_adoption())
+        })
+        .await
+        .unwrap();
         let result = actor
             .service
             .complete_agent_prompt_overlay_preparation(*dispatch, outcome);
@@ -401,13 +1388,13 @@ async fn assert_failed_overlay_install_is_retryable(grant_during_preparation: bo
             );
         } else if grant_during_preparation {
             assert_eq!(actor.service.terminal_history_limit(), 7);
-            let error = result.expect_err("the now-applied hook must refuse this prompt");
-            assert!(
-                error
-                    .message()
-                    .contains("blocking program hook `overlay-guard`"),
-                "{error}"
-            );
+            let error = result.expect_err("neither reconciliation nor the hook admits this prompt");
+            let expected = if attempt == 2 {
+                "prompt overlay preparation is stale"
+            } else {
+                "blocking program hook `overlay-guard`"
+            };
+            assert!(error.message().contains(expected), "{error}");
             assert!(!actor.service.agent_command_is_active("%1"));
             assert!(
                 actor
@@ -647,6 +1634,42 @@ async fn accepted_history_completion_failure_does_not_invent_sources() {
             .unwrap()
             .is_empty()
     );
+}
+
+/// A replacement primary cannot adopt a prompt whose submitter detached
+/// while the original prompt still owned the history worker.
+#[tokio::test(flavor = "current_thread")]
+async fn ordinary_prompt_history_refuses_detached_submission_owner() {
+    let (_root, mut actor, primary, dispatch) = history_at_capacity();
+    let history =
+        crate::runtime::execute_runtime_agent_prompt_history_work(dispatch.history_work.clone());
+    assert!(history.is_ok());
+    actor
+        .service
+        .detach_primary(&primary, Size::new(80, 24).unwrap())
+        .unwrap();
+    let replacement = actor
+        .service
+        .attach_primary(
+            "completion-replacement",
+            true,
+            Size::new(80, 24).unwrap(),
+            10,
+        )
+        .unwrap();
+    assert_ne!(replacement, primary);
+    Box::pin(
+        actor.handle_request(AsyncRuntimeRequest::CompleteAgentPromptHistoryPreparation {
+            dispatch,
+            history,
+            worker_elapsed_ms: None,
+        }),
+    )
+    .await;
+    assert!(!actor.service.agent_command_is_active("%1"));
+    assert!(actor.service.agent_turn_ledger().turns().is_empty());
+    assert!(actor.service.pending_agent_provider_tasks().is_empty());
+    assert!(actor.refused_dispatch_sources.is_empty());
 }
 
 /// A conversation rebind invalidates an actual history claim. Its first stale

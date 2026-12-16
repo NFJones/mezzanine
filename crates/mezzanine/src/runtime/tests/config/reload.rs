@@ -571,6 +571,41 @@ fn runtime_config_reload_applies_saved_session_retention_policy_atomically() {
         .unwrap();
     service.persistence.enable_transcript_adapter();
 
+    // Hook projection can fail after the terminal settings have been applied.
+    // A rejected image must neither install its retention limits nor enqueue a
+    // worker holding a copy of those limits.
+    let effective = crate::config::compose_effective_config(service.config_layers()).unwrap();
+    let mut structured =
+        crate::runtime::config::runtime_effective_config_value(service.config_layers()).unwrap();
+    structured["history"]["saved_sessions_limit"] = serde_json::json!(2);
+    structured["hooks"] = serde_json::json!({"invalid": false});
+    let error = service
+        .apply_prepared_runtime_config(
+            effective,
+            structured,
+            crate::runtime::RuntimeConfigAffectedSubsystems::all(),
+        )
+        .unwrap_err();
+    assert!(error.message().contains("hooks.invalid"), "{error}");
+    assert_eq!(
+        service
+            .agent_transcript_store()
+            .unwrap()
+            .saved_session_retention_policy()
+            .max_active_sessions,
+        40
+    );
+    service
+        .restore_runtime_config_layers_without_catalog_freeze()
+        .unwrap();
+    let effects = service
+        .drain_transcript_persistence_transition()
+        .side_effects;
+    assert!(!effects.iter().any(|effect| matches!(
+        effect,
+        RuntimeSideEffect::PersistSavedSessionRetention { .. }
+    )));
+
     fs::write(
         &path,
         "[history]\nsaved_sessions_limit = 25\nsaved_sessions_retention_days = 15\n",

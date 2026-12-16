@@ -14854,14 +14854,25 @@ not permission to repeat the command or request construction.
 Deferred prompt history preparation MUST use the effective working directory
 that admitted the prompt. A different observed directory at claim or completion
 MUST prevent that history result from admitting a turn.
+The submitting primary MUST still be attached at history claim and completion.
+A replacement primary cannot inherit a pending prompt, and a closing pane MUST
+NOT admit its history result.
 A distinct ordinary prompt submitted to the same pane while its original prompt
 prepares MUST be refused before it enters recall or accepted-prompt presentation.
 Such a refusal is not steering and MUST NOT cancel the original preparation.
 Before admitting a turn, the runtime MUST also recheck the ordered project
-overlay sources against the layers that authorized the prompt. An observed
-change, addition, removal, or unreadable source MUST prevent admission under
-stale policy. This check does not apply the replacement layers or rerun submit
+overlay sources against the layers that authorized the prompt. For submissions
+with deferred overlay preparation, both checks MUST compare the resolved
+targets against those read during preparation. An observed change, addition,
+removal, alias retarget, or unreadable source MUST prevent admission under stale
+policy. The history check does not apply replacement layers or rerun submit
 hooks for the original submission.
+For asynchronous prompt preparation, bounded workers observe the policy sources
+and commit a single-use decision against the original claim. The actor MUST
+consume that decision before applying the result, and MUST NOT start hooks or a
+turn from a refusal. Later cancellation or invalidation can still prevent
+unissued effects. The policy reads are not a filesystem lease: an external edit
+after the last observation for a check may escape that check.
 Accepted prompt-history and checked-bookkeeping completions MUST preserve
 service-owned deferred sources through fitting transfer, not a destructive
 strict drain. Only dispatch sources becoming ready across that serialized
@@ -16369,6 +16380,8 @@ The baseline command capabilities are:
   including steering history resumed after Stop. Compaction MUST NOT silently
   invalidate an accepted prompt merely because no ordinary turn exists yet.
   A failed compactor MUST settle independently of retained steering admission.
+  Adapter-backed retained steering MUST use the bounded overlay worker before
+  entering submit hooks, preserving the exact ordered occurrences and owner.
   Pending project trust or a pane-local overlay refusal before submit hooks
   run MUST preserve the original steering owner without scheduling a retry.
   Resume MUST NOT release a trust-held batch merely because trust changed
@@ -16383,8 +16396,8 @@ The baseline command capabilities are:
   A retained batch admitted as one prompt MUST have one attached submitting
   primary. A detached or mixed-client batch MUST NOT be issued under a
   replacement or partial owner. Pause after reservation MUST invalidate the
-  exact retained submission so a late history read cannot publish a turn
-  after Resume. Unconsumed receipts remain NotSent evidence.
+  exact retained submission so late overlay or history work cannot enter hooks
+  or publish a turn after Resume. Unconsumed receipts remain NotSent evidence.
   A terminal submit-hook refusal MUST preserve bounded NotSent evidence and
   MUST NOT requeue the input or replay earlier hooks. While an adapter-backed
   blocking submit hook is pending, its continuation MUST retain the original

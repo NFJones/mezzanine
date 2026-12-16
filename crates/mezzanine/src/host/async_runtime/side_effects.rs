@@ -490,7 +490,7 @@ pub(crate) async fn run_async_hook_worker_with_held_offer_for_tests(
     run_async_hook_side_effect_service_inner(
         handle,
         AsyncRuntimeSideEffectServiceConfig {
-            max_polls: 1,
+            max_polls: 1000,
             drain_limit: 1,
             idle_interval: Duration::from_millis(1),
         },
@@ -512,7 +512,7 @@ pub(crate) async fn run_async_hook_worker_with_held_grant_for_tests(
     run_async_hook_side_effect_service_inner(
         handle,
         AsyncRuntimeSideEffectServiceConfig {
-            max_polls: 1,
+            max_polls: 1000,
             drain_limit: 1,
             idle_interval: Duration::from_millis(1),
         },
@@ -572,6 +572,8 @@ where
         terminal_state: *lifecycle_watcher.borrow(),
     };
 
+    #[cfg(test)]
+    let single_barrier_offer = held_offer.is_some() || held_grant.is_some();
     while report.polls < config.max_polls {
         let state = *lifecycle_watcher.borrow_and_update();
         report.terminal_state = state;
@@ -717,6 +719,12 @@ where
         }
         report.submitted_events = report.submitted_events.saturating_add(ingress.accepted);
         report.applied_events = report.applied_events.saturating_add(ingress.applied);
+        // A barrier fixture may wait for the overlay worker to publish its
+        // offer, but must not consume a second hook after that one settles.
+        #[cfg(test)]
+        if single_barrier_offer {
+            break;
+        }
     }
 
     report.terminal_state = *lifecycle_watcher.borrow();
@@ -1542,6 +1550,12 @@ where
                     }
                 }
                 RuntimeSideEffect::PersistConfig { .. } => {}
+                RuntimeSideEffect::MaintainRevokedHomes { work } => {
+                    match tokio::task::spawn_blocking(move || work.execute()).await {
+                        Ok(Ok(())) => report.completed = report.completed.saturating_add(1),
+                        Ok(Err(_)) | Err(_) => report.failed = report.failed.saturating_add(1),
+                    }
+                }
                 RuntimeSideEffect::Persist {
                     target,
                     path,

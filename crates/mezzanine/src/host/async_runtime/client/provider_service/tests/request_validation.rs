@@ -835,6 +835,22 @@ async fn qualify_failed_manual_compaction_hook(case: RetainedHookCase) {
     .unwrap();
 
     if trust_grant {
+        // Compaction retirement queues overlay preparation; it does not mean
+        // the retained batch is already waiting for a trust decision.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let capture = round_trip(&mut client, r#"{"jsonrpc":"2.0","id":"trust-hold-capture","method":"pane/capture","params":{"target":{"pane_id":"%1"},"range":{"origin":"visible","start":"start","end":"end"}}}"#).await;
+                assert!(capture.get("error").is_none(), "{capture}");
+                let visible = capture.to_string().replace("\\n", "");
+                let visible: String = visible.chars().filter(|ch| !ch.is_whitespace() && *ch != '│').collect();
+                if visible.contains("projecttrustdecisionpending") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("retained overlay did not publish its trust hold");
         assert!(!marker.exists());
         // A generated directory has no repository marker. Discover from
         // the overlay itself, just as the pending trust gate does.

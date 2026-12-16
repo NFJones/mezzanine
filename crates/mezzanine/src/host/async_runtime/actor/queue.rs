@@ -841,6 +841,7 @@ impl AsyncRuntimeSessionActor {
             effect,
             RuntimeSideEffect::Persist { .. }
                 | RuntimeSideEffect::PersistConfig { .. }
+                | RuntimeSideEffect::MaintainRevokedHomes { .. }
                 | RuntimeSideEffect::PersistAuditLog { .. }
                 | RuntimeSideEffect::PersistTrackedAuditLog { .. }
                 | RuntimeSideEffect::PersistTranscriptEntries { .. }

@@ -2285,6 +2285,9 @@ impl RuntimeSessionService {
         path: PathBuf,
     ) {
         let pane_id = pane_id.into();
+        if self.process.pane_current_working_directories.get(&pane_id) != Some(&path) {
+            self.agent.revoke_prompt_worker_for_pane(&pane_id);
+        }
         self.presentation
             .pane_status_provider_cache
             .borrow_mut()
@@ -2296,6 +2299,13 @@ impl RuntimeSessionService {
 
     /// Removes one pane's best-known working directory during rollback.
     pub(crate) fn remove_pane_current_working_directory(&mut self, pane_id: &str) {
+        if self
+            .process
+            .pane_current_working_directories
+            .contains_key(pane_id)
+        {
+            self.agent.revoke_prompt_worker_for_pane(pane_id);
+        }
         self.presentation
             .pane_status_provider_cache
             .borrow_mut()
@@ -2364,7 +2374,9 @@ impl RuntimeSessionService {
 
     /// Marks a pane as being in process teardown.
     pub(crate) fn mark_pane_closing(&mut self, pane_id: impl Into<String>) {
-        self.process.pane_closing.insert(pane_id.into());
+        let pane_id = pane_id.into();
+        self.agent.revoke_prompt_worker_for_pane(&pane_id);
+        self.process.pane_closing.insert(pane_id);
     }
 
     /// Reports whether a pane is already in process teardown.

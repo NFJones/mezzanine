@@ -1242,6 +1242,33 @@ fn runtime_config_reload_starts_newly_runnable_agent_turns() {
     assert_eq!(service.agent_scheduler().snapshot().running, 1);
     assert_eq!(service.agent_scheduler().snapshot().queued, 1);
 
+    // Simulate a prepared image that fails hook projection after the new
+    // scheduler limit has been installed. No turn may take that capacity.
+    let effective = crate::config::compose_effective_config(service.config_layers()).unwrap();
+    let mut structured =
+        crate::runtime::config::runtime_effective_config_value(service.config_layers()).unwrap();
+    structured["agents"]["max_concurrent_agents"] = serde_json::json!(2);
+    structured["hooks"] = serde_json::json!({"invalid": false});
+    let error = service
+        .apply_prepared_runtime_config(
+            effective,
+            structured,
+            crate::runtime::RuntimeConfigAffectedSubsystems::all(),
+        )
+        .unwrap_err();
+    assert!(error.message().contains("hooks.invalid"), "{error}");
+    let snapshot = service.agent_scheduler().snapshot();
+    assert_eq!(snapshot.max_concurrent_agents, 2);
+    assert_eq!(snapshot.running, 1);
+    assert_eq!(snapshot.queued, 1);
+    service
+        .restore_runtime_config_layers_without_catalog_freeze()
+        .unwrap();
+    assert_eq!(
+        service.agent_scheduler().snapshot().max_concurrent_agents,
+        1
+    );
+
     fs::write(&path, "[agents]\nmax_concurrent_agents = 2\n").unwrap();
     let response = service.dispatch_runtime_control_body(
         r#"{"jsonrpc":"2.0","id":"reload","method":"config/reload","params":{"idempotency_key":"reload-scheduler-start-ready"}}"#,

@@ -1246,7 +1246,7 @@ impl RuntimeSessionService {
             None,
             None,
             None,
-            (history, Vec::new()),
+            (history, Vec::new(), None),
         )?;
         self.insert_agent_loop_turn(
             started.turn_id.clone(),
@@ -1772,7 +1772,7 @@ impl RuntimeSessionService {
             cooperation_mode,
             initial_capability,
             initial_model_selection,
-            (history, Vec::new()),
+            (history, Vec::new(), None),
         )
     }
 
@@ -1798,7 +1798,7 @@ impl RuntimeSessionService {
             Some(cooperation_mode),
             None,
             initial_model_selection,
-            (history, Vec::new()),
+            (history, Vec::new(), None),
         )
     }
 
@@ -1861,13 +1861,56 @@ impl RuntimeSessionService {
         prompt: &str,
         permit: std::sync::Arc<tokio::sync::OwnedSemaphorePermit>,
     ) -> Result<()> {
-        let conversation_id = self
+        self.begin_agent_prompt_overlay_with_receipts(
+            primary_client_id,
+            pane_id,
+            prompt,
+            permit,
+            &[],
+        )
+    }
+
+    fn begin_agent_prompt_overlay_with_receipts(
+        &mut self,
+        primary_client_id: mez_core::ids::ClientId,
+        pane_id: &str,
+        prompt: &str,
+        permit: std::sync::Arc<tokio::sync::OwnedSemaphorePermit>,
+        receipts: &[crate::runtime::agent::RuntimeSteeringReceipt],
+    ) -> Result<()> {
+        self.check_deferred_history_owner_capacity(receipts)?;
+        let session = self
             .agent_shell_store()
             .get(pane_id)
-            .ok_or_else(|| MezError::invalid_state("agent prompt session is unavailable"))?
-            .session_id
-            .clone();
+            .ok_or_else(|| MezError::invalid_state("agent prompt session is unavailable"))?;
+        let conversation_id = session.session_id.clone();
+        let frozen_history = self
+            .frozen_replay_binding(pane_id, &conversation_id)
+            .cloned();
+        let history_epoch = if session.ephemeral && frozen_history.is_some() {
+            None
+        } else if let Some(store) = self.persistence.transcript_store() {
+            let source = session
+                .ephemeral_transcript_source_conversation_id
+                .as_deref()
+                .unwrap_or(&conversation_id)
+                .to_owned();
+            let path = store.transcript_path(&source)?;
+            Some(
+                self.persistence
+                    .capture_transcript_admission_stamp(&path, &source)
+                    .prompt_worker_epoch(),
+            )
+        } else {
+            self.persistence.prompt_without_store_epoch()
+        };
         let claim_generation = self.begin_agent_command_claim(pane_id, &conversation_id)?;
+        self.retain_deferred_history_receipts(
+            pane_id,
+            &conversation_id,
+            claim_generation,
+            receipts,
+        );
         let dispatch = crate::runtime::RuntimeAgentPromptOverlayDispatch {
             primary_client_id,
             pane_id: pane_id.to_string(),
@@ -1876,6 +1919,9 @@ impl RuntimeSessionService {
             claim_generation,
             prompt: prompt.to_string(),
             work: Some(self.capture_prompt_overlay_work(pane_id)),
+            frozen_history,
+            history_epoch,
+            worker_receipt: None,
             permit,
         };
         let _ = self.append_agent_status_text_to_terminal_buffer(
@@ -1894,10 +1940,63 @@ impl RuntimeSessionService {
         &mut self,
         dispatch: &crate::runtime::RuntimeAgentPromptOverlayDispatch,
     ) -> bool {
+        let receipts = self.deferred_prompt_receipts(
+            &dispatch.pane_id,
+            &dispatch.conversation_id,
+            dispatch.claim_generation,
+        );
+        if !self
+            .session
+            .is_attached_primary(&dispatch.primary_client_id)
+            || self.pane_is_closing(&dispatch.pane_id)
+            || self.agent_compaction_epoch(&dispatch.pane_id) != dispatch.compaction_epoch
+            || self.agent_is_compacting(&dispatch.pane_id)
+            || (!receipts.is_empty() && self.agent_is_human_paused(&dispatch.pane_id))
+            || !self.deferred_steering_roots_are_current(&dispatch.pane_id, receipts)
+            || !self
+                .agent_shell_store()
+                .get(&dispatch.pane_id)
+                .is_some_and(|session| {
+                    session.session_id == dispatch.conversation_id
+                        && session.visibility == mez_agent::AgentShellVisibility::Visible
+                })
+            || self.frozen_replay_binding(&dispatch.pane_id, &dispatch.conversation_id)
+                != dispatch.frozen_history.as_ref()
+            || !dispatch
+                .work
+                .as_ref()
+                .is_some_and(|work| self.prompt_overlay_work_is_current(&dispatch.pane_id, work))
+        {
+            self.agent.cancel_matching_agent_command(
+                &dispatch.pane_id,
+                &dispatch.conversation_id,
+                dispatch.claim_generation,
+            );
+            return false;
+        }
         self.agent.claim_agent_command(
             &dispatch.pane_id,
             &dispatch.conversation_id,
             dispatch.claim_generation,
+        )
+    }
+
+    /// Obtains the decision endpoint for the original claimed prompt stage.
+    pub(crate) fn issue_prompt_worker_claim(
+        &mut self,
+        pane: &str,
+        conversation: &str,
+        generation: u64,
+        client: &mez_core::ids::ClientId,
+        history: Option<crate::runtime::service_state::RuntimePromptWorkerEpoch>,
+    ) -> Option<crate::runtime::service_state::RuntimePromptWorkerClaim> {
+        self.agent.issue_prompt_worker_claim(
+            pane,
+            conversation,
+            generation,
+            client,
+            self.integration.prompt_policy_epoch.clone(),
+            history,
         )
     }
 
@@ -1919,6 +2018,7 @@ impl RuntimeSessionService {
         {
             return Ok(false);
         }
+        let receipts = self.deferred_prompt_receipts(pane, conversation, generation);
         if !self
             .session
             .is_attached_primary(&dispatch.primary_client_id)
@@ -1926,6 +2026,8 @@ impl RuntimeSessionService {
             || self.agent_compaction_epoch(pane) != dispatch.compaction_epoch
             || self.agent_is_compacting(pane)
             || self.agent_shell_pane_has_active_turn(pane)
+            || (!receipts.is_empty() && self.agent_is_human_paused(pane))
+            || !self.deferred_steering_roots_are_current(pane, receipts)
             || !self.agent_shell_store().get(pane).is_some_and(|session| {
                 session.session_id == *conversation
                     && session.visibility == mez_agent::AgentShellVisibility::Visible
@@ -1935,23 +2037,58 @@ impl RuntimeSessionService {
                 .cancel_matching_agent_command(pane, conversation, generation);
             return Ok(false);
         }
+        let receipts = receipts.to_vec();
+        // Revocation settles the original input; it is not a pre-hook hold
+        // that can authorize another submission of the same occurrence.
+        let decision_current = self
+            .agent
+            .consume_prompt_worker_decision(pane, dispatch.worker_receipt.as_ref());
         let result = self
             .check_deferred_prompt_preconditions(pane)
-            .and_then(|()| self.adopt_prompt_overlay(pane, outcome))
-            .and_then(|()| self.check_deferred_prompt_hooks(pane, &dispatch.prompt));
+            .and_then(|()| {
+                let prepared = outcome?;
+                if !decision_current {
+                    return Err(MezError::conflict(
+                        "prompt overlay worker decision was not committed",
+                    ));
+                }
+                let admitted = dispatch
+                    .worker_receipt
+                    .as_ref()
+                    .is_none_or(|receipt| receipt.admitted());
+                self.adopt_prompt_overlay_for_submission(pane, prepared, admitted)
+            });
+        if !receipts.is_empty() {
+            if !decision_current {
+                self.agent
+                    .settle_agent_command(pane, conversation, generation, Failed);
+                if let Err(error) = &result {
+                    self.report_retained_steering_refusal(pane, error);
+                }
+                return result.map(|_| false);
+            }
+            return self.complete_retained_prompt_overlay(dispatch, receipts, result);
+        }
+        let result = result.and_then(|(sources, pending_root)| {
+            if let Some(root) = pending_root {
+                return Err(Self::deferred_prompt_trust_error(&root));
+            }
+            self.check_deferred_prompt_hooks(pane, &dispatch.prompt)?;
+            Ok(sources)
+        });
         self.agent.settle_agent_command(
             pane,
             conversation,
             generation,
             if result.is_ok() { Completed } else { Failed },
         );
-        let result = result.and_then(|()| {
+        let result = result.and_then(|sources| {
             self.queue_agent_prompt_history(
                 dispatch.primary_client_id,
                 pane,
                 &dispatch.prompt,
-                Vec::new(),
-                Some(dispatch.permit),
+                dispatch.permit,
+                sources,
             )
         });
         if let Err(error) = &result {
@@ -1964,6 +2101,52 @@ impl RuntimeSessionService {
             );
         }
         result
+    }
+
+    fn complete_retained_prompt_overlay(
+        &mut self,
+        dispatch: crate::runtime::RuntimeAgentPromptOverlayDispatch,
+        receipts: Vec<crate::runtime::agent::RuntimeSteeringReceipt>,
+        result: Result<(Vec<PathBuf>, Option<PathBuf>)>,
+    ) -> Result<bool> {
+        let pane = &dispatch.pane_id;
+        // Release the old command owner before transferring these occurrences
+        // to a new history claim or restoring them as a pre-hook hold.
+        self.agent.settle_agent_command(
+            pane,
+            &dispatch.conversation_id,
+            dispatch.claim_generation,
+            crate::runtime::RuntimeAgentCommandLifecyclePhase::Completed,
+        );
+        let admission = match result {
+            Ok((sources, None)) => self.reserve_prompt_and_enter_hooks(
+                dispatch.primary_client_id.clone(),
+                pane,
+                &dispatch.prompt,
+                receipts.clone(),
+                Some(dispatch.permit),
+                Some(sources),
+            ),
+            Ok((_, Some(root))) => {
+                let error = Self::deferred_prompt_trust_error(&root);
+                Ok(DeferredPromptAdmission::HeldForTrust(root, error))
+            }
+            Err(error) => Ok(DeferredPromptAdmission::HeldBeforeHooks(error)),
+        };
+        let steering = receipts
+            .into_iter()
+            .map(|receipt| crate::runtime::agent::RuntimeDeferredSteering {
+                client: dispatch.primary_client_id.clone(),
+                conversation: dispatch.conversation_id.clone(),
+                epoch: dispatch.compaction_epoch,
+                receipt,
+            })
+            .collect();
+        // An owned hold or refusal can still publish trust notices, queue
+        // policy maintenance, and update the pane. Report that settlement to
+        // the actor even when there is no hook or history dispatch to transfer.
+        self.settle_retained_steering_admission(pane, steering, admission)?;
+        Ok(true)
     }
 
     /// Accepts one interactive prompt before its immutable history enters a worker.
@@ -2027,11 +2210,30 @@ impl RuntimeSessionService {
         } else {
             None
         };
+        self.reserve_prompt_and_enter_hooks(
+            primary_client_id,
+            pane_id,
+            prompt,
+            steering_receipts,
+            permit,
+            None,
+        )
+    }
+
+    fn reserve_prompt_and_enter_hooks(
+        &mut self,
+        primary_client_id: mez_core::ids::ClientId,
+        pane_id: &str,
+        prompt: &str,
+        steering_receipts: Vec<crate::runtime::agent::RuntimeSteeringReceipt>,
+        permit: Option<std::sync::Arc<tokio::sync::OwnedSemaphorePermit>>,
+        sources: Option<Vec<PathBuf>>,
+    ) -> Result<DeferredPromptAdmission> {
         let retained = !steering_receipts.is_empty();
         if !retained && let Some(error) = self.deferred_prompt_block(pane_id, prompt, false)? {
             return Ok(DeferredPromptAdmission::Blocked(error));
         }
-        let dispatch = match self.reserve_agent_prompt_history(
+        let mut dispatch = match self.reserve_agent_prompt_history(
             primary_client_id,
             pane_id,
             prompt,
@@ -2043,6 +2245,7 @@ impl RuntimeSessionService {
             Err(error) if retained => return Ok(DeferredPromptAdmission::HeldBeforeHooks(error)),
             Err(error) => return Err(error),
         };
+        dispatch.resolved_overlay_sources = sources;
         if retained {
             if self.persistence.hook_uses_adapter() {
                 return self.start_retained_prompt_hook_pipeline(dispatch);
@@ -2082,22 +2285,11 @@ impl RuntimeSessionService {
     }
 
     fn check_deferred_prompt_hooks(&mut self, pane_id: &str, prompt: &str) -> Result<()> {
-        if let Some(error) = self.deferred_prompt_trust_pending() {
-            return Err(error);
-        }
         self.deferred_prompt_block(pane_id, prompt, false)?
             .map_or(Ok(()), Err)
     }
 
-    /// Holds admission before any submit hook can enter.
-    pub(super) fn deferred_prompt_trust_pending(&self) -> Option<MezError> {
-        self.pending_project_trust_requests_for_agent_work()
-            .into_iter()
-            .next()
-            .map(|request| Self::deferred_prompt_trust_error(&request.project_root))
-    }
-
-    fn deferred_prompt_trust_error(root: &std::path::Path) -> MezError {
+    pub(in crate::runtime) fn deferred_prompt_trust_error(root: &std::path::Path) -> MezError {
         MezError::conflict(format!(
             "project trust decision pending for {}",
             root.display()
@@ -2130,19 +2322,20 @@ impl RuntimeSessionService {
         primary_client_id: mez_core::ids::ClientId,
         pane_id: &str,
         prompt: &str,
-        steering_receipts: Vec<crate::runtime::agent::RuntimeSteeringReceipt>,
-        permit: Option<std::sync::Arc<tokio::sync::OwnedSemaphorePermit>>,
+        permit: std::sync::Arc<tokio::sync::OwnedSemaphorePermit>,
+        resolved_sources: Vec<std::path::PathBuf>,
     ) -> Result<bool> {
-        let Some(dispatch) = self.reserve_agent_prompt_history(
+        let Some(mut dispatch) = self.reserve_agent_prompt_history(
             primary_client_id,
             pane_id,
             prompt,
-            steering_receipts,
-            permit,
+            Vec::new(),
+            Some(permit),
         )?
         else {
             return Ok(false);
         };
+        dispatch.resolved_overlay_sources = Some(resolved_sources);
         self.publish_agent_prompt_history(dispatch);
         Ok(true)
     }
@@ -2189,6 +2382,7 @@ impl RuntimeSessionService {
             conversation_id,
             config_generation: self.session.config_generation,
             working_directory: self.agent_effective_working_directory(pane_id),
+            resolved_overlay_sources: None,
             compaction_epoch: self.agent_compaction_epoch(pane_id),
             transcript_entries,
             claim_generation,
@@ -2198,6 +2392,10 @@ impl RuntimeSessionService {
             // releases this exact conversation.
             history_work: Default::default(),
             history_admission: None,
+            history_epoch: None,
+            policy_observation: None,
+            context_inputs: None,
+            worker_receipt: None,
             permit,
             #[cfg(test)]
             prompt_history_preparation_started,
@@ -2280,12 +2478,44 @@ impl RuntimeSessionService {
             .map(|entry| entry.receipt.input.as_str())
             .collect::<Vec<_>>()
             .join("\n\n");
-        match self.begin_agent_prompt_history_with_receipts(
-            primary_client_id,
-            pane_id,
-            &prompt,
-            steering.iter().map(|entry| entry.receipt.clone()).collect(),
-        ) {
+        let receipts = steering
+            .iter()
+            .map(|entry| entry.receipt.clone())
+            .collect::<Vec<_>>();
+        let admission = if self.agent_source_preparation_uses_adapter() {
+            let result = self
+                .reserve_agent_prompt_overlay_preparation(pane_id)
+                .and_then(|permit| {
+                    self.begin_agent_prompt_overlay_with_receipts(
+                        primary_client_id,
+                        pane_id,
+                        &prompt,
+                        permit,
+                        &receipts,
+                    )
+                });
+            Ok(match result {
+                Ok(()) => DeferredPromptAdmission::Queued,
+                Err(error) => DeferredPromptAdmission::HeldBeforeHooks(error),
+            })
+        } else {
+            self.begin_agent_prompt_history_with_receipts(
+                primary_client_id,
+                pane_id,
+                &prompt,
+                receipts,
+            )
+        };
+        self.settle_retained_steering_admission(pane_id, steering, admission)
+    }
+
+    fn settle_retained_steering_admission(
+        &mut self,
+        pane_id: &str,
+        steering: Vec<crate::runtime::agent::RuntimeDeferredSteering>,
+        admission: Result<DeferredPromptAdmission>,
+    ) -> Result<bool> {
+        match admission {
             Ok(DeferredPromptAdmission::Queued | DeferredPromptAdmission::HookPending) => Ok(true),
             Ok(DeferredPromptAdmission::Stale) => {
                 self.agent
@@ -2350,12 +2580,13 @@ impl RuntimeSessionService {
         &self,
         dispatch: &crate::runtime::RuntimeAgentPromptHistoryDispatch,
     ) -> bool {
-        dispatch.steering_receipts.is_empty()
-            || (self
-                .session
-                .is_attached_primary(&dispatch.primary_client_id)
-                && !self.agent_is_human_paused(&dispatch.pane_id)
-                && !self.pane_is_closing(&dispatch.pane_id))
+        // Ordinary submissions, like retained steering, cannot transfer to a
+        // replacement primary while their history preparation is outstanding.
+        self.session
+            .is_attached_primary(&dispatch.primary_client_id)
+            && !self.pane_is_closing(&dispatch.pane_id)
+            && (dispatch.steering_receipts.is_empty()
+                || !self.agent_is_human_paused(&dispatch.pane_id))
     }
 
     /// Claims a queued prompt-history preparation while its actor snapshot remains current.
@@ -2442,7 +2673,22 @@ impl RuntimeSessionService {
         }
         // A new unchecked candidate can arrive without changing the pane's
         // transcript count. Recheck live history custody before admission.
-        let history = match history.and_then(|history| {
+        let history = match (|| {
+            // A failed physical worker cannot report policy. Preserve its
+            // original diagnostic rather than manufacturing an observation.
+            let history = if dispatch.policy_observation.is_none() {
+                Ok(history?)
+            } else {
+                history
+            };
+            if !self
+                .agent
+                .consume_prompt_worker_decision(&dispatch.pane_id, dispatch.worker_receipt.as_ref())
+            {
+                return Err(MezError::conflict(
+                    "prompt history worker decision was not committed",
+                ));
+            }
             self.check_agent_history_admission(&dispatch.pane_id)?;
             if let Some(stamp) = &dispatch.history_admission
                 && (!self.persistence.transcript_admission_matches(stamp)
@@ -2456,19 +2702,38 @@ impl RuntimeSessionService {
                     "transcript source changed during prompt history preparation",
                 ));
             }
-            // External trust decisions need not advance the actor's generation
-            // until observed. Do not install a turn under the old admission.
-            self.refresh_project_trust_store_from_disk_if_changed()?;
-            if self.session.config_generation != dispatch.config_generation {
-                return Err(MezError::conflict(
-                    "project trust changed during prompt history preparation",
-                ));
+            let observation = dispatch.policy_observation.as_deref().cloned();
+            // Direct service fixtures have no worker; execute the same check
+            // only after revalidating the original in-process ownership.
+            #[cfg(test)]
+            let observation = observation
+                .or_else(|| Some(self.capture_prompt_history_policy_work(dispatch).observe()));
+            self.apply_prompt_history_policy_observation(
+                observation.ok_or_else(|| {
+                    MezError::invalid_state("prompt history policy observation is missing")
+                })?,
+                dispatch.config_generation,
+            )?;
+            let history = history?;
+            if dispatch
+                .worker_receipt
+                .as_ref()
+                .is_some_and(|receipt| !receipt.admitted())
+            {
+                return Err(MezError::conflict("prompt history admission was refused"));
             }
-            if let Some(cwd) = dispatch.working_directory.as_deref() {
-                self.check_prompt_overlay_is_current(cwd)?;
-            }
-            Ok(history)
-        }) {
+            let context_inputs = match dispatch.context_inputs.clone() {
+                Some(inputs) => Some(inputs),
+                // Direct service fixtures do not simulate the physical worker.
+                None if cfg!(test) && dispatch.worker_receipt.is_none() => None,
+                None => {
+                    return Err(MezError::invalid_state(
+                        "prepared prompt context inputs are missing",
+                    ));
+                }
+            };
+            Ok((history, context_inputs))
+        })() {
             Ok(history) => history,
             Err(error) => {
                 self.settle_deferred_history_receipts(dispatch);
@@ -2494,7 +2759,7 @@ impl RuntimeSessionService {
             None,
             None,
             None,
-            (history, dispatch.steering_receipts.clone()),
+            (history.0, dispatch.steering_receipts.clone(), history.1),
         );
         if result.is_err() {
             self.settle_failed_deferred_steering_transfer(dispatch)?;
@@ -2537,6 +2802,7 @@ impl RuntimeSessionService {
         history: (
             crate::runtime::control::RuntimeAgentTranscriptContext,
             Vec<crate::runtime::agent::RuntimeSteeringReceipt>,
+            Option<crate::runtime::agent::RuntimePreparedPromptContextInputs>,
         ),
     ) -> Result<RuntimeAgentPromptTurnStart> {
         self.ensure_provider_failure_pane_open(pane_id)?;
@@ -2545,8 +2811,13 @@ impl RuntimeSessionService {
                 "new agent turn paused for layout restore",
             ));
         }
-        let (history, receipts) = history;
-        self.ensure_primary_agent_name(pane_id)?;
+        let (history, receipts, context_inputs) = history;
+        self.ensure_primary_agent_name_with_observation(
+            pane_id,
+            context_inputs
+                .as_ref()
+                .map(|inputs| inputs.primary_name.clone()),
+        )?;
         let crate::runtime::control::RuntimeAgentPromptContext {
             history_source,
             context,
@@ -2569,17 +2840,28 @@ impl RuntimeSessionService {
                 "peer message receiver presentation outbox is at capacity",
             ));
         }
-        let fresh_context = self.apply_persisted_context_documents(pane_id, context)?;
+        let (fresh_context, prepared_objective) = match context_inputs {
+            Some(inputs) => (
+                Self::apply_prepared_context_documents(context, inputs.documents)?,
+                Some(inputs.objective),
+            ),
+            None => (
+                self.apply_persisted_context_documents(pane_id, context)?,
+                None,
+            ),
+        };
         self.reset_agent_peer_message_turns(&agent_id);
         let conversation_id = self
             .agent_shell_store()
             .get(pane_id)
             .map(|session| session.session_id.clone())
             .ok_or_else(|| MezError::invalid_state("agent turn conversation is unavailable"))?;
-        let Some(objective) = self.runtime_agent_effective_objective(
-            &conversation_id,
-            Self::runtime_agent_objective_from_prompt(prompt).as_deref(),
-        ) else {
+        let Some(objective) = prepared_objective.or_else(|| {
+            self.runtime_agent_effective_objective(
+                &conversation_id,
+                Self::runtime_agent_objective_from_prompt(prompt).as_deref(),
+            )
+        }) else {
             return Err(MezError::invalid_state(
                 "conversation objective metadata is unavailable",
             ));

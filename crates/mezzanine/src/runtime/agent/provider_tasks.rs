@@ -145,12 +145,25 @@ impl RuntimeSessionService {
         &mut self,
         pane_id: &str,
     ) -> Result<mez_agent::AllowedActionSet> {
+        self.capture_agent_session_allowed_actions_with_observation(pane_id, None)
+    }
+
+    /// Deferred configuration has already read the saved name and skill eligibility.
+    pub(in crate::runtime) fn capture_agent_session_allowed_actions_with_observation(
+        &mut self,
+        pane_id: &str,
+        observed: Option<(Option<String>, bool)>,
+    ) -> Result<mez_agent::AllowedActionSet> {
         if self.agent_shell_store().get(pane_id).is_none() {
             return Err(MezError::invalid_state(
                 "agent shell session not found for pane",
             ));
         }
-        self.ensure_primary_agent_name(pane_id)?;
+        let (saved_name, skills_available) = match observed {
+            Some((name, available)) => (Some(name), Some(available)),
+            None => (None, None),
+        };
+        self.ensure_primary_agent_name_with_observation(pane_id, saved_name)?;
         if let Some(snapshot) = self
             .agent_shell_store()
             .get(pane_id)
@@ -163,7 +176,10 @@ impl RuntimeSessionService {
         // document is eligible. Later opt-in cannot widen this conversation.
         if !allowed_actions.contains(mez_agent::AllowedAction::RequestSkills)
             || !allowed_actions.contains(mez_agent::AllowedAction::CallSkill)
-            || !self.model_skill_discovery_available(pane_id)?
+            || !match skills_available {
+                Some(available) => available,
+                None => self.model_skill_discovery_available(pane_id)?,
+            }
         {
             allowed_actions.remove(mez_agent::AllowedAction::RequestSkills);
             allowed_actions.remove(mez_agent::AllowedAction::CallSkill);

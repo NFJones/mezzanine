@@ -411,6 +411,11 @@ async fn async_control_prompt_disk_trust_revocation_rejects_late_history() {
     }
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn async_control_prompt_context_read_failure_still_contracts_trust() {
+    qualify_prompt_history_worker(true, false, HeldPromptChange::TrustAndContextFailure).await;
+}
+
 /// Disk-only changes do not advance the actor's config generation.
 #[tokio::test(flavor = "current_thread")]
 async fn async_control_prompt_disk_overlay_change_rejects_late_history() {
@@ -439,7 +444,9 @@ enum HeldPromptChange {
     StopAndRebind,
     Config,
     TrustRevocation,
+    TrustAndContextFailure,
     UnreadableOverlay,
+    RetargetAlias,
     DiskOverlay {
         before: Option<u32>,
         after: Option<u32>,
@@ -456,6 +463,14 @@ fn write_held_prompt_overlay(project: &std::path::Path, lines: u32) {
         ),
     )
     .unwrap();
+}
+
+/// Identical overlay bytes do not authorize a different resolved source.
+#[tokio::test(flavor = "current_thread")]
+async fn async_control_prompt_same_bytes_at_retargeted_alias_rejects_late_history() {
+    for snapshots in [false, true] {
+        qualify_prompt_history_worker(true, snapshots, HeldPromptChange::RetargetAlias).await;
+    }
 }
 
 /// Diagnostic timing only: there is no wall-clock performance threshold.
@@ -502,12 +517,54 @@ async fn qualify_prompt_history_worker_with_archive(
 
     let started = StdArc::new(tokio::sync::Notify::new());
     let release = StdArc::new(tokio::sync::Notify::new());
-    let mut service = test_service();
+    let mut service = if change == HeldPromptChange::TrustAndContextFailure {
+        test_service_with_event_log()
+    } else {
+        test_service()
+    };
     let transcript_root = std::env::temp_dir().join(format!(
         "mez-async-prompt-history-worker-{:032x}",
         rand::random::<u128>()
     ));
     std::fs::create_dir(&transcript_root).unwrap();
+    if typed_warm.is_some() {
+        // Claim the real provider work below without issuing a network request.
+        let auth = crate::security::auth::AuthStore::new(
+            crate::security::auth::AuthPaths::under_config_root(&transcript_root),
+        );
+        let credentials = auth.file_credential_store("openai").unwrap();
+        auth.login_with_api_key("openai", "openai", "synthetic-key", &credentials)
+            .unwrap();
+        service.set_auth_store(auth);
+        service
+            .replace_config_layers(vec![ConfigLayer {
+                name: "framed-prompt-claim".into(),
+                path: None,
+                format: ConfigFormat::Toml,
+                scope: ConfigScope::Primary,
+                trusted: true,
+                text: r#"
+[agents]
+default_provider = "openai"
+default_model_profile = "default"
+shell_mode = "pane"
+session_title_policy = "first_prompt"
+[permissions]
+sandbox = "policy-only"
+[providers.openai]
+kind = "openai"
+base_url = "http://127.0.0.1:9"
+models = ["test"]
+default_model = "test"
+[model_profiles.default]
+provider = "openai"
+model = "test"
+context_window_tokens = 128000
+"#
+                .into(),
+            }])
+            .unwrap();
+    }
     let typed = typed_warm.map(|_| Fixture::new());
     let transcript_store = AgentTranscriptStore::new(
         typed
@@ -524,7 +581,9 @@ async fn qualify_prompt_history_worker_with_archive(
     let trust_fixture = matches!(
         change,
         HeldPromptChange::TrustRevocation
+            | HeldPromptChange::TrustAndContextFailure
             | HeldPromptChange::UnreadableOverlay
+            | HeldPromptChange::RetargetAlias
             | HeldPromptChange::DiskOverlay { .. }
     )
     .then(|| {
@@ -536,6 +595,14 @@ async fn qualify_prompt_history_worker_with_archive(
                 ..
             } => write_held_prompt_overlay(&project, lines),
             HeldPromptChange::UnreadableOverlay => write_held_prompt_overlay(&project, 700),
+            HeldPromptChange::RetargetAlias => {
+                write_held_prompt_overlay(&project, 700);
+                let dir = project.join(".mezzanine");
+                let path = dir.join("config.toml");
+                std::fs::rename(&path, dir.join("first.toml")).unwrap();
+                std::fs::copy(dir.join("first.toml"), dir.join("second.toml")).unwrap();
+                std::os::unix::fs::symlink("first.toml", &path).unwrap();
+            }
             _ => {}
         }
         let path = transcript_root.join("trust.json");
@@ -547,6 +614,11 @@ async fn qualify_prompt_history_worker_with_archive(
         service.set_project_trust_store(trusted.clone(), Some(path.clone()));
         service.set_pane_current_working_directory("%1", project.clone());
         (project, path, trusted)
+    });
+    let context_fault_path = (change == HeldPromptChange::TrustAndContextFailure).then(|| {
+        let config_root = transcript_root.join("context-config");
+        service.set_config_root(config_root.clone());
+        config_root.join("context-documents.sqlite")
     });
     let conversation = service
         .agent_shell_store_mut()
@@ -785,13 +857,13 @@ async fn qualify_prompt_history_worker_with_archive(
             let persistence = run_async_persistence_side_effect_service(
                 &handle,
                 AsyncRuntimeSideEffectServiceConfig {
-                    // The intervening presentation batch retires separately
-                    // from the two ordered recall writes.
-                    max_polls: 3,
+                    max_polls: 64,
                     drain_limit: 64,
                     idle_interval: Duration::from_millis(1),
                 },
-                |_, _| false,
+                // The ordered writer can spend polls on earlier transcript
+                // claims. Drain the queued work and check the durable order.
+                |_, _| true,
             )
             .await
             .unwrap();
@@ -904,6 +976,12 @@ async fn qualify_prompt_history_worker_with_archive(
                 std::fs::remove_file(&path).unwrap();
                 std::os::unix::fs::symlink("config.toml", &path).unwrap();
                 original.connection.clone()
+            } else if change == HeldPromptChange::RetargetAlias {
+                let (project, _, _) = trust_fixture.as_ref().unwrap();
+                let path = project.join(".mezzanine/config.toml");
+                std::fs::remove_file(&path).unwrap();
+                std::os::unix::fs::symlink("second.toml", &path).unwrap();
+                original.connection.clone()
             } else if let Some((project, path, trusted)) = &trust_fixture {
                 let mut revoked = trusted.clone();
                 revoked
@@ -911,6 +989,9 @@ async fn qualify_prompt_history_worker_with_archive(
                     .unwrap();
                 // No actor request installs the new decision before the callback.
                 revoked.save_to_file(path).unwrap();
+                if let Some(context_fault_path) = &context_fault_path {
+                    std::fs::write(context_fault_path, b"not a SQLite database").unwrap();
+                }
                 original.connection.clone()
             } else {
                 let stop = crate::control::encode_control_body(
@@ -959,7 +1040,13 @@ async fn qualify_prompt_history_worker_with_archive(
             );
             let duplicate = control_request(frame.clone(), connection).await;
             assert_eq!(duplicate.output, original.output);
-            let connection = if change == HeldPromptChange::TrustRevocation {
+            let connection = if matches!(
+                change,
+                HeldPromptChange::TrustRevocation | HeldPromptChange::TrustAndContextFailure
+            ) {
+                if let Some(context_fault_path) = &context_fault_path {
+                    std::fs::remove_file(context_fault_path).unwrap();
+                }
                 let (project, _, _) = trust_fixture.as_ref().unwrap();
                 let restore = crate::control::encode_control_body(
                     &serde_json::json!({
@@ -1026,8 +1113,9 @@ async fn qualify_prompt_history_worker_with_archive(
         .await
         .expect("released history worker must commit before shutdown");
         assert_eq!(offer.pane_id, "%1");
+        let agent_id = AgentId::opaque(offer.agent_id.clone()).unwrap();
         let dispatch = RuntimeSideEffect::DispatchAgentProvider {
-            agent_id: AgentId::opaque(offer.agent_id.clone()).unwrap(),
+            agent_id: agent_id.clone(),
             turn_id: offer.turn_id.clone(),
         };
         assert_eq!(
@@ -1044,7 +1132,7 @@ async fn qualify_prompt_history_worker_with_archive(
             assert_eq!(again.output, replay.output);
             assert_eq!(
                 handle.pending_agent_provider_tasks().await.unwrap(),
-                vec![offer]
+                vec![offer.clone()]
             );
             assert!(
                 handle
@@ -1084,6 +1172,36 @@ async fn qualify_prompt_history_worker_with_archive(
                     .sum,
             );
         }
+        if let Some(fixture) = &typed {
+            let claim = handle
+                .claim_configured_agent_provider_task(agent_id.clone(), offer.turn_id.clone())
+                .await
+                .unwrap()
+                .expect("the original admitted prompt must reach provider claim");
+            assert_eq!(claim.turn.turn_id, offer.turn_id);
+            assert_eq!(claim.turn.conversation_id, conversation);
+            let context = claim.context.durable();
+            assert!(context.execution_group_is_pending(&fixture.group));
+            assert_eq!(
+                context
+                    .blocks()
+                    .iter()
+                    .filter(|block| block.content == "prepare the transcript history")
+                    .count(),
+                1
+            );
+            assert!(context.blocks().iter().all(|block| {
+                !block.content.starts_with("audit only ")
+                    && !block.content.contains("MUST_NOT_REENTER")
+            }));
+            assert!(
+                handle
+                    .claim_configured_agent_provider_task(agent_id, offer.turn_id)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
     };
 
     let client = async {
@@ -1115,6 +1233,16 @@ async fn qualify_prompt_history_worker_with_archive(
     // Each submission reaches the overlay and history workers before the
     // history gate. Join both even when the original claim was cancelled.
     assert_eq!(joined.unwrap(), if replaced { 4 } else { 2 });
+    if change == HeldPromptChange::TrustAndContextFailure {
+        assert!(
+            exit.service
+                .event_log()
+                .unwrap()
+                .replay_for(&crate::protocol::event::EventAudience::AllPrimaries)
+                .iter()
+                .any(|event| event.payload.contains("external_project_trust_refresh"))
+        );
+    }
     let turns = exit.service.agent_turn_ledger().turns();
     assert_eq!(turns.len(), 1);
     let turn = &turns[0];

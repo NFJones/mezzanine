@@ -1015,6 +1015,15 @@ impl AsyncRuntimeSessionActor {
                     {
                         continue;
                     }
+                    let Some(claim) = self.service.issue_prompt_worker_claim(
+                        &dispatch.pane_id,
+                        &dispatch.conversation_id,
+                        dispatch.claim_generation,
+                        &dispatch.primary_client_id,
+                        dispatch.history_epoch.take(),
+                    ) else {
+                        continue;
+                    };
                     let work = dispatch.work.take();
                     let permit = dispatch.permit.clone();
                     let sender = self.sender.clone();
@@ -1029,7 +1038,7 @@ impl AsyncRuntimeSessionActor {
                             gate.started.notify_one();
                             gate.release.notified().await;
                         }
-                        let (outcome, worker_elapsed_ms) =
+                        let (outcome, receipt, worker_elapsed_ms) =
                             match tokio::task::spawn_blocking(move || {
                                 let _permit = permit;
                                 let started = std::time::Instant::now();
@@ -1039,10 +1048,16 @@ impl AsyncRuntimeSessionActor {
                                             "prompt overlay work is unavailable",
                                         )
                                     })
-                                    .and_then(|work| work.execute());
+                                    .and_then(|work| work.execute())
+                                    .map(|prepared| prepared.observe_for_adoption());
+                                let receipt = claim.commit(
+                                    outcome
+                                        .as_ref()
+                                        .is_ok_and(|prepared| prepared.admits_prompt()),
+                                );
                                 let elapsed = u64::try_from(started.elapsed().as_millis())
                                     .unwrap_or(u64::MAX);
-                                (outcome, Some(elapsed))
+                                (outcome, receipt, Some(elapsed))
                             })
                             .await
                             {
@@ -1052,8 +1067,10 @@ impl AsyncRuntimeSessionActor {
                                         "prompt overlay worker failed: {error}"
                                     ))),
                                     None,
+                                    None,
                                 ),
                             };
+                        dispatch.worker_receipt = receipt;
                         let _ = sender
                             .send(AsyncRuntimeRequestEnvelope::new(
                                 AsyncRuntimeRequest::CompleteAgentPromptOverlayPreparation {
@@ -1123,6 +1140,17 @@ impl AsyncRuntimeSessionActor {
             {
                 continue;
             }
+            let Some(claim) = self.service.issue_prompt_worker_claim(
+                &dispatch.pane_id,
+                &dispatch.conversation_id,
+                dispatch.claim_generation,
+                &dispatch.primary_client_id,
+                dispatch.history_epoch.take(),
+            ) else {
+                continue;
+            };
+            let policy_work = self.service.capture_prompt_history_policy_work(&dispatch);
+            let context_work = self.service.capture_prompt_context_read(&dispatch);
             let sender = self.sender.clone();
             #[cfg(test)]
             let native_gate = self
@@ -1161,6 +1189,17 @@ impl AsyncRuntimeSessionActor {
                     let started = std::time::Instant::now();
                     let history =
                         crate::runtime::execute_runtime_agent_prompt_history_work(history_work);
+                    let (history, context_inputs) = match history {
+                        Ok(history) => match context_work.execute() {
+                            Ok(inputs) => (Ok(history), Some(inputs)),
+                            Err(error) => (Err(error), None),
+                        },
+                        Err(error) => (Err(error), None),
+                    };
+                    // Trust contraction is independent of a successful history
+                    // or context read. A refusal can carry policy evidence.
+                    let policy = policy_work.observe();
+                    let receipt = claim.commit(history.is_ok() && policy.admits_prompt());
                     let elapsed_ms =
                         u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                     #[cfg(test)]
@@ -1168,11 +1207,16 @@ impl AsyncRuntimeSessionActor {
                         let after = mez_transcript_store::transcript_decode_work();
                         let _ = probe.send((after.0 - rows, after.1 - bytes));
                     }
-                    (history, elapsed_ms)
+                    (history, policy, context_inputs, receipt, elapsed_ms)
                 })
                 .await;
                 let (history, worker_elapsed_ms) = match prepared {
-                    Ok((history, elapsed_ms)) => (history, Some(elapsed_ms)),
+                    Ok((history, policy, context_inputs, receipt, elapsed_ms)) => {
+                        dispatch.policy_observation = Some(Box::new(policy));
+                        dispatch.context_inputs = context_inputs;
+                        dispatch.worker_receipt = receipt;
+                        (history, Some(elapsed_ms))
+                    }
                     Err(error) => (
                         Err(crate::error::MezError::invalid_state(format!(
                             "prompt history worker failed: {error}"
@@ -3710,6 +3754,11 @@ impl AsyncRuntimeSessionActor {
                     );
                 }
                 let primary_client_id = dispatch.primary_client_id.clone();
+                let pane = dispatch.pane_id.clone();
+                let conversation = dispatch.conversation_id.clone();
+                // Overlay settlement reserves history synchronously as the
+                // next command on the same pane, if it reserves one at all.
+                let successor = dispatch.claim_generation.checked_add(1);
                 let previous_sources = self.ready_dispatch_sources();
                 let previous_lifecycle_state = self.service.lifecycle_state();
                 let apply_started = std::time::Instant::now();
@@ -3723,7 +3772,14 @@ impl AsyncRuntimeSessionActor {
                 if !matches!(result, Ok(false)) {
                     let _ = self.queue_fitting_deferred_service_side_effects();
                     self.queue_newly_ready_dispatch_sources(previous_sources);
-                    self.dispatch_queued_agent_history_preparations();
+                    if matches!(result, Ok(true))
+                        && let Some(generation) = successor
+                    {
+                        let preparations = self.service.take_matching_agent_history_preparations(
+                            Some((&pane, &conversation, generation)),
+                        );
+                        self.dispatch_agent_history_preparations(preparations);
+                    }
                     let _ = self.queue_runtime_side_effects(vec![
                         crate::runtime::RuntimeSideEffect::RenderClient {
                             client_id: primary_client_id,
@@ -5867,6 +5923,61 @@ impl AsyncRuntimeSessionActor {
                 false
             }
             AsyncRuntimeRequest::AuthorizeRetainedPromptHook { receipt, reply } => {
+                if reply.is_closed() {
+                    return false;
+                }
+                let Some(owner) = self
+                    .side_effect_routes
+                    .retained_prompt_hook_owner(&receipt)
+                    .cloned()
+                else {
+                    let _ = reply.send(Ok(None));
+                    return false;
+                };
+                if !self
+                    .side_effect_routes
+                    .begin_retained_hook_observation(&receipt)
+                {
+                    let _ = reply.send(Ok(None));
+                    return false;
+                }
+                let (work, permit) = match self.service.capture_retained_hook_policy(&owner) {
+                    Ok(Some(input)) => input,
+                    Ok(None) | Err(_) => {
+                        self.service.cancel_retained_prompt_hook(&owner);
+                        let _ = reply.send(Ok(None));
+                        return false;
+                    }
+                };
+                let sender = self.sender.clone();
+                self.spawn_history_worker(async move {
+                    let observation = tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        work.observe()
+                    })
+                    .await
+                    .map_err(|error| {
+                        MezError::invalid_state(format!(
+                            "retained hook policy worker failed: {error}"
+                        ))
+                    });
+                    let _ = sender
+                        .send(AsyncRuntimeRequestEnvelope::new(
+                            AsyncRuntimeRequest::CompleteRetainedPromptHookAuthorization {
+                                receipt,
+                                observation: Box::new(observation),
+                                reply,
+                            },
+                        ))
+                        .await;
+                });
+                false
+            }
+            AsyncRuntimeRequest::CompleteRetainedPromptHookAuthorization {
+                receipt,
+                observation,
+                reply,
+            } => {
                 if !reply.is_closed() {
                     let result = (|| {
                         let Some(owner) = self
@@ -5876,7 +5987,10 @@ impl AsyncRuntimeSessionActor {
                         else {
                             return Ok(None);
                         };
-                        if !self.service.authorize_retained_prompt_hook(&owner)? {
+                        if !self
+                            .service
+                            .authorize_retained_prompt_hook(&owner, *observation)?
+                        {
                             return Ok(None);
                         }
                         let Some(permit) =
@@ -5895,6 +6009,91 @@ impl AsyncRuntimeSessionActor {
                     })();
                     let _ = reply.send(result);
                 }
+                false
+            }
+            AsyncRuntimeRequest::CompleteRetainedPromptHookContinuation { event, observation } => {
+                let crate::runtime::AsyncHookEvent::ProgramCompleted {
+                    receipt,
+                    plan,
+                    result,
+                    continuation:
+                        Some(
+                            owner @ crate::runtime::ProgramHookContinuation::RetainedPrompt {
+                                ..
+                            },
+                        ),
+                    ..
+                } = *event
+                else {
+                    return false;
+                };
+                if !receipt.is_adopted() {
+                    return false;
+                }
+                if !self.service.retained_prompt_hook_owner_is_current(&owner) {
+                    self.service.cancel_retained_prompt_hook(&owner);
+                    return false;
+                }
+                let previous_sources = self.ready_dispatch_sources();
+                match self.service.complete_retained_prompt_submit_hook(
+                    &owner,
+                    &plan,
+                    &result,
+                    *observation,
+                ) {
+                    Ok(true) => {
+                        if let crate::runtime::ProgramHookContinuation::RetainedPrompt {
+                            pane,
+                            conversation,
+                            command,
+                            ..
+                        } = &owner
+                        {
+                            let preparations =
+                                self.service.take_matching_agent_history_preparations(Some((
+                                    pane,
+                                    conversation,
+                                    *command,
+                                )));
+                            self.dispatch_agent_history_preparations(preparations);
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        let _ = self.service.append_runtime_diagnostic_event(format!(
+                            r#"{{"kind":"retained_hook_continuation_failed","error_kind":"{:?}"}}"#,
+                            error.kind(),
+                        ));
+                    }
+                }
+                let _ = self.queue_fitting_deferred_service_side_effects();
+                self.queue_newly_ready_dispatch_sources(previous_sources);
+                self.notify_event_delivery();
+                false
+            }
+            AsyncRuntimeRequest::CompleteRetainedTrustObservation {
+                receipt,
+                observation,
+            } => {
+                let previous_sources = self.ready_dispatch_sources();
+                match self
+                    .service
+                    .complete_retained_trust_observation(&receipt, *observation)
+                {
+                    Ok(None) => return false,
+                    Ok(Some(preparations)) => {
+                        self.dispatch_agent_history_preparations(preparations)
+                    }
+                    Err(error) => {
+                        let _ = self.service.append_runtime_diagnostic_event(format!(
+                            r#"{{"kind":"retained_trust_preparation_failed","error_kind":"{:?}"}}"#,
+                            error.kind(),
+                        ));
+                    }
+                }
+                let _ = self.queue_fitting_deferred_service_side_effects();
+                self.queue_newly_ready_dispatch_sources(previous_sources);
+                self.notify_event_delivery();
                 false
             }
             AsyncRuntimeRequest::DrainHostClipboardSideEffects { limit, reply } => {

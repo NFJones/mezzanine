@@ -1932,14 +1932,9 @@ impl AsyncRuntimeSessionActor {
         let retained_owner = match &hook_event {
             AsyncHookEvent::ProgramCompleted {
                 continuation:
-                    Some(crate::runtime::ProgramHookContinuation::RetainedPrompt {
-                        pane,
-                        conversation,
-                        command,
-                        ..
-                    }),
+                    Some(owner @ crate::runtime::ProgramHookContinuation::RetainedPrompt { .. }),
                 ..
-            } => Some((pane.clone(), conversation.clone(), *command)),
+            } => Some((owner.clone(), hook_event.clone())),
             _ => None,
         };
         let result = self.service.apply_hook_transition(hook_event);
@@ -1948,15 +1943,37 @@ impl AsyncRuntimeSessionActor {
         {
             self.side_effect_routes
                 .retire_program_hook_claim(retired_without_result);
-            if let Some((pane, conversation, command)) = retained_owner
+            if let Some((owner, event)) = retained_owner
                 && result.as_ref().is_ok_and(|transition| transition.applied)
             {
-                let preparations = self.service.take_matching_agent_history_preparations(Some((
-                    &pane,
-                    &conversation,
-                    command,
-                )));
-                self.dispatch_agent_history_preparations(preparations);
+                match self.service.capture_retained_hook_policy(&owner) {
+                    Ok(Some((work, permit))) => {
+                        let sender = self.sender.clone();
+                        self.spawn_history_worker(async move {
+                            let observation = tokio::task::spawn_blocking(move || {
+                                let _permit = permit;
+                                work.observe()
+                            })
+                            .await
+                            .map_err(|error| {
+                                MezError::invalid_state(format!(
+                                    "retained hook continuation worker failed: {error}"
+                                ))
+                            });
+                            let _ = sender.send(super::AsyncRuntimeRequestEnvelope::new(
+                                super::AsyncRuntimeRequest::CompleteRetainedPromptHookContinuation {
+                                    event: Box::new(event),
+                                    observation: Box::new(observation),
+                                },
+                            )).await;
+                        });
+                    }
+                    Ok(None) => self.service.cancel_retained_prompt_hook(&owner),
+                    Err(error) => {
+                        self.service.cancel_retained_prompt_hook(&owner);
+                        return Err(error);
+                    }
+                }
             }
         }
         result
@@ -2316,10 +2333,15 @@ impl AsyncRuntimeSessionActor {
             }
             _ => {}
         }
+        let trust_audit = match &persistence_event {
+            PersistenceEvent::AuditAppendObserved { receipt } => Some(receipt.clone()),
+            _ => None,
+        };
         let mut transition = self.service.apply_persistence_transition_from_store(
             persistence_event,
             transcript_store.as_ref(),
             observed_write_failure,
+            true,
         )?;
         if !transition.applied
             && direct_submission
@@ -2329,6 +2351,43 @@ impl AsyncRuntimeSessionActor {
             // submission need not have a service write owner to retire its claim.
             self.side_effect_routes
                 .settle_claimed_transcript_id(id, entries, path);
+        }
+        if let Some(receipt) = trust_audit
+            && let Some(work) = self.service.begin_retained_trust_observation(&receipt)
+        {
+            match self.service.reserve_agent_source_preparation() {
+                Ok(permit) => {
+                    let sender = self.sender.clone();
+                    self.spawn_history_worker(async move {
+                        let observation = tokio::task::spawn_blocking(move || {
+                            let _permit = permit;
+                            work.observe()
+                        })
+                        .await
+                        .map_err(|error| {
+                            MezError::invalid_state(format!(
+                                "retained trust worker failed: {error}"
+                            ))
+                        });
+                        let _ = sender
+                            .send(super::AsyncRuntimeRequestEnvelope::new(
+                                super::AsyncRuntimeRequest::CompleteRetainedTrustObservation {
+                                    receipt,
+                                    observation: Box::new(observation),
+                                },
+                            ))
+                            .await;
+                    });
+                }
+                Err(error) => {
+                    let _ = self
+                        .service
+                        .complete_retained_trust_observation(&receipt, Err(error));
+                    let _ = self.service.append_runtime_diagnostic_event(
+                        r#"{"kind":"retained_trust_preparation_unavailable"}"#.into(),
+                    );
+                }
+            }
         }
         if transition.applied
             && let Some((entries, path)) = completed_claim
