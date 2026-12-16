@@ -180,6 +180,7 @@ impl RuntimeSessionService {
                 .pane_current_working_directories
                 .insert(pane_id.clone(), current_working_directory);
             if changed {
+                self.agent.revoke_prompt_worker_for_pane(&pane_id);
                 self.invalidate_pane_status_provider_context(&pane_id);
             }
         }
@@ -272,15 +273,22 @@ impl RuntimeSessionService {
     /// command planning does not synchronously probe host process metadata when
     /// an async observation is already available.
     pub(crate) fn pane_current_working_directory(&self, pane_id: &str) -> Option<PathBuf> {
+        self.observed_pane_working_directory(pane_id).or_else(|| {
+            self.process
+                .pane_processes
+                .current_working_directory(pane_id)
+        })
+    }
+
+    /// Captures only the actor-owned pane directory, without probing the PTY.
+    pub(in crate::runtime) fn observed_pane_working_directory(
+        &self,
+        pane_id: &str,
+    ) -> Option<PathBuf> {
         self.process
             .pane_current_working_directories
             .get(pane_id)
             .cloned()
-            .or_else(|| {
-                self.process
-                    .pane_processes
-                    .current_working_directory(pane_id)
-            })
     }
 
     /// Runs the title from foreground process metadata operation for this subsystem.

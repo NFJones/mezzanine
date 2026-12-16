@@ -2848,7 +2848,15 @@ impl RuntimeSessionService {
             imported_history_sequence_high_water,
             current_environment_snapshot,
             new_environment_snapshot,
-        } = self.agent_context_for_pane_prompt_with_history(pane_id, prompt, true, history)?;
+        } = self.agent_context_for_pane_prompt_with_observation(
+            pane_id,
+            prompt,
+            true,
+            history,
+            context_inputs
+                .as_ref()
+                .map(|inputs| inputs.project_membership.clone()),
+        )?;
         let agent_id = format!("agent-{pane_id}");
         if self.subagent_lineage(&agent_id).is_none() {
             self.presentation.acknowledge_completion_attention(pane_id);

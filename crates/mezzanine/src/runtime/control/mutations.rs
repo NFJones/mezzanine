@@ -1288,6 +1288,27 @@ impl RuntimeSessionService {
         capabilities: &[&str],
         now_ms: u64,
     ) -> Result<SenderIdentity> {
+        self.ensure_runtime_message_identity_with_membership(
+            agent_id,
+            pane_id,
+            role,
+            capabilities,
+            now_ms,
+            None,
+        )
+    }
+
+    /// Deferred prompts pass the worker's observation, including an observed
+    /// absence. Existing registration and conversation scope still win.
+    pub(super) fn ensure_runtime_message_identity_with_membership(
+        &mut self,
+        agent_id: &str,
+        pane_id: Option<PaneId>,
+        role: &str,
+        capabilities: &[&str],
+        now_ms: u64,
+        observed: Option<Option<mez_agent::messaging::ProjectMembership>>,
+    ) -> Result<SenderIdentity> {
         if self.message_restore_pending() {
             return Err(MezError::conflict(
                 "native message identity paused for layout restore",
@@ -1304,9 +1325,9 @@ impl RuntimeSessionService {
             ));
         }
         let pane_id = pane_id.or_else(|| native_pane_id.clone());
-        let project_scope = pane_id
-            .as_ref()
-            .and_then(|pane_id| self.runtime_message_project_scope(pane_id));
+        let project_scope = pane_id.as_ref().and_then(|pane_id| {
+            self.runtime_message_project_scope_with_observation(pane_id, observed)
+        });
         let descriptor = pane_id
             .as_ref()
             .and_then(|pane_id| self.find_pane_descriptor(pane_id.as_str()));
@@ -1389,6 +1410,14 @@ impl RuntimeSessionService {
         &mut self,
         pane_id: &PaneId,
     ) -> Option<mez_agent::messaging::ProjectScopeId> {
+        self.runtime_message_project_scope_with_observation(pane_id, None)
+    }
+
+    fn runtime_message_project_scope_with_observation(
+        &mut self,
+        pane_id: &PaneId,
+        observed: Option<Option<mez_agent::messaging::ProjectMembership>>,
+    ) -> Option<mez_agent::messaging::ProjectScopeId> {
         // An actual native binding has already frozen this registration's
         // membership, including a deliberately absent scope. Discovering CWD
         // after restart must not enrich None into Some, replace its allocation
@@ -1431,10 +1460,13 @@ impl RuntimeSessionService {
         {
             return Some(scope.scope_id());
         }
-        let working_directory = self.pane_current_working_directory(pane_id.as_str())?;
-        let root = crate::security::project::discover_project_root(&working_directory);
-        let root = std::fs::canonicalize(root).ok()?;
-        let membership = mez_agent::messaging::ProjectMembership::from_canonical_root(root);
+        let membership = match observed {
+            Some(membership) => membership,
+            None => self
+                .pane_current_working_directory(pane_id.as_str())
+                .as_deref()
+                .and_then(Self::discover_runtime_message_project_membership),
+        }?;
         let scope = membership.scope_id();
         if self.agent_shell_store().get(pane_id.as_str()).is_some() {
             self.agent_shell_store_mut()
@@ -1442,6 +1474,15 @@ impl RuntimeSessionService {
                 .ok()?;
         }
         Some(scope)
+    }
+
+    /// Resolves fallback membership from an owned directory observation.
+    pub(in crate::runtime) fn discover_runtime_message_project_membership(
+        working_directory: &std::path::Path,
+    ) -> Option<mez_agent::messaging::ProjectMembership> {
+        let root = crate::security::project::discover_project_root(working_directory);
+        let root = std::fs::canonicalize(root).ok()?;
+        Some(mez_agent::messaging::ProjectMembership::from_canonical_root(root))
     }
 
     /// Derives trusted membership from a canonicalized durable project root.

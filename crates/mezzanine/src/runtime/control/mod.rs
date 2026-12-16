@@ -265,6 +265,25 @@ impl RuntimeSessionService {
         include_unread_messages: bool,
         history: context::RuntimeAgentTranscriptContext,
     ) -> Result<RuntimeAgentPromptContext> {
+        self.agent_context_for_pane_prompt_with_observation(
+            pane_id,
+            prompt,
+            include_unread_messages,
+            history,
+            None,
+        )
+    }
+
+    /// Uses prepared membership only as the registration fallback. Reading
+    /// unread messages does not advance their cursor; the turn still owns ACK.
+    pub(super) fn agent_context_for_pane_prompt_with_observation(
+        &mut self,
+        pane_id: &str,
+        prompt: &str,
+        include_unread_messages: bool,
+        history: context::RuntimeAgentTranscriptContext,
+        membership: Option<Option<mez_agent::messaging::ProjectMembership>>,
+    ) -> Result<RuntimeAgentPromptContext> {
         if let Some(repair_identity) = history.provider_history_repair_identity.as_deref() {
             let conversation_id = self
                 .agent_shell_store()
@@ -304,12 +323,13 @@ impl RuntimeSessionService {
         let mut delivered_messages = Vec::new();
         if include_unread_messages {
             let now_ms = super::current_unix_seconds().saturating_mul(1000);
-            let identity = self.ensure_runtime_message_identity(
+            let identity = self.ensure_runtime_message_identity_with_membership(
                 &format!("agent-{pane_id}"),
                 PaneId::opaque(pane_id.to_string()),
                 "agent",
                 &[],
                 now_ms,
+                membership,
             )?;
             if self
                 .control

@@ -538,6 +538,61 @@ model = "local-chat-model"
     }
 }
 
+/// The first native registration must use the worker's project observation.
+/// A repository boundary added after that observation is not actor input.
+#[tokio::test(flavor = "current_thread")]
+async fn first_prompt_uses_worker_project_membership() {
+    use mez_agent::messaging::ProjectMembership;
+    use mez_core::ids::AgentId;
+
+    let (fixture, mut service, primary) = super::replay_epoch_publication::setup();
+    let project = fixture.root.join("project");
+    let cwd = project.join("nested");
+    std::fs::create_dir_all(project.join(".git")).unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
+    let expected = ProjectMembership::from_canonical_root(project.canonicalize().unwrap());
+    service.set_pane_current_working_directory("%1", cwd.clone());
+    let recipient = AgentId::opaque("agent-%1").unwrap();
+    assert!(
+        service
+            .message_service()
+            .registered_identity(&recipient)
+            .is_none()
+    );
+    let (_handle, mut actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+    let workers = actor.retain_history_workers_for_tests();
+    actor
+        .service
+        .execute_agent_shell_control_command(&primary, "first prompt with a project")
+        .unwrap();
+    actor.dispatch_pending_agent_prompt_history();
+    let overlay = next_completion(&mut actor).await;
+    Box::pin(actor.handle_request(overlay)).await;
+    let completion = next_completion(&mut actor).await;
+    assert!(matches!(&completion,
+        AsyncRuntimeRequest::CompleteAgentPromptHistoryPreparation { dispatch, history, .. }
+            if history.is_ok() && dispatch.worker_receipt.as_ref().is_some_and(|receipt| receipt.admitted())
+    ));
+    assert!(
+        actor
+            .service
+            .message_service()
+            .registered_identity(&recipient)
+            .is_none()
+    );
+    std::fs::create_dir(cwd.join(".git")).unwrap();
+    Box::pin(actor.handle_request(completion)).await;
+    let identity = actor
+        .service
+        .message_service()
+        .registered_identity(&recipient)
+        .unwrap();
+    assert_eq!(identity.project_scope, Some(expected.scope_id()));
+    assert_eq!(actor.service.pending_agent_provider_tasks().len(), 1);
+    drop(actor);
+    assert_eq!(workers.join().await.unwrap(), 2);
+}
+
 /// Source replacement must prevent history adoption in either order. If the
 /// worker commits first, the actor must still refuse its undelivered receipt.
 #[tokio::test(flavor = "current_thread")]

@@ -7,6 +7,7 @@ use mez_agent::AgentContext;
 pub(crate) struct RuntimePromptContextRead {
     config_root: Option<std::path::PathBuf>,
     working_directory: Option<std::path::PathBuf>,
+    observed_pane_directory: Option<std::path::PathBuf>,
     objective_store: Option<crate::storage::transcript::AgentTranscriptStore>,
     conversation: String,
     automatic_objective: Option<String>,
@@ -19,6 +20,7 @@ pub(crate) struct RuntimePreparedPromptContextInputs {
     pub(crate) documents: Vec<ContextBlock>,
     pub(crate) objective: Option<String>,
     pub(crate) primary_name: Option<String>,
+    pub(crate) project_membership: Option<mez_agent::messaging::ProjectMembership>,
 }
 
 impl RuntimePromptContextRead {
@@ -47,6 +49,10 @@ impl RuntimePromptContextRead {
             documents,
             objective,
             primary_name,
+            project_membership: self
+                .observed_pane_directory
+                .as_deref()
+                .and_then(RuntimeSessionService::discover_runtime_message_project_membership),
         })
     }
 }
@@ -59,6 +65,7 @@ impl RuntimeSessionService {
         RuntimePromptContextRead {
             config_root: self.integration.config_root().map(ToOwned::to_owned),
             working_directory: dispatch.working_directory.clone(),
+            observed_pane_directory: self.observed_pane_working_directory(&dispatch.pane_id),
             objective_store: if self
                 .runtime_agent_conversation_is_ephemeral(&dispatch.conversation_id)
             {
