@@ -532,7 +532,14 @@ impl AsyncRuntimeSessionActor {
     /// The claim reserves one ingress slot independent of mailbox capacity.
     /// Dispatch it like any other event, even if its reply is no longer observed.
     fn returned_hook(&mut self, closing: bool) -> Option<AsyncRuntimeRequestEnvelope> {
-        let (event, reply) = self.side_effect_routes.take_hook_return(closing)?;
+        let (event, reply) = match self.side_effect_routes.take_hook_return(closing) {
+            Some(returned) => returned,
+            None if !closing => (
+                self.service.poll_hook_audit()?,
+                tokio::sync::oneshot::channel().0,
+            ),
+            None => return None,
+        };
         let mut batch = super::RuntimeEventBatch::new();
         batch.push(super::RuntimeEvent::Hook(event));
         Some(AsyncRuntimeRequestEnvelope::new(
@@ -606,6 +613,7 @@ impl AsyncRuntimeSessionActor {
                 envelope
             } else {
                 let audit_receipt = self.audit_restore_receipt();
+                let hook_receipt = self.service.hook_audit_receipt();
                 tokio::select! {
                     biased;
                     event = custody_wakeup => {
@@ -617,6 +625,11 @@ impl AsyncRuntimeSessionActor {
                             receipt.wait_for_worker_join().await;
                         }
                     }, if self.audit_restore.is_some() => continue,
+                    () = async {
+                        if let Some(receipt) = &hook_receipt {
+                            receipt.wait_for_worker_join().await;
+                        }
+                    }, if hook_receipt.is_some() => continue,
                     () = self.request_ingress_notify.notified() => continue,
                     Ok(permit) = async { trust_slots.unwrap().acquire_owned().await }, if trust_slots.is_some() => {
                         if let Some((pane, receipt)) = self.service.next_retained_trust_observation() {
@@ -659,6 +672,12 @@ impl AsyncRuntimeSessionActor {
                 if let Some(returned) = self.returned_hook(true) {
                     Box::pin(self.handle_request(returned.request)).await;
                 }
+                if !self.service.has_retained_program_hook_result()
+                    && let Some(retirement) = self.side_effect_routes.shutdown_hook_retirement()
+                {
+                    let _ = self.apply_runtime_hook_event(retirement);
+                }
+                self.service.retire_hook_audit().await;
                 // The shutdown reply must not outrun the original worker.
                 // Retirement does not need a persistence ingress callback.
                 if self.audit_restore.is_some() {

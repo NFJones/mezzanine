@@ -154,6 +154,29 @@ impl AuditAppendReceipt {
         self.0.worker_joined.load(Ordering::Acquire)
     }
 
+    fn fail_unstarted(&self, error: MezError) {
+        if let Ok(mut state) = self.0.status.lock()
+            && matches!(*state, AuditAppendStatus::Queued)
+        {
+            *state = AuditAppendStatus::Failed(error);
+        }
+    }
+
+    /// Close an outstanding hook append without ever issuing it out of order.
+    /// The mutex serializes this decision with installation of the real worker.
+    pub(crate) async fn retire_hook_append(&self) -> Result<()> {
+        let mut state = self.0.worker.lock().await;
+        if matches!(*state, WorkerState::Unstarted) {
+            let error = MezError::conflict("hook audit stopped before writing");
+            self.fail_unstarted(error.clone());
+            *state = WorkerState::Joined(Err(error.clone()));
+            return Err(error);
+        }
+        AuditAppendWork::join_worker(self, &mut state, None)
+            .await
+            .map(|_| ())
+    }
+
     /// The actor is the only waiter; a stored permit covers notification
     /// between its status check and its next poll.
     pub(crate) async fn wait_for_worker_join(&self) {
@@ -261,11 +284,8 @@ impl AuditAppendWork {
     /// Records a terminal worker-delivery failure only before any physical
     /// writer entered. An in-flight operation retains its own actual result.
     pub(crate) fn fail_unstarted_delivery(&self, error: MezError) {
-        if let Some(receipt) = &self.0.receipt
-            && let Ok(mut state) = receipt.0.status.lock()
-            && matches!(*state, AuditAppendStatus::Queued)
-        {
-            *state = AuditAppendStatus::Failed(error);
+        if let Some(receipt) = &self.0.receipt {
+            receipt.fail_unstarted(error);
         }
     }
 
@@ -297,7 +317,7 @@ impl AuditAppendWork {
     pub(crate) async fn execute_owned(&self) -> Result<(AuditAppendStatus, bool)> {
         let receipt = self.receipt()?;
         let mut state = receipt.0.worker.lock().await;
-        self.join_worker(&receipt, &mut state, true).await
+        Self::join_worker(&receipt, &mut state, Some(self)).await
     }
 
     /// Shutdown revokes an unstarted descriptor, or joins its original worker
@@ -311,7 +331,7 @@ impl AuditAppendWork {
             *state = WorkerState::Joined(Err(error));
             return Ok(());
         }
-        match self.join_worker(&receipt, &mut state, false).await? {
+        match Self::join_worker(&receipt, &mut state, None).await? {
             (AuditAppendStatus::Accepted, _) => Ok(()),
             (AuditAppendStatus::ReturnedFailure(error) | AuditAppendStatus::Failed(error), _) => {
                 Err(error)
@@ -323,16 +343,15 @@ impl AuditAppendWork {
     }
 
     async fn join_worker(
-        &self,
         receipt: &AuditAppendReceipt,
         state: &mut WorkerState,
-        start: bool,
+        start: Option<&Self>,
     ) -> Result<(AuditAppendStatus, bool)> {
         if let WorkerState::Joined(result) = &*state {
             return result.clone().map(|status| (status, false));
         }
-        if start {
-            self.start_worker(state);
+        if let Some(work) = start {
+            work.start_worker(state);
         }
         let result = match state {
             WorkerState::Running(handle) => match handle.await {
@@ -349,7 +368,7 @@ impl AuditAppendWork {
                         "audit physical worker join unproven; replay prohibited"
                     };
                     let error = MezError::invalid_state(message);
-                    self.fail_unstarted_delivery(error.clone());
+                    receipt.fail_unstarted(error.clone());
                     Err(error)
                 }
             },

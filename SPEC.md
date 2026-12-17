@@ -23472,6 +23472,12 @@ another launch, audit append, or continuation. Worker loss after issuance
 without a result leaves retirement unproven. A pre-append policy refusal
 MUST preserve the result without stopping unrelated safe work or control.
 An uncertain physical append or loss of the actor is not a policy refusal.
+For a required deferred program-hook completion record, the runtime MUST NOT
+adopt the result or release its continuation until the original physical
+append succeeds and its worker has been joined. A failed write or revoked
+generation MUST leave the original result fenced. Shutdown MUST distinguish
+proven nonissuance from unproven retirement, join any started completion
+write, and prevent an unstarted write from being issued after retirement.
 
 Hook identifiers MUST be nonempty and contain at most 256 UTF-8 bytes.
 Async hook failure diagnostics MUST respect the event payload limit without

@@ -84,6 +84,10 @@ that already ran keeps its result in the serial hook slot even if the worker
 misses the reply. Later hooks cannot displace it. Unrelated control requests
 and previously authorized work can still proceed. A lost worker is not proof
 that its child stopped, and an uncertain audit write is never retried blindly.
+When a hook completion requires a deferred audit record, a visible line alone
+does not release the continuation. The original write must succeed and its
+worker must be joined. Shutdown waits for a started write without retrying it
+or starting a queued write out of order.
 
 Native patches with an audit record obligation have an additional settlement
 gate: producer transfer requires physical acceptance of the original record

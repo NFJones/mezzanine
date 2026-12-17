@@ -18,6 +18,7 @@ use super::{
 use crate::runtime::{
     AsyncHookEvent, ProgramHookContinuation, RuntimeSideEffect, RuntimeTransition,
 };
+use crate::security::audit::{AuditAppendReceipt, AuditAppendStatus};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -30,6 +31,16 @@ use std::sync::{
 /// Keeping this value documented makes the contract explicit at the module
 /// boundary and avoids relying on call-site inference.
 const MAX_FOCUSED_SHELL_HOOK_RESULTS_RETAINED: usize = 256;
+
+/// One serial outcome, never a retry descriptor. A failed or revoked record
+/// keeps its exact physical evidence but stops participating in actor wakeups.
+#[derive(Debug)]
+pub(super) struct PendingHookAudit {
+    event: AsyncHookEvent,
+    physical: AuditAppendReceipt,
+    authority: Arc<AtomicBool>,
+    failure: Option<crate::MezError>,
+}
 
 impl RuntimeSessionService {
     /// Checks the exact writer policy before entering the append (no I/O or
@@ -57,6 +68,9 @@ impl RuntimeSessionService {
     /// A writer configuration change does not settle an already required audit
     /// record. Polling never adopts or retries a retained result.
     pub(crate) fn program_hook_worker_can_drain(&mut self) -> Result<bool> {
+        if self.integration.pending_hook_audit().is_some() {
+            return Ok(false);
+        }
         match self.integration.audit_refused_program_result() {
             Some((_, Some(error))) => Err(error.clone()),
             Some((_, None)) => Ok(false),
@@ -67,6 +81,53 @@ impl RuntimeSessionService {
     /// A reported outcome owns the slot even if a stale cancellation arrives.
     pub(crate) fn has_retained_program_hook_result(&mut self) -> bool {
         self.integration.audit_refused_program_result().is_some()
+            || self.integration.pending_hook_audit().is_some()
+    }
+
+    pub(crate) fn hook_audit_receipt(&mut self) -> Option<AuditAppendReceipt> {
+        let pending = self.integration.pending_hook_audit().as_ref()?;
+        pending.failure.is_none().then(|| pending.physical.clone())
+    }
+
+    /// Re-enter event reconciliation with the original outcome only. Physical
+    /// failure and a revoked generation are both terminal, not append retries.
+    pub(crate) fn poll_hook_audit(&mut self) -> Option<AsyncHookEvent> {
+        let physical = self.hook_audit_receipt()?;
+        if !physical.worker_joined() {
+            return None;
+        }
+        let pending = self.integration.pending_hook_audit().as_mut()?;
+        let error = match physical.status() {
+            AuditAppendStatus::Accepted if pending.authority.load(Ordering::SeqCst) => {
+                return Some(pending.event.clone());
+            }
+            AuditAppendStatus::Accepted => {
+                crate::MezError::conflict("hook policy revoked during audit")
+            }
+            AuditAppendStatus::ReturnedFailure(error) | AuditAppendStatus::Failed(error) => error,
+            _ => crate::MezError::invalid_state("hook audit join has no physical outcome"),
+        };
+        pending.failure = Some(error);
+        let _ = self.append_runtime_diagnostic_event(r#"{"hook_audit_unsettled":true}"#.into());
+        None
+    }
+
+    /// Never release a continuation from shutdown. Revoke a queued write or
+    /// join the original handle, keeping any first physical failure intact.
+    pub(crate) async fn retire_hook_audit(&mut self) {
+        if let Some(pending) = self.integration.pending_hook_audit()
+            && pending.failure.is_none()
+        {
+            let retirement = pending.physical.retire_hook_append().await;
+            pending.failure = Some(match pending.physical.status() {
+                AuditAppendStatus::ReturnedFailure(error) | AuditAppendStatus::Failed(error) => {
+                    error
+                }
+                _ => retirement.err().unwrap_or_else(|| {
+                    crate::MezError::conflict("runtime stopped before hook adoption")
+                }),
+            });
+        }
     }
 
     /// Applies one hook-worker completion through the transport-neutral transition contract.
@@ -74,6 +135,15 @@ impl RuntimeSessionService {
         &mut self,
         event: AsyncHookEvent,
     ) -> Result<RuntimeTransition> {
+        let already_audited = if self.integration.pending_hook_audit().is_some() {
+            if self.poll_hook_audit().as_ref() != Some(&event) {
+                return Ok(RuntimeTransition::default());
+            }
+            self.integration.pending_hook_audit().take();
+            true
+        } else {
+            false
+        };
         let applied = match event {
             AsyncHookEvent::ProgramCompleted {
                 receipt,
@@ -111,20 +181,42 @@ impl RuntimeSessionService {
                 }
                 // An original outcome can arrive after Stop removed its live
                 // continuation. Audit it once without reviving action authority.
-                if let Err(error) = self.append_program_hook_audit(&plan, &result) {
-                    // Unlike the policy refusal above, an append error can
-                    // leave uncertainty about physical effects. Never retry.
-                    *self.integration.audit_refused_program_result() = Some((
-                        AsyncHookEvent::ProgramCompleted {
-                            receipt,
-                            plan,
-                            result,
-                            triggering_event_completed,
-                            continuation,
-                        },
-                        Some(error.clone()),
-                    ));
-                    return Err(error);
+                if !already_audited {
+                    match self.append_program_hook_audit(&plan, &result) {
+                        Ok(None) => {}
+                        Ok(Some(physical)) => {
+                            let authority = self.program_hook_launch_authority();
+                            *self.integration.pending_hook_audit() =
+                                Some(Box::new(PendingHookAudit {
+                                    event: AsyncHookEvent::ProgramCompleted {
+                                        receipt,
+                                        plan,
+                                        result,
+                                        triggering_event_completed,
+                                        continuation,
+                                    },
+                                    physical,
+                                    authority,
+                                    failure: None,
+                                }));
+                            return Ok(RuntimeTransition::default());
+                        }
+                        Err(error) => {
+                            // Unlike the policy refusal above, an append error can
+                            // leave uncertainty about physical effects. Never retry.
+                            *self.integration.audit_refused_program_result() = Some((
+                                AsyncHookEvent::ProgramCompleted {
+                                    receipt,
+                                    plan,
+                                    result,
+                                    triggering_event_completed,
+                                    continuation,
+                                },
+                                Some(error.clone()),
+                            ));
+                            return Err(error);
+                        }
+                    }
                 }
                 receipt.mark_adopted();
                 if matches!(
@@ -212,6 +304,13 @@ impl RuntimeSessionService {
     /// Inspects exact refused result custody after the actor has stopped.
     #[cfg(test)]
     pub(crate) fn refused_program_hook_for_test(&mut self) -> Option<&AsyncHookEvent> {
+        if self.integration.pending_hook_audit().is_some() {
+            return self
+                .integration
+                .pending_hook_audit()
+                .as_ref()
+                .map(|pending| &pending.event);
+        }
         self.integration
             .audit_refused_program_result()
             .as_ref()

@@ -1246,18 +1246,15 @@ impl RuntimeSessionService {
         Ok(())
     }
 
-    /// Runs the append program hook audit operation for this subsystem.
-    ///
-    /// The function keeps parsing, state changes, and error propagation in
-    /// the owning module so callers receive typed results instead of relying
-    /// on duplicated control-flow logic.
+    /// Async completions must keep a required deferred write's physical
+    /// receipt. Inline callers finish their append before returning.
     pub(super) fn append_program_hook_audit(
         &mut self,
         plan: &HookExecutionPlan,
         result: &HookExecutionResult,
-    ) -> Result<()> {
+    ) -> Result<Option<crate::security::audit::AuditAppendReceipt>> {
         let Some(audit_log) = self.persistence.audit_log_mut() else {
-            return Ok(());
+            return Ok(None);
         };
         let actor = AuditActor {
             kind: "runtime".to_string(),
@@ -1270,8 +1267,15 @@ impl RuntimeSessionService {
             "runtime_lifecycle_program_hook",
             result,
         );
+        if audit_log.configuration().required && audit_log.writes_are_deferred() {
+            return audit_log
+                .append_tracked(record)?
+                .and_then(|write| write.receipt)
+                .map(Some)
+                .ok_or_else(|| MezError::invalid_state("required hook audit has no receipt"));
+        }
         let _ = audit_log.append(record)?;
-        Ok(())
+        Ok(None)
     }
 
     /// Runs the record hook result operation for this subsystem.

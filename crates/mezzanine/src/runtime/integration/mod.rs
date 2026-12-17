@@ -871,6 +871,12 @@ impl RuntimeIntegrationComponent {
         &mut self.hooks.retained_prompt_hooks
     }
 
+    pub(super) fn pending_hook_audit(
+        &mut self,
+    ) -> &mut Option<Box<super::hooks::PendingHookAudit>> {
+        &mut self.hooks.pending_hook_audit
+    }
+
     /// One refused result from the serial worker, retained independently of the turn.
     pub(super) fn audit_refused_program_result(
         &mut self,

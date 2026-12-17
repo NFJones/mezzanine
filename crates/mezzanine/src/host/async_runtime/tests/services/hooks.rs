@@ -5,16 +5,21 @@ use super::super::*;
 /// An offer taken before audit revocation does not authorize a later launch.
 #[tokio::test(flavor = "current_thread")]
 async fn async_hook_worker_does_not_launch_held_offer_after_audit_reload() {
-    assert_held_hook_revocation(false).await;
+    assert_held_hook_revocation(false, false).await;
 }
 
 /// A dropped delivery must not erase or replace the original revoked receipt.
 #[tokio::test(flavor = "current_thread")]
 async fn async_hook_worker_keeps_original_receipt_when_revoked_offer_is_dropped() {
-    assert_held_hook_revocation(true).await;
+    assert_held_hook_revocation(true, false).await;
 }
 
-async fn assert_held_hook_revocation(drop_offer: bool) {
+#[tokio::test(flavor = "current_thread")]
+async fn shutdown_keeps_revoked_hook_without_another_offer_poll() {
+    assert_held_hook_revocation(true, true).await;
+}
+
+async fn assert_held_hook_revocation(drop_offer: bool, shutdown_now: bool) {
     use crate::control::{decode_control_frame, encode_control_body};
     use crate::host::async_runtime::side_effects::run_async_hook_worker_with_held_offer_for_tests;
     use crate::protocol::event::EventKind;
@@ -112,6 +117,10 @@ async fn assert_held_hook_revocation(drop_offer: bool) {
             drop(offer);
             receipt
         });
+        if shutdown_now {
+            handle.shutdown().await.unwrap();
+            return (dropped_receipt, revoked);
+        }
         if let Some((release, worker)) = worker {
             release.send(()).unwrap();
             let report = tokio::time::timeout(Duration::from_secs(5), worker)
@@ -1531,10 +1540,150 @@ async fn hook_delivery_distinguishes_worker_loss_from_actor_loss() {
         };
         let (original, mut exit) = tokio::join!(Box::pin(client), Box::pin(actor.run()));
         assert!(!original.is_adopted());
-        if !lose_actor {
-            assert!(matches!(exit.service.refused_program_hook_for_test(),
-                Some(AsyncHookEvent::ProgramRetirementUnproven {receipt, ..}) if *receipt == original));
-        }
+        assert!(matches!(exit.service.refused_program_hook_for_test(),
+            Some(AsyncHookEvent::ProgramRetirementUnproven {receipt, ..}) if *receipt == original));
+    }
+}
+
+/// Real required hook completion: queued bytes, a visible line and a joined
+/// append are distinct. Neither a duplicate nor shutdown may retry a write.
+#[tokio::test(flavor = "current_thread")]
+async fn required_hook_waits_for_exact_physical_join() {
+    use crate::host::async_runtime::side_effects::run_async_hook_worker_with_event_observer_for_tests;
+    use crate::security::audit::AuditAppendStatus;
+    #[derive(Clone, Copy, PartialEq)]
+    enum Boundary {
+        Joined,
+        SyncFailure,
+        ShutdownQueued,
+        ShutdownEntered,
+        ShutdownFailed,
+    }
+    use Boundary::*;
+    for boundary in [
+        Joined,
+        SyncFailure,
+        ShutdownQueued,
+        ShutdownEntered,
+        ShutdownFailed,
+    ] {
+        let fail_sync = matches!(boundary, SyncFailure | ShutdownFailed);
+        let root = std::env::temp_dir().join(format!(
+            "mez-hook-join-{}",
+            String::from(mez_agent::ContextBlockOccurrenceId::allocate())
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let audit = root.join("audit.jsonl");
+        let mut service = test_service_with_event_log();
+        service.use_hook_effect_adapter();
+        service.replace_config_layers(vec![ConfigLayer {
+            name: "primary".into(), path: Some(root.join("config.toml")),
+            format: ConfigFormat::Toml, scope: ConfigScope::Primary, trusted: true,
+            text: format!("[audit]\nenabled=true\nrequired=true\npath={}\n[hooks.joined]\nevent='client_attach'\nprogram='/bin/true'\n", serde_json::to_string(&audit).unwrap()),
+        }]).unwrap();
+        service
+            .attach_primary("joined-hook", true, Size::new(80, 24).unwrap(), 120)
+            .unwrap();
+        let offers = service.drain_program_hook_transition().side_effects;
+        let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
+            .build()
+            .unwrap();
+        let client = async {
+            assert_eq!(handle.queue_runtime_side_effects(offers).await.unwrap(), 1);
+            let (observer, observed) = tokio::sync::oneshot::channel();
+            let report = run_async_hook_worker_with_event_observer_for_tests(
+                &handle,
+                AsyncRuntimeSideEffectServiceConfig {
+                    max_polls: 1,
+                    drain_limit: 1,
+                    idle_interval: Duration::from_millis(1),
+                },
+                observer,
+            )
+            .await
+            .unwrap();
+            let event = observed.await.unwrap();
+            let AsyncHookEvent::ProgramCompleted { receipt, .. } = &event else {
+                panic!("expected actual child result")
+            };
+            assert!(!receipt.is_adopted(), "queued hook audit is not acceptance");
+            assert_eq!(report.applied_events, 0);
+            let observation = handle.observe_ordered_audit_batch();
+            let (attempts, _) = handle
+                .drain_ordered_persistence_attempts_observed(
+                    16,
+                    false,
+                    false,
+                    observation.witness(),
+                )
+                .await
+                .unwrap();
+            let work = attempts
+                .into_iter()
+                .find_map(|(effect, _)| match effect {
+                    RuntimeSideEffect::PersistTrackedAuditLog { work } => Some(work),
+                    _ => None,
+                })
+                .expect("required hook work");
+            let physical = work.receipt().unwrap();
+            if boundary == ShutdownQueued {
+                let before = std::fs::read(&audit).unwrap();
+                handle.shutdown().await.unwrap();
+                assert!(!receipt.is_adopted());
+                assert!(matches!(physical.status(), AuditAppendStatus::Failed(_)));
+                assert!(work.execute_owned().await.is_err());
+                assert_eq!(std::fs::read(&audit).unwrap(), before);
+                return event;
+            }
+            if fail_sync {
+                work.fail_directory_sync_for_tests();
+            }
+            work.run_before_join_for_tests().await;
+            let bytes = std::fs::read(&audit).unwrap();
+            assert!(!physical.worker_joined());
+            if matches!(boundary, ShutdownEntered | ShutdownFailed) {
+                handle.shutdown().await.unwrap();
+                assert!(physical.worker_joined());
+                assert!(!receipt.is_adopted());
+                assert_eq!(
+                    matches!(physical.status(), AuditAppendStatus::ReturnedFailure(_)),
+                    fail_sync
+                );
+                assert!(!work.execute_owned().await.unwrap().1);
+                assert_eq!(std::fs::read(&audit).unwrap(), bytes);
+                return event;
+            }
+            for joined in [false, true] {
+                if joined {
+                    work.execute_owned().await.unwrap();
+                    observation.finish();
+                }
+                assert_eq!(
+                    handle.lifecycle_state().await.unwrap(),
+                    RuntimeLifecycleState::Running
+                );
+                let mut batch = RuntimeEventBatch::new();
+                batch.push(RuntimeEvent::Hook(event.clone()));
+                assert_eq!(
+                    handle.submit_runtime_events(batch).await.unwrap().applied,
+                    0
+                );
+                assert_eq!(receipt.is_adopted(), joined && !fail_sync);
+            }
+            assert_eq!(std::fs::read(&audit).unwrap(), bytes);
+            handle.shutdown().await.unwrap();
+            event
+        };
+        let (event, mut exit) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(Box::pin(client), Box::pin(actor.run()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            exit.service.refused_program_hook_for_test(),
+            (boundary != Joined).then_some(&event)
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
 

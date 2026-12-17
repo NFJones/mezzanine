@@ -1473,6 +1473,19 @@ impl RuntimeSideEffectRouter {
         returned.try_recv().ok()
     }
 
+    /// Once the return channel is closed, absence of a result proves nothing
+    /// about a child. Only an unstarted drop permits a nonissuance disposition.
+    pub(super) fn shutdown_hook_retirement(&self) -> Option<AsyncHookEvent> {
+        let claim = self.claimed_hook.as_ref()?;
+        if claim.unstarted_drop.load(Ordering::Acquire) {
+            return self.dropped_program_hook_retirement();
+        }
+        Some(AsyncHookEvent::ProgramRetirementUnproven {
+            receipt: claim.receipt.clone(),
+            error: "runtime stopped before hook retirement was proven".into(),
+        })
+    }
+
     /// A dropped offer proves no spawn was issued. Retained prompts settle
     /// that exact reservation; ordinary unrevoked hooks keep their reoffer path.
     pub(super) fn dropped_program_hook_retirement(&self) -> Option<AsyncHookEvent> {
