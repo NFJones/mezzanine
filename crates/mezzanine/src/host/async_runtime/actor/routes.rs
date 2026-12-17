@@ -349,6 +349,9 @@ pub(crate) struct RuntimeSideEffectRouter {
     parked_transcript_names: BTreeSet<String>,
     /// Earliest in-queue terminal admission fence per potentially aliased name.
     terminal_receipt_fences: BTreeMap<String, u64>,
+    /// Contiguous authenticated refusal prefix and whether it spans handles.
+    /// Insertion or removal inside this prefix invalidates both observations.
+    terminal_prefix: (usize, bool),
     /// One count per queued mutation or original claim. A recovered queue
     /// entry borrows its original claim's fence rather than adding another.
     transcript_fences: HashMap<String, usize>,
@@ -1145,7 +1148,7 @@ impl RuntimeSideEffectRouter {
         {
             queued.receipt_terminal_refusal = true;
             self.receipt_admission_slots.remove(&id);
-            if let Some(owner) = OrdinaryOwner::from_effect(&queued.effect) {
+            if let Some(owner) = OrdinaryOwner::refused(&queued.effect) {
                 let first = self
                     .terminal_receipt_fences
                     .entry(owner.folded_conversation().to_owned())
@@ -1804,6 +1807,9 @@ impl RuntimeSideEffectRouter {
 
     fn remove_queued_persistence(&mut self, index: usize) -> Option<QueuedPersistence> {
         let queued = self.persistence.remove(index)?;
+        if index < self.terminal_prefix.0 {
+            self.terminal_prefix = (0, false);
+        }
         if let Some(id) = queued.claim_id {
             self.receipt_capacity_waiters.remove(&id);
             self.receipt_admission_slots.remove(&id);
@@ -1900,6 +1906,70 @@ impl RuntimeSideEffectRouter {
     fn can_batch_presentation(first: &QueuedPersistence, next: &QueuedPersistence) -> bool {
         Self::presentation_batch_key(&first.effect)
             .is_some_and(|key| Some(key) == Self::presentation_batch_key(&next.effect))
+    }
+
+    /// Only skip the contiguous, terminal pre-publication refusal prefix.
+    /// No issued write, shared mutation, or unresolved receipt can be passed.
+    fn write_after_receipt_refusals(&mut self) -> Option<usize> {
+        let head = self.persistence.front()?;
+        if !head.receipt_terminal_refusal {
+            return None;
+        }
+        let first = OrdinaryOwner::refused(&head.effect)?;
+        let start = self.terminal_prefix.0;
+        let end = start
+            .saturating_add(BOOKKEEPING_SCAN_LIMIT)
+            .min(self.persistence.len());
+        // Inspect the next descriptor after a full window so final drain
+        // cannot miss a ready barrier exactly at the window boundary.
+        for index in start..=end {
+            let queued = self.persistence.get(index)?;
+            if queued.receipt_terminal_refusal {
+                if index == end {
+                    return None;
+                }
+                let owner = OrdinaryOwner::refused(&queued.effect)?;
+                self.terminal_prefix = (
+                    index + 1,
+                    self.terminal_prefix.1 || !first.same_store(&owner),
+                );
+                continue;
+            }
+            if queued.receipt_held || !self.ordered_writer_can_take(queued, true) {
+                return None;
+            }
+            let independent = match &queued.effect {
+                RuntimeSideEffect::PersistPromptHistory { .. }
+                | RuntimeSideEffect::PersistTokenUsage { .. }
+                | RuntimeSideEffect::PersistSavedSessionRetention { .. }
+                | RuntimeSideEffect::PersistAuditLog { .. }
+                | RuntimeSideEffect::PersistTrackedAuditLog { .. } => true,
+                RuntimeSideEffect::PersistPresentationEntries {
+                    store,
+                    path,
+                    entries,
+                    ..
+                } => {
+                    let conversation = &entries.first()?.conversation_id;
+                    matches!(
+                        queued.history_write_id.and_then(|id| self.history_write_fences.get(&id)),
+                        Some((_, HistoryWriteScope::Conversation(target))) if target == conversation
+                    ) && store.presentation_path(conversation).ok().as_ref() == Some(path)
+                        && entries
+                            .iter()
+                            .all(|entry| &entry.conversation_id == conversation)
+                        && !self.terminal_prefix.1
+                        && first.uses_store(store)
+                        && self
+                            .terminal_receipt_fences
+                            .get(&conversation.to_ascii_lowercase())
+                            .is_none_or(|order| *order >= queued.queue_order)
+                }
+                _ => false,
+            };
+            return independent.then_some(index);
+        }
+        None
     }
 
     fn ordered_writer_can_take(&self, queued: &QueuedPersistence, first: bool) -> bool {
@@ -2090,6 +2160,7 @@ impl RuntimeSideEffectRouter {
             {
                 // Include possibly aliased store handles. Protection is deny-only.
                 protected_conversation_ids.extend(self.parked_transcript_names.iter().cloned());
+                protected_conversation_ids.extend(self.terminal_receipt_fences.keys().cloned());
             }
             if let Some(id) = queued.claim_id
                 && queued.recovered_claim.is_none()
@@ -2145,13 +2216,33 @@ impl RuntimeSideEffectRouter {
         }
         let can_offer_restore =
             ordered_writer && audit_batch_finished.is_some() && self.audit_predecessor_finished();
-        let effects = self.drain_persistence_claims_inner(
-            limit,
-            true,
-            reader,
-            ordered_writer,
-            can_offer_restore,
-        );
+        let effects = if ordered_writer
+            && limit != 0
+            && let Some(index) = self.write_after_receipt_refusals()
+        {
+            // Keep restoration queued until its own joined observation. All
+            // other eligible effects still use the common claim/witness path.
+            if self.persistence[index].retained_audit_restore {
+                if !can_offer_restore {
+                    return Vec::new();
+                }
+                vec![self.persistence[index].clone()]
+            } else {
+                let Some(queued) = self.remove_queued_persistence(index) else {
+                    return Vec::new();
+                };
+                self.parallel_append_scan = Default::default();
+                self.claim_persistence_effects(vec![queued])
+            }
+        } else {
+            self.drain_persistence_claims_inner(
+                limit,
+                true,
+                reader,
+                ordered_writer,
+                can_offer_restore,
+            )
+        };
         // The retained restoration has a separate physical join witness.
         if effects
             .iter()
@@ -2169,7 +2260,12 @@ impl RuntimeSideEffectRouter {
     pub(super) fn final_writer_drain_ready(&self) -> crate::Result<bool> {
         if !self.transcript_receipt_dispatches.is_empty()
             || !self.unscheduled_transcript_receipts.is_empty()
-            || self.parallel_append_scan.0 != 0
+            // A lost history result blocks both probes. A cursor cannot
+            // make progress past that claim, so report it below instead.
+            || (self.claimed_history_writes.is_empty()
+                && (self.parallel_append_scan.0 != 0
+                    || self.persistence.get(self.terminal_prefix.0)
+                        .is_some_and(|q| q.receipt_terminal_refusal)))
         {
             return Ok(false);
         }
@@ -2238,21 +2334,25 @@ impl RuntimeSideEffectRouter {
         }
         let (start, mut held_owners, mut deferred_retry) =
             std::mem::take(&mut self.parallel_append_scan);
+        // Both writer probes run this scan. A replacement can inherit a
+        // half-finished round. Never restart behind the ordered writer's
+        // proven inert prefix, or two empty probes can cycle indefinitely.
+        let start = start.max(self.terminal_prefix.0);
         let end = start
             .saturating_add(BOOKKEEPING_SCAN_LIMIT)
             .min(self.persistence.len());
         let mut reached_barrier = false;
         for (position, queued) in self.persistence.range(start..end).enumerate() {
-            let Some(owner) = OrdinaryOwner::from_effect(&queued.effect) else {
-                reached_barrier = true;
-                break;
-            };
             // No receipt or writer can be issued for this refusal. Leave its
             // queue position and the shared barriers intact, but do not add
             // it to the live cohort. The index also fences reopened aliases.
             if queued.receipt_terminal_refusal {
                 continue;
             }
+            let Some(owner) = OrdinaryOwner::from_effect(&queued.effect) else {
+                reached_barrier = true;
+                break;
+            };
             if seen.iter().any(|(old, _)| !old.same_store(&owner))
                 || held_owners.iter().any(|old| !old.same_store(&owner))
             {
@@ -2746,6 +2846,7 @@ impl RuntimeSideEffectRouter {
                 .position(|later| later.queue_order > queued.queue_order)
                 .unwrap_or(self.persistence.len());
             self.persistence.insert(position, queued);
+            self.terminal_prefix = (0, false);
             self.bookkeeping_writer_cursor = 0;
             self.bookkeeping_reader_cursor = 0;
             self.parallel_append_scan = Default::default();
@@ -2865,6 +2966,7 @@ impl RuntimeSideEffectRouter {
                 );
                 self.bookkeeping_writer_cursor = 0;
                 self.bookkeeping_reader_cursor = 0;
+                self.terminal_prefix = (0, false);
                 self.parallel_append_scan = Default::default();
                 count += 1;
             }
@@ -3365,6 +3467,46 @@ mod transcript_claim_tests {
             });
             route.next_transcript_claim_id()
         };
+        // Replacement inherits a lateral scan stopped just before a barrier.
+        // An alias splits the inert prefix. The single final ordered probe
+        // must observe exhaustion without restarting or offering the alias.
+        let mut replacement = RuntimeSideEffectRouter::default();
+        for i in 0..BOOKKEEPING_SCAN_LIMIT {
+            let id = push(&mut replacement, &store, &format!("refused-{i}"));
+            assert!(replacement.finish_transcript_receipt(id, false));
+            replacement.retain_original_receipt_refusal(id);
+            if i == 0 {
+                let alias = push(&mut replacement, &reopened, "REFUSED-0");
+                assert!(replacement.finish_transcript_receipt(alias, true));
+            }
+        }
+        replacement.push_persistence(RuntimeSideEffect::PersistSavedSessionRetention {
+            store: store.clone(),
+            now_unix_seconds: 1,
+            protected_conversation_ids: Default::default(),
+            schedule_next: false,
+        });
+        assert!(
+            replacement
+                .drain_persistence_attempts(8, None, true)
+                .is_empty()
+        );
+        assert!(replacement.drain_parallel_append().is_none());
+        assert_eq!(
+            replacement.parallel_append_scan.0,
+            BOOKKEEPING_SCAN_LIMIT + 1
+        );
+        replacement.recover_claimed_transcripts();
+        assert_eq!(replacement.retry_failed_transcript_receipts(), 0);
+        assert!(replacement.drain_parallel_append().is_none());
+        assert!(
+            replacement
+                .drain_persistence_attempts(8, None, true)
+                .is_empty()
+        );
+        assert!(replacement.final_writer_drain_ready().is_err());
+        assert_eq!(replacement.persistence.len(), BOOKKEEPING_SCAN_LIMIT + 2);
+
         for i in 0..=BOOKKEEPING_SCAN_LIMIT {
             let id = push(&mut route, &store, &format!("refused-{i}"));
             assert!(route.finish_transcript_receipt(id, false));
@@ -3397,6 +3539,8 @@ mod transcript_claim_tests {
         assert!(route.settle_claimed_transcript_id(sibling, &batch, &path));
         assert!(route.drain_parallel_append().is_none());
         assert!(route.drain_parallel_append().is_none());
+        assert!(route.drain_persistence_attempts(8, None, true).is_empty());
+        assert!(!route.final_writer_drain_ready().unwrap());
         assert!(route.drain_persistence_attempts(8, None, true).is_empty());
         assert!(route.final_writer_drain_ready().is_err());
     }
@@ -4102,6 +4246,253 @@ mod transcript_claim_tests {
         assert!(route.drain_persistence_attempts(1, None, true).is_empty());
         assert_eq!(route.history_write_fences.len(), 1);
         assert!(route.final_writer_drain_ready().is_err());
+    }
+
+    /// Neither parallel-append byte limits nor the first scan window can
+    /// hide ordered work. The first unexamined barrier still goes first.
+    #[test]
+    fn ordered_retention_resumes_after_large_terminal_prefix() {
+        use crate::storage::transcript::{AgentTranscriptStore, TranscriptAppendBatch};
+        let store = AgentTranscriptStore::new(std::env::temp_dir());
+        for count in [BOOKKEEPING_SCAN_LIMIT, BOOKKEEPING_SCAN_LIMIT + 1] {
+            let mut route = RuntimeSideEffectRouter::default();
+            for index in 0..count {
+                let name = format!("large-refusal-{index}");
+                let batch = TranscriptAppendBatch::owned_rows(vec![TranscriptEntry {
+                    conversation_id: name.clone(),
+                    sequence: 1,
+                    created_at_unix_seconds: 1,
+                    role: TranscriptRole::User,
+                    turn_id: "turn-1".into(),
+                    agent_id: "agent-%1".into(),
+                    pane_id: "%1".into(),
+                    content: "x".repeat(if index == 0 { 1024 * 1024 } else { 1 }),
+                }])
+                .unwrap();
+                let effect = RuntimeSideEffect::PersistTranscriptEntries {
+                    store: store.clone(),
+                    path: store.transcript_path(&name).unwrap(),
+                    batch,
+                };
+                assert_eq!(OrdinaryOwner::from_effect(&effect).is_none(), index == 0);
+                route.push_persistence(effect);
+                let id = route.next_transcript_claim_id();
+                assert!(route.finish_transcript_receipt(id, false));
+                route.retain_original_receipt_refusal(id);
+            }
+            // Lose the writer between the lateral probe and ordered fallback.
+            // Replacement polls probe twice before consulting final drain.
+            assert!(route.drain_parallel_append().is_none());
+            route.recover_claimed_transcripts();
+            assert_eq!(route.retry_failed_transcript_receipts(), 0);
+            for poll in 0..2 {
+                assert!(route.drain_parallel_append().is_none());
+                assert!(route.drain_parallel_append().is_none());
+                assert!(route.drain_persistence_attempts(8, None, true).is_empty());
+                if poll == 0 && count > BOOKKEEPING_SCAN_LIMIT {
+                    assert!(!route.final_writer_drain_ready().unwrap());
+                } else {
+                    assert!(route.final_writer_drain_ready().is_err());
+                }
+            }
+            // Restart the ordered probe to test the barrier at both edges.
+            route.terminal_prefix = Default::default();
+            route.push_persistence(RuntimeSideEffect::PersistSavedSessionRetention {
+                store: store.clone(),
+                now_unix_seconds: 1,
+                protected_conversation_ids: Default::default(),
+                schedule_next: false,
+            });
+            if count > BOOKKEEPING_SCAN_LIMIT {
+                assert!(route.drain_persistence_attempts(8, None, true).is_empty());
+                assert!(!route.final_writer_drain_ready().unwrap());
+            }
+            let offers = route.drain_persistence_attempts(8, None, true);
+            assert!(matches!(offers.as_slice(),
+            [(RuntimeSideEffect::PersistSavedSessionRetention { protected_conversation_ids, .. }, Some(_))]
+            if protected_conversation_ids.len() == count
+                && protected_conversation_ids.contains("large-refusal-0")));
+            assert!(route.final_writer_drain_ready().is_err());
+        }
+    }
+
+    /// The serial writer may pass only the retained refusal, not an active
+    /// receipt or an intervening retention operation. Presentation must still
+    /// name a single independent destination in the original store.
+    #[test]
+    fn refused_original_receipt_only_yields_to_independent_presentation() {
+        use crate::storage::transcript::{AgentTranscriptStore, TranscriptAppendBatch};
+
+        let store = AgentTranscriptStore::new(std::env::temp_dir());
+        let original = "refused-presentation-owner";
+        let sibling = "independent-presentation-owner";
+        let path = store.transcript_path(original).unwrap();
+        let batch = TranscriptAppendBatch::owned_rows(vec![TranscriptEntry {
+            conversation_id: original.into(),
+            sequence: 1,
+            created_at_unix_seconds: 1,
+            role: TranscriptRole::User,
+            turn_id: "turn-1".into(),
+            agent_id: "agent-%1".into(),
+            pane_id: "%1".into(),
+            content: "retained proposal".into(),
+        }])
+        .unwrap();
+        for case in [
+            "independent",
+            "lost-result",
+            "active",
+            "alias",
+            "unknown-store",
+            "mixed",
+            "wrong-path",
+            "retention",
+            "audit",
+        ] {
+            let mut route = RuntimeSideEffectRouter::default();
+            route.push_persistence(RuntimeSideEffect::PersistTranscriptEntries {
+                store: store.clone(),
+                path: path.clone(),
+                batch: batch.clone(),
+            });
+            let id = route.next_transcript_claim_id();
+            let dispatch = Arc::new(());
+            assert_eq!(
+                route.dispatch_transcript_receipts_after(0, &dispatch)[0].0,
+                id
+            );
+            if case != "active" {
+                assert_eq!(
+                    route.finish_dispatched_transcript_receipt(
+                        id,
+                        Some(&dispatch),
+                        false,
+                        None,
+                        false
+                    ),
+                    Some(true)
+                );
+                route.retain_original_receipt_refusal(id);
+                assert_eq!(route.retry_failed_transcript_receipts(), 0);
+            }
+            if case == "audit" {
+                route.push_persistence(RuntimeSideEffect::PersistAuditLog {
+                    path: store.root().join("inert-audit"),
+                    bytes: b"required audit".to_vec(),
+                    retention: crate::security::audit::AuditRetentionPolicy::default(),
+                });
+                let finished = Arc::new(AtomicBool::new(false));
+                let offer = route.drain_persistence_attempts_observed(
+                    8,
+                    None,
+                    true,
+                    Some(finished.clone()),
+                );
+                assert!(matches!(
+                    offer.as_slice(),
+                    [(RuntimeSideEffect::PersistAuditLog { .. }, _)]
+                ));
+                assert!(!route.audit_predecessor_finished());
+                finished.store(true, Ordering::Release);
+                assert!(route.audit_predecessor_finished());
+                assert!(route.retains_transcript_claim_for_tests(&batch, &path));
+                continue;
+            }
+            if case == "retention" {
+                route.push_persistence(RuntimeSideEffect::PersistSavedSessionRetention {
+                    store: store.clone(),
+                    now_unix_seconds: 1,
+                    protected_conversation_ids: Default::default(),
+                    schedule_next: false,
+                });
+            }
+            let entry = crate::storage::transcript::AgentPresentationEntry {
+                conversation_id: if case == "alias" {
+                    original.to_ascii_uppercase()
+                } else {
+                    sibling.into()
+                },
+                sequence: 0,
+                created_at_unix_seconds: 1,
+                presentation: None,
+                pane_id: "%2".into(),
+                turn_id: None,
+                terminal_width: 80,
+                style_names: Vec::new(),
+                display_lines: vec!["generated presentation".into()],
+                copy_lines: Vec::new(),
+                ansi_text: None,
+                source_text: None,
+                source_content_type: None,
+            };
+            let destination = if case == "wrong-path" {
+                store.presentation_path(original).unwrap()
+            } else {
+                store.presentation_path(&entry.conversation_id).unwrap()
+            };
+            let entries = if case == "mixed" {
+                let mut alias = entry.clone();
+                alias.conversation_id = original.into();
+                vec![entry, alias]
+            } else {
+                vec![entry]
+            };
+            route.push_persistence(RuntimeSideEffect::PersistPresentationEntries {
+                store: if case == "unknown-store" {
+                    AgentTranscriptStore::new(store.root())
+                } else {
+                    store.clone()
+                },
+                path: destination.clone(),
+                attempt: 7,
+                screen_owner: None,
+                entries,
+            });
+            let mut offer = route.drain_persistence_attempts(8, None, true);
+            if case == "lost-result" {
+                // The write started but returned no usable result. A new
+                // writer with a cold cursor must neither retry nor spin.
+                let attempt = offer.pop().unwrap().1.unwrap();
+                attempt
+                    .history
+                    .as_ref()
+                    .unwrap()
+                    .started
+                    .store(true, Ordering::Release);
+                drop(attempt);
+                route.terminal_prefix = Default::default();
+                assert!(route.recover_retention_writes().is_empty());
+                assert!(route.drain_parallel_append().is_none());
+                assert!(route.drain_persistence_attempts(8, None, true).is_empty());
+                assert!(route.final_writer_drain_ready().is_err());
+            } else if case == "independent" {
+                assert_eq!(offer.len(), 1);
+                let (effect, attempt) = offer.pop().unwrap();
+                assert!(
+                    matches!(effect, RuntimeSideEffect::PersistPresentationEntries { path, .. } if path == destination)
+                );
+                let attempt = attempt.unwrap();
+                assert!(route.drain_persistence_attempts(8, None, true).is_empty());
+                drop(attempt.physical);
+                assert!(route.settle_presentation_batch(
+                    attempt.claim_id,
+                    &attempt.occurrence,
+                    sibling,
+                    &destination,
+                    &[7],
+                    1
+                ));
+                assert!(route.final_writer_drain_ready().is_err());
+            } else if case == "retention" {
+                assert!(matches!(offer.as_slice(),
+                    [(RuntimeSideEffect::PersistSavedSessionRetention { protected_conversation_ids, .. }, Some(_))]
+                    if protected_conversation_ids.contains(original)));
+                assert!(route.drain_persistence_attempts(8, None, true).is_empty());
+            } else {
+                assert!(offer.is_empty(), "unexpected offer for {case}");
+            }
+            assert!(route.retains_transcript_claim_for_tests(&batch, &path));
+        }
     }
 
     #[test]

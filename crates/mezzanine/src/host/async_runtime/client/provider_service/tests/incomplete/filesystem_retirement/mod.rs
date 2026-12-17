@@ -81,8 +81,29 @@ async fn fixture_with_setup<T>(
     Vec<RuntimeNativeFilesystemOffer>,
     T,
 ) {
-    let (mut service, agent, turn_id) =
-        Box::pin(prepared_fixture("qualify filesystem root ownership")).await;
+    let prepared = Box::pin(prepared_fixture("qualify filesystem root ownership")).await;
+    Box::pin(filesystem_fixture_from_turn(
+        prepared,
+        count,
+        setup,
+        budget_enabled,
+        partial_move,
+    ))
+    .await
+}
+
+async fn filesystem_fixture_from_turn<T>(
+    (mut service, agent, turn_id): (RuntimeSessionService, AgentId, String),
+    count: usize,
+    setup: impl AsyncFnOnce(&mut RuntimeSessionService, &Root) -> T,
+    budget_enabled: bool,
+    partial_move: bool,
+) -> (
+    Root,
+    RuntimeSessionService,
+    Vec<RuntimeNativeFilesystemOffer>,
+    T,
+) {
     let base = service
         .agent_transcript_store()
         .unwrap()
@@ -624,6 +645,8 @@ async fn filesystem_retirement_archive_writer_refusal_keeps_driver_and_control_l
     ))
     .await;
 }
+
+mod first_receipt;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SupervisedFailure {

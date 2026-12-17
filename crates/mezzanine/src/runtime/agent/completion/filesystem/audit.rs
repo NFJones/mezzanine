@@ -368,7 +368,12 @@ impl RuntimeSessionService {
             ));
         }
         match self.project_native_filesystem_completion(attempt) {
-            Ok(advanced) => Ok(NativeFilesystemProjection::Advanced(advanced)),
+            Ok(advanced) => Ok(
+                match self.retained_filesystem_archive_append_refusal(attempt) {
+                    Some(error) => NativeFilesystemProjection::RetainedArchiveAppendRefusal(error),
+                    None => NativeFilesystemProjection::Advanced(advanced),
+                },
+            ),
             Err(error)
                 if self.has_joined_filesystem_failure(
                     producer,

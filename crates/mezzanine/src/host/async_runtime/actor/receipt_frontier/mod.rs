@@ -80,6 +80,22 @@ impl OrdinaryOwner {
         &self.folded_conversation
     }
 
+    /// The actor has already authenticated this exact refused proposal.
+    /// Parallel work limits do not limit its ordering or retention fence.
+    pub(super) fn refused(effect: &RuntimeSideEffect) -> Option<Self> {
+        let RuntimeSideEffect::PersistTranscriptEntries { store, batch, .. } = effect else {
+            return None;
+        };
+        Some(Self {
+            store: store.clone(),
+            folded_conversation: batch.conversation_id().to_ascii_lowercase(),
+        })
+    }
+
+    pub(super) fn uses_store(&self, store: &AgentTranscriptStore) -> bool {
+        self.store.shares_handle_identity(store)
+    }
+
     pub(super) fn same_lane(&self, other: &Self) -> bool {
         self.same_conversation_name(other) && self.same_store(other)
     }

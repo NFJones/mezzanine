@@ -25,7 +25,18 @@ enum CheckedSourceState {
 
 /// Opaque actual checked-source allocation, never reconstructed from labels.
 #[derive(Clone)]
-pub(crate) struct RuntimeCompletionCheckedSource(Arc<Mutex<CheckedSourceState>>, Arc<AtomicBool>);
+pub(crate) struct RuntimeCompletionCheckedSource(
+    Arc<Mutex<CheckedSourceState>>,
+    Arc<AtomicBool>,
+    Arc<std::sync::OnceLock<NativeArchiveProposer>>,
+);
+
+/// Negative-disposition provenance only. Never retains a producer, grants a
+/// transfer or depends on the group's replaceable current snapshot cache.
+struct NativeArchiveProposer {
+    group: Arc<()>,
+    ordinal: usize,
+}
 
 impl PartialEq for RuntimeCompletionCheckedSource {
     /// Equal metadata cannot substitute for the actual retained allocation.
@@ -48,7 +59,27 @@ impl RuntimeCompletionCheckedSource {
         Self(
             Arc::new(Mutex::new(CheckedSourceState::Pending)),
             Arc::new(AtomicBool::new(false)),
+            Arc::default(),
         )
+    }
+
+    /// Several actions can request the same snapshot. Preserve the actual
+    /// first requester even if the group advances before receipt completion.
+    pub(in crate::runtime::agent) fn bind_native_proposer(&self, group: &Arc<()>, ordinal: usize) {
+        self.2.get_or_init(|| NativeArchiveProposer {
+            group: group.clone(),
+            ordinal,
+        });
+    }
+
+    pub(in crate::runtime::agent) fn native_proposer_is(
+        &self,
+        group: &Arc<()>,
+        ordinal: usize,
+    ) -> bool {
+        self.2
+            .get()
+            .is_some_and(|owner| Arc::ptr_eq(group, &owner.group) && ordinal == owner.ordinal)
     }
 
     /// Records a successful inline append or exact adapter append settlement.

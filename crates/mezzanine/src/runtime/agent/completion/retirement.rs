@@ -1025,6 +1025,12 @@ impl RuntimeSessionService {
         Ok(Self::completion_group_settlement_evidence(group))
     }
 
+    /// Observe the live group separately from the frozen archive proposal.
+    #[cfg(test)]
+    pub(crate) fn completion_evidence_for_tests(&self, turn_id: &str) -> serde_json::Value {
+        serde_json::from_str(&self.completion_settlement_evidence(turn_id).unwrap()).unwrap()
+    }
+
     /// Projects fixed safe provenance from an exact active or retained group.
     /// This does not acknowledge its archive, effects or continuation.
     pub(super) fn completion_group_settlement_evidence(group: &CompletionGroup) -> String {

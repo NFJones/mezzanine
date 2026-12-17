@@ -114,11 +114,7 @@ impl RuntimeSessionService {
         let mut owners = settlements.filesystem.iter().filter(|(key, owner)| {
             settlements.groups.get(&key.0).is_some_and(|group| {
                 group.group == owner.owner.group
-                    && group
-                        .handoff
-                        .as_ref()
-                        .and_then(|handoff| handoff.witness.as_ref())
-                        .is_some_and(|witness| witness.checked_source() == &source)
+                    && source.native_proposer_is(&group.identity, owner.owner.ordinal)
             })
         });
         let (key, owner) = owners.next()?;
@@ -165,6 +161,25 @@ impl RuntimeSessionService {
             .is_some()
     }
 
+    /// The actor authenticated the first service-owned receipt dispatch. Bind
+    /// its pre-publication refusal to the exact checked, joined archive owner.
+    pub(crate) fn retain_native_filesystem_first_archive_receipt_refusal(
+        &mut self,
+        store: &crate::storage::transcript::AgentTranscriptStore,
+        path: &std::path::Path,
+        batch: &crate::storage::transcript::TranscriptAppendBatch,
+        error: &MezError,
+    ) -> bool {
+        error.transcript_receipt_overlap_observations() == Some((true, false))
+            && self.retain_native_filesystem_archive_write_failure(
+                store,
+                path,
+                batch,
+                error.clone(),
+                true,
+            )
+    }
+
     /// Records an authenticated terminal write failure for one live native
     /// archive owner. Only a qualified overlap refusal stays local; other
     /// failures follow the required-gate error path. Neither retires custody.
@@ -205,14 +220,29 @@ impl RuntimeSessionService {
         let settlements = &self.agent.completion_settlements;
         let owner = settlements.filesystem.get(&key)?;
         let failure = settlements.groups.get(&key.0)?.primary_failure.as_ref()?;
-        if failure.stage == "filesystem_archive_append_refused"
-            && failure.action_id.as_deref() == Some(key.1.as_str())
+        if failure.stage != "filesystem_archive_append_refused" {
+            return None;
+        }
+        if failure.action_id.as_deref() == Some(key.1.as_str())
             && failure.attempt.as_deref() == Some(key.2.as_str())
         {
-            owner.failure.as_deref().cloned()
-        } else {
-            None
+            return owner.failure.as_deref().cloned();
         }
+        // The sibling's own join and raw Arc were authenticated by projection.
+        // Only its archive is blocked by the shared original refusal: never
+        // skip a mandatory per-action gate or claim the sibling proposed it.
+        let group = settlements.groups.get(&key.0)?;
+        let occurrence = (key.1, key.2);
+        (owner.owner.group == group.group
+            && owner.failure.is_none()
+            && owner.archive_storage.is_none()
+            && group.issued.contains(&occurrence)
+            && group.context_committed.contains(&occurrence)
+            // The primary refusal itself fences paint. Held publication
+            // follows the audit gate and is not a successful publication.
+            && matches!(owner.phase, FilesystemCompletionPhase::PublicationAccepted
+                | FilesystemCompletionPhase::PublicationHeld))
+        .then(|| (*failure.error).clone())
     }
 
     /// A Stop that only observes this exact refusal must not stage another
@@ -292,6 +322,8 @@ impl RuntimeSessionService {
             CompletionTranscriptTarget::NoPersistencePolicy(policy) => Some(*policy),
             CompletionTranscriptTarget::Original { .. } => None,
         };
+        let identity = group.identity.clone();
+        let ordinal = receipt.owner.ordinal;
         let scope = self.begin_completion_scope(&key.0, CompletionScope::Callback);
         let prepared = (|| {
             // Original no-save policy acknowledges only absence of an archive
@@ -301,6 +333,9 @@ impl RuntimeSessionService {
             } else {
                 match self.retain_completion_group_transcript(&key.0)? {
                     CompletionTranscriptOwnership::Candidate(witness) => {
+                        witness
+                            .checked_source()
+                            .bind_native_proposer(&identity, ordinal);
                         if let Some(error) = witness.checked_source().failure() {
                             return Err(error);
                         }

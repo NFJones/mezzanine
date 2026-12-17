@@ -1388,7 +1388,15 @@ where
             .min(super::actor::receipt_frontier::MAX_OWNERS);
         let mut offered_append = false;
 
-        if has_budget && backoff.is_none() && appends.len() < append_limit {
+        // With no outstanding appends, the ordered request below both probes
+        // for parallel work and observes final drain in the same actor turn.
+        // A separate empty probe can finish a bounded scan only to have the
+        // ordered request restart it, hiding exhaustion on every shutdown poll.
+        if has_budget
+            && backoff.is_none()
+            && appends.len() < append_limit
+            && (!final_drain || !appends.is_empty())
+        {
             match handle.drain_parallel_append(final_drain).await {
                 Ok(Some((effect, attempt))) => {
                     offered_append = true;

@@ -5562,11 +5562,20 @@ impl AsyncRuntimeSessionActor {
                                 path,
                                 batch,
                             }) = self.side_effect_routes.refused_service_receipt(id)
-                            && self
-                                .service
-                                .retain_ordinary_mcp_receipt_refusal(store, path, batch, &error)
                         {
-                            self.side_effect_routes.retain_original_receipt_refusal(id);
+                            // A shared snapshot can owe both MCP bookkeeping and
+                            // native producer settlement. Neither subsumes the other.
+                            let mcp = self
+                                .service
+                                .retain_ordinary_mcp_receipt_refusal(store, path, batch, &error);
+                            let native = self
+                                .service
+                                .retain_native_filesystem_first_archive_receipt_refusal(
+                                    store, path, batch, &error,
+                                );
+                            if mcp || native {
+                                self.side_effect_routes.retain_original_receipt_refusal(id);
+                            }
                         }
                         failure.get_or_insert((first_service_admission, error));
                     }
