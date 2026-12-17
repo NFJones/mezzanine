@@ -300,6 +300,151 @@ async fn retained_steering_stop_fences_joined_trust_audit() {
     qualify_retained_trust_wake(true, false, false, true).await;
 }
 
+/// Releasing capacity is the only wake after the joined audit. One shared
+/// publication must not spend a sibling's right to prepare its own history.
+#[tokio::test(flavor = "current_thread")]
+async fn retained_trust_wakes_both_panes_on_slot_release() {
+    use crate::host::async_runtime::AsyncRuntimeSessionActor;
+    use crate::host::terminal::TerminalClientLoopConfig;
+    use crate::runtime::{PersistenceEvent, RuntimeEvent, RuntimeEventBatch, RuntimeSideEffect};
+    use crate::security::audit::{AuditAppendStatus, AuditConfig, AuditLog};
+    use mez_mux::{
+        layout::{Size, SplitDirection},
+        presentation::ClientViewRole,
+    };
+    use std::{sync::Arc, time::Duration};
+    use tokio::sync::Notify;
+
+    let (mut service, store, _) = queued_source(true);
+    service.cancel_current_agent_compaction_task("%1");
+    let primary = service.session.layout_owner_client_id().unwrap().clone();
+    let second = service
+        .session_mut_for_tests()
+        .split_active_pane(&primary, SplitDirection::Vertical)
+        .unwrap();
+    service
+        .agent_shell_store_mut()
+        .enter_or_resume(second.as_str())
+        .unwrap();
+    let project = store.root().join("shared-trust");
+    let overlay = project.join(".mezzanine");
+    std::fs::create_dir_all(&overlay).unwrap();
+    std::fs::create_dir(project.join(".git")).unwrap();
+    std::fs::write(
+        overlay.join("config.toml"),
+        format!(
+            "version = {}\n[history]\nlines = 700\n",
+            crate::config::CURRENT_CONFIG_SCHEMA_VERSION
+        ),
+    )
+    .unwrap();
+    service.set_project_trust_store(Default::default(), None);
+    for pane in ["%1", second.as_str()] {
+        service.set_pane_current_working_directory(pane, project.clone());
+        let cid = service
+            .agent_shell_store()
+            .get(pane)
+            .unwrap()
+            .session_id
+            .clone();
+        service
+            .queue_agent_compaction_steering(
+                pane,
+                primary.clone(),
+                cid,
+                service.agent_compaction_epoch(pane),
+                format!("prompt {pane}"),
+                format!("prompt {pane}"),
+            )
+            .unwrap();
+        assert!(!service.resume_agent_compaction_steering(pane).unwrap());
+        assert!(
+            service.retained_steering_trust_audit_pending(pane),
+            "{pane}: {:?}",
+            service.pane_screen(pane).unwrap().normal_content_lines()
+        );
+    }
+    service.use_audit_effect_adapter();
+    service.set_audit_log(AuditLog::new(AuditConfig {
+        enabled: true,
+        required: true,
+        hash_chain: false,
+        path: store.root().join("shared-audit.jsonl"),
+    }));
+    let request = serde_json::json!({"jsonrpc":"2.0", "id":"trust", "method":"project/trust/decide",
+        "params":{"project_root":project,"decision":"trust","idempotency_key":"shared-trust"}});
+    let reply = service.dispatch_runtime_control_body(&request.to_string(), &primary);
+    assert!(reply.contains(r#""state":"trusted""#), "{reply}");
+    let effects = service.drain_audit_persistence_transition().side_effects;
+    let [RuntimeSideEffect::PersistTrackedAuditLog { work }] = effects.as_slice() else {
+        panic!("expected one audit");
+    };
+    let receipt = work.receipt().unwrap();
+    service.use_agent_source_preparation_adapter();
+    let mut occupied: Vec<_> = (0..8)
+        .map(|_| service.reserve_agent_source_preparation().unwrap())
+        .collect();
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    service.set_prompt_history_preparation_probe_for_tests(started.clone(), release.clone());
+    let (handle, actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+    let client = async {
+        assert!(matches!(
+            work.execute_owned().await.unwrap(),
+            (AuditAppendStatus::Accepted, true)
+        ));
+        let event = RuntimeEvent::Persistence(PersistenceEvent::AuditAppendObserved { receipt });
+        handle
+            .submit_runtime_events(RuntimeEventBatch {
+                events: vec![event.clone(), event],
+            })
+            .await
+            .unwrap();
+        handle
+            .render_client_view(
+                ClientViewRole::Primary,
+                Size::new(120, 30).unwrap(),
+                TerminalClientLoopConfig::default(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            handle
+                .pending_agent_provider_tasks()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        drop(occupied.pop().unwrap());
+        for _ in 0..2 {
+            tokio::time::timeout(Duration::from_secs(5), started.notified())
+                .await
+                .expect("idle actor must transfer the released slot to each history worker");
+            release.notify_one();
+        }
+        let tasks = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let tasks = handle.pending_agent_provider_tasks().await.unwrap();
+                if tasks.len() >= 2 {
+                    break tasks;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(tasks.len(), 2);
+        assert_ne!(tasks[0].agent_id, tasks[1].agent_id);
+        handle.shutdown().await.unwrap();
+    };
+    let ((), exit) = tokio::join!(Box::pin(client), actor.run());
+    drop(occupied);
+    let _slots: Vec<_> = (0..8)
+        .map(|_| exit.service.reserve_agent_source_preparation().unwrap())
+        .collect();
+    std::fs::remove_dir_all(store.root()).unwrap();
+}
+
 async fn qualify_retained_trust_wake(
     deferred_audit: bool,
     fail_audit: bool,
