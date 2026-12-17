@@ -1989,7 +1989,8 @@ where
                                 let destination = path.clone();
                                 let cid = conversation_id.clone();
                                 let members = attempts.clone();
-                                store
+                                let retained = custody.clone();
+                                let joined = store
                                     .append_presentation_with_return(&entries, physical, move |result| {
                                         let Some(custody) = custody else { return; };
                                         let outcome = match result {
@@ -2007,7 +2008,15 @@ where
                                         };
                                         let _ = custody.outcome.set(outcome);
                                     })
-                                    .await
+                                    .await;
+                                // An unwind after the return slot was filled cannot
+                                // replace a durable success with join uncertainty.
+                                match retained.as_ref().and_then(|slot| slot.outcome.get()) {
+                                    Some(PersistenceEvent::PresentationCompleted {
+                                        bytes, ..
+                                    }) => Ok(*bytes),
+                                    _ => joined,
+                                }
                             }
                             Ok(_) => Err(mez_transcript_store::TranscriptStoreError::conflict(
                                 "ordinary presentation write target changed",

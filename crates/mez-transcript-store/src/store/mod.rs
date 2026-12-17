@@ -3368,14 +3368,19 @@ impl AgentTranscriptStore {
         tokio::task::spawn_blocking(move || {
             let _physical = physical;
             let result = store.append_presentation_many_observed(&entries);
-            returned(&result);
             #[cfg(any(test, feature = "test-support"))]
-            if result.is_ok()
+            let panic_after_write = result.is_ok()
                 && store
                     .panic_after_presentation_append
-                    .swap(false, Ordering::SeqCst)
-            {
+                    .swap(false, Ordering::SeqCst);
+            #[cfg(any(test, feature = "test-support"))]
+            if panic_after_write && !store.recorded_presentation_for_tests {
                 panic!("injected presentation worker panic after successful append");
+            }
+            returned(&result);
+            #[cfg(any(test, feature = "test-support"))]
+            if panic_after_write {
+                panic!("injected presentation worker panic after retaining the result");
             }
             result
         })

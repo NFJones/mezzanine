@@ -1319,6 +1319,11 @@ async fn assert_presentation_lost_ack_recovers(recorded: bool) {
     let archive = path.with_file_name("presentation.tsv.zst");
     let pending_record = path.with_file_name("presentation-append.pending");
     assert!(!archive.try_exists().unwrap());
+    if recorded {
+        // A join failure after the blocking worker returned its original
+        // result must not erase that evidence before actor delivery.
+        store.panic_after_presentation_append_for_tests();
+    }
     service.use_transcript_effect_adapter();
     for marker in ["LOSTACKFIRST", "LOSTACKSECOND"] {
         service
