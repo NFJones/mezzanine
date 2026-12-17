@@ -978,6 +978,17 @@ async fn qualify_failed_manual_compaction_hook(case: RetainedHookCase) {
             result.failure.as_ref().map(|failure| failure.kind),
             expected.1
         );
+        if trust_grant {
+            // The observer reports ingress. Only the real persistence worker's
+            // joined completion can release this required-audit hook.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !receipt.is_adopted() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("retained hook audit did not reach adoption");
+        }
         assert!(receipt.is_adopted());
         let mut duplicate = crate::runtime::RuntimeEventBatch::new();
         duplicate.push(crate::runtime::RuntimeEvent::Hook(completion));
