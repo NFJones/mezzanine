@@ -245,7 +245,7 @@ pub(in crate::host::async_runtime) struct HistoryWriteCustody {
     // A replay descriptor owns an attempt pin. The writer drops the spare
     // reference on issuance; only its actual attempt can keep the pin live.
     replay_offer: std::sync::Mutex<Option<Box<QueuedPersistence>>>,
-    /// Retention keeps its result inside the blocking worker before retirement.
+    /// Retention and presentation publish results before the blocking guard drops.
     pub(in crate::host::async_runtime) outcome: OnceLock<PersistenceEvent>,
 }
 
@@ -2809,6 +2809,18 @@ impl RuntimeSideEffectRouter {
                 continue;
             }
             if let Some(outcome) = claim.custody.outcome.get() {
+                // A physical presentation batch shares one outcome. Only its
+                // original first claim can present the entire ordered result.
+                if let HistoryWriteOwner::Presentation(_, _, member, _) = &claim.owner {
+                    let (PersistenceEvent::PresentationCompleted { attempts, .. }
+                    | PersistenceEvent::PresentationFailed { attempts, .. }) = outcome
+                    else {
+                        continue;
+                    };
+                    if attempts.first() != Some(member) {
+                        continue;
+                    }
+                }
                 outcomes.push((
                     id,
                     PersistenceEvent::TranscriptClaim {

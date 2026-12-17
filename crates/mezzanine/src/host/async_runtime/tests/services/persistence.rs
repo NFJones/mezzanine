@@ -1272,18 +1272,18 @@ async fn async_presentation_unknown_outcome_retains_row_and_fences_resize() {
 }
 
 /// Lose the actual ordered writer's success event before it reaches ingress.
-/// A replacement writer is not authority to replay or acknowledge the write.
+/// Replacement must recover the original result, never replay the write.
 #[tokio::test(flavor = "current_thread")]
-async fn async_presentation_lost_ack_stays_in_flight_after_writer_replacement() {
-    Box::pin(assert_presentation_lost_ack_stays_in_flight(false)).await;
+async fn async_presentation_lost_ack_recovers_after_writer_replacement() {
+    Box::pin(assert_presentation_lost_ack_recovers(false)).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn async_recorded_presentation_lost_ack_stays_in_flight_after_record_retirement() {
-    Box::pin(assert_presentation_lost_ack_stays_in_flight(true)).await;
+async fn async_recorded_presentation_lost_ack_recovers_after_record_retirement() {
+    Box::pin(assert_presentation_lost_ack_recovers(true)).await;
 }
 
-async fn assert_presentation_lost_ack_stays_in_flight(recorded: bool) {
+async fn assert_presentation_lost_ack_recovers(recorded: bool) {
     use crate::host::async_runtime::side_effects::{
         WithheldPersistenceAck, run_persistence_with_withheld_ack_for_tests,
     };
@@ -1448,9 +1448,13 @@ async fn assert_presentation_lost_ack_stays_in_flight(recorded: bool) {
         handle.shutdown().await.unwrap();
     };
     let ((), mut exit) = tokio::join!(Box::pin(client), Box::pin(actor.run()));
-    assert_eq!(
-        exit.service.agent_pane_screen_lineage("%1", &conversation),
-        lineage
+    // Recovery must actually release reconstruction, not just keep the old
+    // visible screen intact while leaving the destination permanently busy.
+    assert!(
+        exit.service
+            .agent_pane_screen_lineage("%1", &conversation)
+            .unwrap()
+            > lineage.unwrap()
     );
     assert!(
         exit.service
@@ -1460,7 +1464,8 @@ async fn assert_presentation_lost_ack_stays_in_flight(recorded: bool) {
     );
     for (attempt, row) in expected {
         assert!(
-            exit.service
+            !exit
+                .service
                 .retains_in_flight_static_presentation_for_tests(attempt, &row, &path)
         );
     }

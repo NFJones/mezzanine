@@ -1966,6 +1966,7 @@ where
                         .map(|entry| entry.conversation_id.clone())
                         .unwrap_or_default();
                     let entry_count = entries.len();
+                    let custody = attempt.as_ref().and_then(|attempt| attempt.history.clone());
                     let (witness, physical) = match attempt {
                         Some(attempt) => (
                             Some((attempt.claim_id, attempt.occurrence)),
@@ -1985,8 +1986,27 @@ where
                         // issue writes when the store resolves that same path.
                         match store.presentation_path(&conversation_id) {
                             Ok(expected) if expected == path => {
+                                let destination = path.clone();
+                                let cid = conversation_id.clone();
+                                let members = attempts.clone();
                                 store
-                                    .append_presentation_many_guarded_async(&entries, physical)
+                                    .append_presentation_with_return(&entries, physical, move |result| {
+                                        let Some(custody) = custody else { return; };
+                                        let outcome = match result {
+                                            Ok(bytes) => PersistenceEvent::PresentationCompleted {
+                                                conversation_id: cid, path: destination, attempts: members,
+                                                entries: entry_count, bytes: *bytes,
+                                            },
+                                            Err(error) => PersistenceEvent::PresentationFailed {
+                                                conversation_id: cid, path: destination,
+                                                evidence: crate::runtime::PresentationFailureEvidence::capture(&members, error),
+                                                attempts: members, entries: entry_count,
+                                                stage: crate::runtime::PresentationAppendFailureStage::from(error),
+                                                error: error.to_string(),
+                                            },
+                                        };
+                                        let _ = custody.outcome.set(outcome);
+                                    })
                                     .await
                             }
                             Ok(_) => Err(mez_transcript_store::TranscriptStoreError::conflict(

@@ -3351,11 +3351,24 @@ impl AgentTranscriptStore {
         entries: &[AgentPresentationEntry],
         physical: Option<Arc<()>>,
     ) -> std::result::Result<usize, PresentationAppendFailure> {
+        self.append_presentation_with_return(entries, physical, |_| {})
+            .await
+    }
+
+    /// Publish the original blocking result before releasing physical custody,
+    /// even when the async waiter or its event delivery has been cancelled.
+    pub async fn append_presentation_with_return(
+        &self,
+        entries: &[AgentPresentationEntry],
+        physical: Option<Arc<()>>,
+        returned: impl FnOnce(&std::result::Result<usize, PresentationAppendFailure>) + Send + 'static,
+    ) -> std::result::Result<usize, PresentationAppendFailure> {
         let store = self.clone();
         let entries = entries.to_vec();
         tokio::task::spawn_blocking(move || {
             let _physical = physical;
             let result = store.append_presentation_many_observed(&entries);
+            returned(&result);
             #[cfg(any(test, feature = "test-support"))]
             if result.is_ok()
                 && store
