@@ -482,6 +482,45 @@ impl AsyncRuntimeSessionActor {
         }
     }
 
+    /// The native read and its callback share one reservation. Dropping the
+    /// waiter cannot free capacity while the blocking task still owns it.
+    fn start_retained_trust_read(
+        &mut self,
+        pane: String,
+        receipt: crate::security::audit::AuditAppendReceipt,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    ) {
+        let Some(work) = self
+            .service
+            .begin_retained_trust_observation(&pane, &receipt)
+        else {
+            return;
+        };
+        let permit = Arc::new(permit);
+        let native = permit.clone();
+        let sender = self.sender.clone();
+        self.spawn_history_worker(async move {
+            let observation = tokio::task::spawn_blocking(move || {
+                let _permit = native;
+                work.observe()
+            })
+            .await
+            .map_err(|error| {
+                MezError::invalid_state(format!("retained trust worker failed: {error}"))
+            });
+            let _ = sender
+                .send(AsyncRuntimeRequestEnvelope::new(
+                    AsyncRuntimeRequest::CompleteRetainedTrustObservation {
+                        pane,
+                        permit,
+                        receipt,
+                        observation: Box::new(observation),
+                    },
+                ))
+                .await;
+        });
+    }
+
     /// Runs the run operation for this subsystem.
     ///
     /// The function keeps parsing, state changes, and error propagation in
@@ -522,6 +561,18 @@ impl AsyncRuntimeSessionActor {
                 self.request_scheduler.requests_since_clipboard_cleanup = 0;
                 continue;
             }
+            // Give a joined publication a chance even under continuous ingress.
+            // Saturation leaves its original hold intact; no request waits for I/O.
+            let mut trust_slots = None;
+            if let Some((pane, receipt)) = self.service.next_retained_trust_observation()
+                && let Some(slots) = self.service.agent_source_preparation_slots()
+            {
+                if let Ok(permit) = slots.clone().try_acquire_owned() {
+                    self.start_retained_trust_read(pane, receipt, permit);
+                } else if !slots.is_closed() {
+                    trust_slots = Some(slots);
+                }
+            }
             let custody_wakeup = self.message_custody_wakeup();
             let envelope = if let Some(envelope) = self.dequeue_request() {
                 envelope
@@ -539,6 +590,12 @@ impl AsyncRuntimeSessionActor {
                         }
                     }, if self.audit_restore.is_some() => continue,
                     () = self.request_ingress_notify.notified() => continue,
+                    Ok(permit) = async { trust_slots.unwrap().acquire_owned().await }, if trust_slots.is_some() => {
+                        if let Some((pane, receipt)) = self.service.next_retained_trust_observation() {
+                            self.start_retained_trust_read(pane, receipt, permit);
+                        }
+                        continue;
+                    }
                     Some(cleanup) = self.client_clipboard_route_cleanup_rx.recv() => {
                         self.apply_transport_cancellation_cleanup(cleanup).await;
                         self.request_scheduler.requests_since_clipboard_cleanup = 0;

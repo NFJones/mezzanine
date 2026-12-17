@@ -6072,14 +6072,18 @@ impl AsyncRuntimeSessionActor {
                 false
             }
             AsyncRuntimeRequest::CompleteRetainedTrustObservation {
+                pane,
+                permit,
                 receipt,
                 observation,
             } => {
                 let previous_sources = self.ready_dispatch_sources();
-                match self
-                    .service
-                    .complete_retained_trust_observation(&receipt, *observation)
-                {
+                match self.service.complete_retained_trust_observation(
+                    &pane,
+                    &receipt,
+                    *observation,
+                    permit,
+                ) {
                     Ok(None) => return false,
                     Ok(Some(preparations)) => {
                         self.dispatch_agent_history_preparations(preparations)

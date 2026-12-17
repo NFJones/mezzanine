@@ -1980,6 +1980,8 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
     },
     /// Requalify the trust publication after its original audit joined.
     CompleteRetainedTrustObservation {
+        pane: String,
+        permit: std::sync::Arc<tokio::sync::OwnedSemaphorePermit>,
         receipt: crate::security::audit::AuditAppendReceipt,
         observation: Box<Result<crate::runtime::RuntimePromptHistoryPolicyObservation>>,
     },

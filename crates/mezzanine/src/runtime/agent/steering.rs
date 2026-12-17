@@ -329,9 +329,16 @@ impl RuntimeSessionService {
                     };
                 }
             }
+            // Even a publication already joined at admission must not perform
+            // a synchronous trust read on the actor. Failures still settle here.
+            if self.agent_source_preparation_uses_adapter()
+                && matches!(receipt.status(), AuditAppendStatus::Accepted)
+            {
+                return Ok(());
+            }
             return self.observe_retained_steering_trust_audit(&receipt);
         }
-        self.wake_retained_steering_for_trust(root, None)
+        self.wake_retained_steering_for_trust(root, None, None)
             .map(|_| ())
     }
 
@@ -350,39 +357,62 @@ impl RuntimeSessionService {
         }))
     }
 
-    /// Claim a trust read once for the exact accepted, joined audit. The hold
-    /// continues to block explicit Resume until observation is settled.
+    /// The existing hold is the waiting owner; saturation does not consume it.
+    pub(crate) fn next_retained_trust_observation(&self) -> Option<(String, AuditAppendReceipt)> {
+        self.agent
+            .retained_steering_trust_holds
+            .values()
+            .find_map(|holds| {
+                holds
+                    .iter()
+                    .find_map(|(pane, hold)| match &hold.publication {
+                        TrustPublication::AwaitingAudit {
+                            receipt,
+                            observing: false,
+                            ..
+                        } if receipt.worker_joined()
+                            && matches!(receipt.status(), AuditAppendStatus::Accepted) =>
+                        {
+                            Some((pane.clone(), receipt.clone()))
+                        }
+                        _ => None,
+                    })
+            })
+    }
+
+    /// Claim one pane of the exact joined publication after reserving capacity.
     pub(crate) fn begin_retained_trust_observation(
         &mut self,
+        pane: &str,
         receipt: &AuditAppendReceipt,
     ) -> Option<super::super::RuntimePromptHistoryPolicyWork> {
         if !receipt.worker_joined() || !matches!(receipt.status(), AuditAppendStatus::Accepted) {
             return None;
         }
-        let mut first_pane = None;
         for holds in self.agent.retained_steering_trust_holds.values_mut() {
-            for (pane, hold) in holds {
-                if let TrustPublication::AwaitingAudit {
+            if let Some(hold) = holds.get_mut(pane)
+                && let TrustPublication::AwaitingAudit {
                     receipt: original,
                     observing,
                     ..
                 } = &mut hold.publication
-                    && original == receipt
-                    && !*observing
-                {
-                    *observing = true;
-                    first_pane.get_or_insert_with(|| pane.clone());
-                }
+                && original == receipt
+                && !*observing
+            {
+                *observing = true;
+                return Some(self.capture_retained_trust_policy_work(pane));
             }
         }
-        first_pane.map(|pane| self.capture_retained_trust_policy_work(&pane))
+        None
     }
 
     /// An old observation cannot release a later publication or a replaced hold.
     pub(crate) fn complete_retained_trust_observation(
         &mut self,
+        pane: &str,
         receipt: &AuditAppendReceipt,
         observation: Result<super::super::RuntimePromptHistoryPolicyObservation>,
+        permit: std::sync::Arc<tokio::sync::OwnedSemaphorePermit>,
     ) -> Result<Option<Vec<super::super::RuntimeAgentHistoryPreparationDispatch>>> {
         let Some(root) =
             self.agent
@@ -390,8 +420,8 @@ impl RuntimeSessionService {
                 .iter()
                 .find_map(|(root, holds)| {
                     holds
-                        .values()
-                        .any(|hold| {
+                        .get(pane)
+                        .is_some_and(|hold| {
                             matches!(&hold.publication,
                 TrustPublication::AwaitingAudit { receipt: original, observing: true, .. }
                 if original == receipt)
@@ -406,19 +436,18 @@ impl RuntimeSessionService {
             self.apply_prompt_history_policy_observation(observation, generation)
         });
         if let Err(error) = result {
-            if let Some(holds) = self.agent.retained_steering_trust_holds.get_mut(&root) {
-                for hold in holds.values_mut() {
-                    if matches!(&hold.publication, TrustPublication::AwaitingAudit {
-                        receipt: original, observing: true, ..
-                    } if original == receipt)
-                    {
-                        hold.publication = TrustPublication::Fenced;
-                    }
-                }
+            if let Some(hold) = self
+                .agent
+                .retained_steering_trust_holds
+                .get_mut(&root)
+                .and_then(|holds| holds.get_mut(pane))
+            {
+                hold.publication = TrustPublication::Fenced;
             }
             return Err(error);
         }
-        let owners = self.wake_retained_steering_for_trust(&root, Some(receipt))?;
+        let owners =
+            self.wake_retained_steering_for_trust(&root, Some(receipt), Some((pane, permit)))?;
         Ok(Some(self.take_retained_trust_overlay_preparations(&owners)))
     }
 
@@ -438,7 +467,7 @@ impl RuntimeSessionService {
         match receipt.status() {
             AuditAppendStatus::Accepted => {
                 self.refresh_project_trust_store_from_disk_if_changed()?;
-                self.wake_retained_steering_for_trust(&root, Some(receipt))?;
+                self.wake_retained_steering_for_trust(&root, Some(receipt), None)?;
             }
             AuditAppendStatus::ReturnedFailure(error) | AuditAppendStatus::Failed(error) => {
                 // Mark the exact observation once. A fresh authorized decision
@@ -472,6 +501,7 @@ impl RuntimeSessionService {
         &mut self,
         root: &Path,
         receipt: Option<&AuditAppendReceipt>,
+        reserved: Option<(&str, std::sync::Arc<tokio::sync::OwnedSemaphorePermit>)>,
     ) -> Result<Vec<(String, String, u64)>> {
         let decision = receipt.and_then(|_| self.published_retained_trust_decision(root));
         let Some(holds) = self.agent.retained_steering_trust_holds.remove(root) else {
@@ -480,6 +510,14 @@ impl RuntimeSessionService {
         let mut first_error = Ok(());
         let mut resumed = Vec::new();
         for (pane, mut hold) in holds {
+            if reserved.as_ref().is_some_and(|(target, _)| *target != pane) {
+                self.agent
+                    .retained_steering_trust_holds
+                    .entry(root.into())
+                    .or_default()
+                    .insert(pane, hold);
+                continue;
+            }
             let superseded = if let Some(receipt) = receipt {
                 match &hold.publication {
                     TrustPublication::AwaitingAudit {
@@ -545,7 +583,10 @@ impl RuntimeSessionService {
             if self.agent_is_human_paused(&pane) || self.agent_is_compacting(&pane) {
                 continue;
             }
-            let result = self.resume_agent_compaction_steering(&pane);
+            let result = self.resume_agent_compaction_steering_with_permit(
+                &pane,
+                reserved.as_ref().map(|(_, permit)| permit.clone()),
+            );
             if matches!(result, Ok(true)) {
                 let generation = self.agent.agent_command_claim_generation(&pane);
                 resumed.push((pane, hold.conversation, generation));

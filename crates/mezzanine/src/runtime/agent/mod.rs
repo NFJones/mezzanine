@@ -3722,6 +3722,13 @@ impl RuntimeSessionService {
         self.agent.agent_source_preparation_slots.is_some()
     }
 
+    /// The actor may wait for a slot alongside ingress, never inside a request.
+    pub(crate) fn agent_source_preparation_slots(
+        &self,
+    ) -> Option<std::sync::Arc<tokio::sync::Semaphore>> {
+        self.agent.agent_source_preparation_slots.clone()
+    }
+
     /// Installs an explicit pre-source worker gate without changing production
     /// source decoding or introducing process-global test state.
     #[cfg(test)]

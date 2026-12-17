@@ -2333,10 +2333,6 @@ impl AsyncRuntimeSessionActor {
             }
             _ => {}
         }
-        let trust_audit = match &persistence_event {
-            PersistenceEvent::AuditAppendObserved { receipt } => Some(receipt.clone()),
-            _ => None,
-        };
         let mut transition = self.service.apply_persistence_transition_from_store(
             persistence_event,
             transcript_store.as_ref(),
@@ -2351,43 +2347,6 @@ impl AsyncRuntimeSessionActor {
             // submission need not have a service write owner to retire its claim.
             self.side_effect_routes
                 .settle_claimed_transcript_id(id, entries, path);
-        }
-        if let Some(receipt) = trust_audit
-            && let Some(work) = self.service.begin_retained_trust_observation(&receipt)
-        {
-            match self.service.reserve_agent_source_preparation() {
-                Ok(permit) => {
-                    let sender = self.sender.clone();
-                    self.spawn_history_worker(async move {
-                        let observation = tokio::task::spawn_blocking(move || {
-                            let _permit = permit;
-                            work.observe()
-                        })
-                        .await
-                        .map_err(|error| {
-                            MezError::invalid_state(format!(
-                                "retained trust worker failed: {error}"
-                            ))
-                        });
-                        let _ = sender
-                            .send(super::AsyncRuntimeRequestEnvelope::new(
-                                super::AsyncRuntimeRequest::CompleteRetainedTrustObservation {
-                                    receipt,
-                                    observation: Box::new(observation),
-                                },
-                            ))
-                            .await;
-                    });
-                }
-                Err(error) => {
-                    let _ = self
-                        .service
-                        .complete_retained_trust_observation(&receipt, Err(error));
-                    let _ = self.service.append_runtime_diagnostic_event(
-                        r#"{"kind":"retained_trust_preparation_unavailable"}"#.into(),
-                    );
-                }
-            }
         }
         if transition.applied
             && let Some((entries, path)) = completed_claim

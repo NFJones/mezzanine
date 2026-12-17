@@ -2446,6 +2446,15 @@ impl RuntimeSessionService {
     /// epoch; stale compaction generations never call this path while a newer
     /// compaction still owns the pane.
     pub(crate) fn resume_agent_compaction_steering(&mut self, pane_id: &str) -> Result<bool> {
+        self.resume_agent_compaction_steering_with_permit(pane_id, None)
+    }
+
+    /// A joined trust observation transfers its reserved slot to this overlay.
+    pub(in crate::runtime) fn resume_agent_compaction_steering_with_permit(
+        &mut self,
+        pane_id: &str,
+        permit: Option<std::sync::Arc<tokio::sync::OwnedSemaphorePermit>>,
+    ) -> Result<bool> {
         // Pause also fences submit hooks: they can run before a provider turn
         // exists, so provider scheduling alone cannot enforce this boundary.
         if self.agent_is_compacting(pane_id)
@@ -2504,17 +2513,21 @@ impl RuntimeSessionService {
             .map(|entry| entry.receipt.clone())
             .collect::<Vec<_>>();
         let admission = if self.agent_source_preparation_uses_adapter() {
-            let result = self
-                .reserve_agent_prompt_overlay_preparation(pane_id)
-                .and_then(|permit| {
-                    self.begin_agent_prompt_overlay_with_receipts(
-                        primary_client_id,
-                        pane_id,
-                        &prompt,
-                        permit,
-                        &receipts,
-                    )
-                });
+            let reservation = match permit {
+                Some(permit) => self
+                    .check_deferred_prompt_preconditions(pane_id)
+                    .map(|()| permit),
+                None => self.reserve_agent_prompt_overlay_preparation(pane_id),
+            };
+            let result = reservation.and_then(|permit| {
+                self.begin_agent_prompt_overlay_with_receipts(
+                    primary_client_id,
+                    pane_id,
+                    &prompt,
+                    permit,
+                    &receipts,
+                )
+            });
             Ok(match result {
                 Ok(()) => DeferredPromptAdmission::Queued,
                 Err(error) => DeferredPromptAdmission::HeldBeforeHooks(error),
