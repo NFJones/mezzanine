@@ -259,6 +259,173 @@ async fn native_result_after_provider_failure_refusal_keeps_original_effect_once
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// The worker is already running at reload. The seeded driver owns its actual
+/// join, and the same control connection must answer after sibling settlement.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "current_thread")]
+async fn native_shell_live_reload_keeps_supervised_driver_and_sibling() {
+    Box::pin(qualify_live_hook_reload()).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn qualify_live_hook_reload() {
+    use crate::config::{ConfigFormat, ConfigLayer, ConfigScope};
+    use crate::control::{ControlConnectionState, decode_control_frame, encode_control_body};
+    let root = std::env::temp_dir().join(format!("mez-live-hook-{:032x}", rand::random::<u128>()));
+    std::fs::create_dir(&root).unwrap();
+    let started = root.join("started");
+    let release = root.join("release");
+    let hook = root.join("hook");
+    let config = root.join("audit.toml");
+    let (mut service, turn, action) = Box::pin(native_action_fixture(format!(
+        "printf x >> '{}'; while [ ! -e '{}' ]; do sleep 0.01; done; printf live-shell-result",
+        started.display(),
+        release.display()
+    )))
+    .await;
+    let (sibling, effect) = Box::pin(prepare_audited_sibling(&mut service, &root)).await;
+    let store = service.agent_turn_transcript_store(&sibling).unwrap();
+    let initial = format!(
+        "[audit]\nenabled=true\nrequired=true\npath={}\n[hooks.live]\nevent='post_shell_command'\nprogram='/bin/sh'\nargs=['-c', 'printf h >> \"$1\"', 'hook', {}]\n",
+        serde_json::to_string(&root.join("audit.jsonl")).unwrap(),
+        serde_json::to_string(&hook).unwrap()
+    );
+    std::fs::write(&config, &initial).unwrap();
+    let mut layers = service.config_layers().to_vec();
+    layers.push(ConfigLayer {
+        name: "live-audit".into(),
+        path: Some(config.clone()),
+        format: ConfigFormat::Toml,
+        scope: ConfigScope::Primary,
+        trusted: true,
+        text: initial.clone(),
+    });
+    service.replace_config_layers(layers).unwrap();
+    let primary = service.session().layout_owner_client_id().unwrap().clone();
+    let (handle, actor) =
+        crate::host::async_runtime::AsyncRuntimeSessionActor::new(service, Default::default())
+            .unwrap();
+    let actor = tokio::spawn(Box::pin(actor.run()));
+    let (sent, original) = tokio::sync::oneshot::channel();
+    let seed = async {
+        let dispatch = handle
+            .claim_native_shell_action(turn.clone(), action.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let retirement = AgentProviderServiceRetirement::new(handle.clone());
+        let work = retirement.work();
+        let (reaped, observed) = tokio::sync::oneshot::channel();
+        let mut state = work.state.lock().await;
+        let ProviderServiceState {
+            workers,
+            owners,
+            seeded_workers_reaped,
+            seeded_native,
+            ..
+        } = &mut *state;
+        let task = spawn_native_shell_action_worker(
+            workers,
+            owners,
+            handle.clone(),
+            dispatch,
+            move |dispatch, progress| {
+                let result =
+                    crate::runtime::execute_native_shell_dispatch_with_progress(dispatch, progress);
+                let _ = sent.send(result.clone());
+                result
+            },
+        )
+        .unwrap();
+        *seeded_native = Some(task.id());
+        *seeded_workers_reaped = Some(reaped);
+        (retirement, observed)
+    };
+    let reload = async {
+        while !started.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let disabled = initial.replace("enabled=true", "enabled=false");
+        std::fs::write(&config, &disabled).unwrap();
+        for key in ["revoke", "still-denied"] {
+            let response = handle.handle_control_input_for_connection_with_snapshots(
+                encode_control_body(&serde_json::json!({"jsonrpc":"2.0","id":key,"method":"config/reload","params":{"idempotency_key":key}}).to_string()),
+                4096, ControlConnectionState::trusted_existing_client(primary.clone()),
+                crate::storage::snapshot::SnapshotRepository::new(root.join("snapshots")),
+            ).await.unwrap();
+            let (body, _) = decode_control_frame(&response.output, 4096).unwrap();
+            assert!(
+                body.contains("audit logging is required but disabled"),
+                "{body}"
+            );
+        }
+        std::fs::write(&release, b"go").unwrap();
+        disabled
+    };
+    let driver =
+        reap_seeded_external_worker_for_tests(&handle, seed, Some((effect, store.clone())));
+    let (result, disabled) = tokio::join!(
+        Box::pin(driver),
+        tokio::time::timeout(Duration::from_secs(8), reload)
+    );
+    let (exit, cleanup) = close_native_fixture(&handle, actor).await;
+    cleanup.unwrap();
+    result.unwrap();
+    let disabled = disabled.unwrap();
+    assert!(
+        exit.service
+            .config_layers()
+            .iter()
+            .any(|layer| layer.text == disabled)
+    );
+    assert_eq!(std::fs::read(started).unwrap(), b"x");
+    assert!(!hook.exists());
+    let outcome = original.await.unwrap();
+    let (raw, plan) = exit
+        .service
+        .native_hook_start_refusal_for_tests(&outcome)
+        .unwrap();
+    assert_eq!(raw.result.as_ref().unwrap().stdout, "live-shell-result");
+    assert_eq!(plan.hook_id, "live");
+    let (_, group) = exit
+        .service
+        .completion_source_group_for_tests(&turn)
+        .unwrap();
+    let (execution, context, failure) = exit
+        .service
+        .original_completion_source_for_tests(&turn, &group)
+        .unwrap();
+    assert_eq!(execution.action_results.len(), 1);
+    assert_eq!(execution.action_results[0].action_id, action);
+    assert_eq!(
+        execution.action_results[0].status,
+        mez_agent::ActionStatus::Succeeded
+    );
+    assert_eq!(
+        context
+            .blocks()
+            .iter()
+            .filter(|b| b.source == ContextSourceKind::ActionResult
+                && b.content.contains("live-shell-result"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        failure.as_ref().map(MezError::kind),
+        Some(crate::error::MezErrorKind::Forbidden)
+    );
+    assert_eq!(
+        exit.service
+            .agent_turn_ledger()
+            .turn(&sibling)
+            .unwrap()
+            .state,
+        mez_agent::AgentTurnState::Completed
+    );
+    assert!(store.pending_append_receipts().unwrap().is_empty());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// A completed shell effect must survive a refusal to audit its post-hook
 /// start. Hold the genuine joined result before the normal reaper adopts it.
 #[tokio::test]

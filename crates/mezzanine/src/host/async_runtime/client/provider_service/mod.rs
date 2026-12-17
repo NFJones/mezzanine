@@ -476,6 +476,8 @@ where
         cleanup_failures,
         #[cfg(test)]
         seeded_workers_reaped,
+        #[cfg(test)]
+        seeded_native,
     } = &mut *state;
     // Recovery does not depend on the publisher's notice or provider queue space.
     let activity_interval = Duration::from_millis(250);
@@ -501,9 +503,10 @@ where
             drain_completed_agent_provider_workers(workers, handle, &mut report, owners, drains)
                 .await?;
             #[cfg(test)]
-            if workers.is_empty()
-                && owners.is_empty()
-                && let Some(reaped) = seeded_workers_reaped.take()
+            if seeded_native.as_ref().map_or_else(
+                || workers.is_empty() && owners.is_empty(),
+                |id| !owners.contains_key(id),
+            ) && let Some(reaped) = seeded_workers_reaped.take()
             {
                 let _ = reaped.send(());
             }
@@ -3551,8 +3554,14 @@ async fn reap_seeded_external_worker_for_tests(
             AsyncRuntimeSideEffectServiceConfig::default(),
         )?;
         let primary = AsyncRuntimeService::new("external-refusal-primary", std::future::pending());
+        let timer = crate::host::async_runtime::build_async_runtime_timer_side_effect_service(
+            "refusal-timer",
+            handle.clone(),
+            AsyncRuntimeSideEffectServiceConfig::default(),
+            0,
+        )?;
         let supervision =
-            supervise_async_runtime_services(vec![provider, writer, primary], async {
+            supervise_async_runtime_services(vec![provider, writer, timer, primary], async {
                 let _ = stopped.await;
             });
         let probe = async {
@@ -3681,7 +3690,15 @@ async fn settle_external_refusal_sibling_for_tests(
         ));
     }
     loop {
-        if archive.has_original_response()? && !handle.agent_turn_is_running(&archive.turn).await? {
+        if archive.has_original_response()?
+            && !handle.agent_turn_is_running(&archive.turn).await?
+            && archive
+                .store
+                .pending_append_receipts()?
+                .iter()
+                .flatten()
+                .all(|row| row.conversation_id != archive.conversation)
+        {
             return Ok(archive);
         }
         sleep(Duration::from_millis(5)).await;

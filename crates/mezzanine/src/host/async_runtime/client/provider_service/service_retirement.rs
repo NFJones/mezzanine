@@ -47,6 +47,9 @@ pub(super) struct ProviderServiceState {
     /// A test that pre-seeds a worker can observe the driver reaping all work.
     #[cfg(test)]
     pub(super) seeded_workers_reaped: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Native probes wait only for their original monitor, not auxiliary work.
+    #[cfg(test)]
+    pub(super) seeded_native: Option<tokio::task::Id>,
 }
 
 /// Work state passed into the actual driver without its own task handle. Keeping
