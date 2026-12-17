@@ -282,7 +282,7 @@ impl RuntimeSessionService {
         prompt: &str,
         include_unread_messages: bool,
         history: context::RuntimeAgentTranscriptContext,
-        membership: Option<Option<mez_agent::messaging::ProjectMembership>>,
+        prepared: Option<&crate::runtime::agent::RuntimePreparedPromptContextInputs>,
     ) -> Result<RuntimeAgentPromptContext> {
         if let Some(repair_identity) = history.provider_history_repair_identity.as_deref() {
             let conversation_id = self
@@ -329,7 +329,7 @@ impl RuntimeSessionService {
                 "agent",
                 &[],
                 now_ms,
-                membership,
+                prepared.map(|inputs| inputs.project_membership.clone()),
             )?;
             if self
                 .control
@@ -452,24 +452,18 @@ impl RuntimeSessionService {
             insert_context_block_by_placement(&mut blocks, block);
         }
         if let Some(invocation) = parse_skill_prompt_invocation(prompt) {
-            if !is_valid_skill_name(&invocation.name) {
-                return Err(MezError::invalid_args(
-                    "skill name must contain only lowercase letters, digits, and hyphens",
-                ));
-            }
-            let catalog = self.effective_skill_catalog_for_pane(pane_id);
-            let Some(summary) = catalog.get(&invocation.name) else {
-                let available = if catalog.skills.is_empty() {
-                    "none".to_string()
-                } else {
-                    catalog.names().join(",")
-                };
-                return Err(MezError::invalid_args(format!(
-                    "skill {:?} is not available; available skills: {available}",
-                    invocation.name
-                )));
+            let document = match prepared {
+                Some(inputs) => inputs
+                    .explicit_skill
+                    .as_ref()
+                    .filter(|doc| doc.summary.name == invocation.name)
+                    .cloned()
+                    .ok_or_else(|| MezError::invalid_state("missing prepared prompt skill"))?,
+                None => Self::read_explicit_prompt_skill(
+                    &self.effective_skill_catalog_for_pane(pane_id),
+                    &invocation.name,
+                )?,
             };
-            let document = load_skill_document(summary)?;
             insert_context_block_by_placement(
                 &mut blocks,
                 ContextBlock {
@@ -758,6 +752,29 @@ impl RuntimeSessionService {
         additional_context: Option<&str>,
     ) -> Result<String> {
         Ok(skill_context_text(&document, additional_context))
+    }
+
+    /// Shared by inline prompts and the deferred history worker.
+    pub(in crate::runtime) fn read_explicit_prompt_skill(
+        catalog: &mez_agent::SkillCatalog,
+        name: &str,
+    ) -> Result<SkillDocument> {
+        if !is_valid_skill_name(name) {
+            return Err(MezError::invalid_args(
+                "skill name must contain only lowercase letters, digits, and hyphens",
+            ));
+        }
+        let Some(summary) = catalog.get(name) else {
+            let available = if catalog.skills.is_empty() {
+                "none".to_string()
+            } else {
+                catalog.names().join(",")
+            };
+            return Err(MezError::invalid_args(format!(
+                "skill {name:?} is not available; available skills: {available}"
+            )));
+        };
+        load_skill_document(summary)
     }
 
     /// Builds the current-config snapshot appended to `$mez-reference`.

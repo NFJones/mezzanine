@@ -432,6 +432,28 @@ impl RuntimeSessionService {
             return Ok(None);
         };
         let generation = self.session.config_generation;
+        // A reload invalidates this read, not the already joined publication.
+        // Only re-arm for an actual generation change with the exact same
+        // authorized decision. The next read must reserve capacity anew.
+        if observation
+            .as_ref()
+            .is_ok_and(|read| read.captured_generation() != generation)
+            && let Some(current) = self.published_retained_trust_decision(&root)
+            && let Some(hold) = self
+                .agent
+                .retained_steering_trust_holds
+                .get_mut(&root)
+                .and_then(|holds| holds.get_mut(pane))
+            && let TrustPublication::AwaitingAudit {
+                decision,
+                observing,
+                ..
+            } = &mut hold.publication
+            && *decision == current
+        {
+            *observing = false;
+            return Ok(None);
+        }
         let result = observation.and_then(|observation| {
             self.apply_prompt_history_policy_observation(observation, generation)
         });

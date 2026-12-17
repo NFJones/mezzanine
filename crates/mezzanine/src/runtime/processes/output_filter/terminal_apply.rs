@@ -280,6 +280,18 @@ impl RuntimeSessionService {
         })
     }
 
+    /// Preserve the pane directory fallback independently of an agent's own cwd.
+    pub(in crate::runtime) fn prompt_pane_directory(
+        &self,
+        pane_id: &str,
+    ) -> Box<dyn FnOnce() -> Option<PathBuf> + Send> {
+        if let Some(cwd) = self.observed_pane_working_directory(pane_id) {
+            return Box::new(move || Some(cwd));
+        }
+        let probe = self.process.pane_processes.directory_probe(pane_id);
+        Box::new(move || probe.and_then(|read| read()))
+    }
+
     /// Captures only the actor-owned pane directory, without probing the PTY.
     pub(in crate::runtime) fn observed_pane_working_directory(
         &self,

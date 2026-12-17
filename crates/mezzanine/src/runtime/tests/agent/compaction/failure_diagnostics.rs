@@ -381,6 +381,24 @@ async fn retained_trust_wakes_both_panes_on_slot_release() {
     };
     let receipt = work.receipt().unwrap();
     service.use_agent_source_preparation_adapter();
+    assert!(matches!(
+        work.execute_owned().await.unwrap(),
+        (AuditAppendStatus::Accepted, true)
+    ));
+    // A config-only generation change must discard just the stale read. The
+    // joined audit must still wake both original panes without a second write.
+    let permit = service.reserve_agent_source_preparation().unwrap();
+    let read = service
+        .begin_retained_trust_observation("%1", &receipt)
+        .unwrap()
+        .observe();
+    service.session.advance_config_generation();
+    assert!(
+        service
+            .complete_retained_trust_observation("%1", &receipt, Ok(read), permit)
+            .unwrap()
+            .is_none()
+    );
     let mut occupied: Vec<_> = (0..8)
         .map(|_| service.reserve_agent_source_preparation().unwrap())
         .collect();
@@ -389,10 +407,6 @@ async fn retained_trust_wakes_both_panes_on_slot_release() {
     service.set_prompt_history_preparation_probe_for_tests(started.clone(), release.clone());
     let (handle, actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
     let client = async {
-        assert!(matches!(
-            work.execute_owned().await.unwrap(),
-            (AuditAppendStatus::Accepted, true)
-        ));
         let event = RuntimeEvent::Persistence(PersistenceEvent::AuditAppendObserved { receipt });
         handle
             .submit_runtime_events(RuntimeEventBatch {
@@ -1350,6 +1364,15 @@ async fn retained_steering_held_hook_refuses_retargeted_overlay() {
     .await;
 }
 
+/// A granted hook may still be waiting to spawn at direct actor shutdown.
+#[tokio::test(flavor = "current_thread")]
+async fn retained_steering_shutdown_revokes_granted_hook() {
+    Box::pin(qualify_browser_resume(
+        true, false, true, false, false, false, false,
+    ))
+    .await;
+}
+
 async fn qualify_browser_resume(
     blocking_hook: bool,
     pause_again: bool,
@@ -1368,6 +1391,7 @@ async fn qualify_browser_resume(
     use std::{sync::Arc, time::Duration};
     use tokio::sync::{Notify, oneshot};
 
+    let shutdown_at_grant = hold_after_grant && !pause_again && !drop_after_grant;
     let mut service = test_runtime_service();
     service
         .start_initial_pane_process(Some("cat >/dev/null"))
@@ -1577,6 +1601,9 @@ async fn qualify_browser_resume(
                         "{body}"
                     );
                 }
+                if shutdown_at_grant {
+                    handle.shutdown().await.unwrap();
+                }
                 resume.send(()).unwrap();
             };
             let run_hook = async {
@@ -1592,7 +1619,12 @@ async fn qualify_browser_resume(
             None
         };
         let observed = tokio::time::timeout(
-            if pause_again || drop_after_grant || revoke_audit || retarget_overlay {
+            if pause_again
+                || drop_after_grant
+                || revoke_audit
+                || retarget_overlay
+                || shutdown_at_grant
+            {
                 Duration::from_millis(20)
             } else {
                 Duration::from_secs(5)
@@ -1617,7 +1649,9 @@ async fn qualify_browser_resume(
         } else {
             None
         };
-        handle.shutdown().await.unwrap();
+        if !shutdown_at_grant {
+            handle.shutdown().await.unwrap();
+        }
         (hook_report, observed, before_release, pending)
     };
     let ((hook_report, observed, before_release, pending), mut exit) =
@@ -1625,6 +1659,25 @@ async fn qualify_browser_resume(
     exit.service.terminate_all_pane_processes().unwrap();
     let marker_bytes = blocking_hook.then(|| std::fs::read(&marker));
     std::fs::remove_dir_all(store.root()).unwrap();
+    if shutdown_at_grant {
+        assert!(!exit.service.agent_command_is_active("%1"));
+        assert!(exit.service.pending_agent_provider_tasks().is_empty());
+        assert!(observed.is_err());
+        assert_eq!(
+            marker_bytes.unwrap().unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        let mut expected = original;
+        expected[0].status = mez_agent::transcript::SteeringRecoveryStatus::NotSent;
+        assert_eq!(
+            exit.service.steering_presentation_receipts("%1").unwrap(),
+            expected
+        );
+        let _slots: Vec<_> = (0..8)
+            .map(|_| exit.service.reserve_agent_source_preparation().unwrap())
+            .collect();
+        return;
+    }
     if revoke_audit {
         let report = hook_report.unwrap().unwrap();
         assert_eq!((report.drained, report.completed, report.failed), (1, 0, 1));

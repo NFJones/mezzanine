@@ -258,6 +258,10 @@ pub(super) struct PreparedPromptConfigInputs {
 }
 
 impl RuntimePromptHistoryPolicyObservation {
+    pub(in crate::runtime) fn captured_generation(&self) -> u64 {
+        self.source.generation
+    }
+
     fn observe(
         source: RuntimePromptOverlayWork,
         layers: &[ConfigLayer],

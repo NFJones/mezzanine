@@ -2866,9 +2866,7 @@ impl RuntimeSessionService {
             prompt,
             true,
             history,
-            context_inputs
-                .as_ref()
-                .map(|inputs| inputs.project_membership.clone()),
+            context_inputs.as_ref(),
         )?;
         let agent_id = format!("agent-{pane_id}");
         if self.subagent_lineage(&agent_id).is_none() {
@@ -2882,6 +2880,9 @@ impl RuntimeSessionService {
                 "peer message receiver presentation outbox is at capacity",
             ));
         }
+        let observed_actions = context_inputs
+            .as_ref()
+            .map(|inputs| (inputs.primary_name.clone(), inputs.skills_available));
         let (fresh_context, prepared_objective) = match context_inputs {
             Some(inputs) => (
                 Self::apply_prepared_context_documents(context, inputs.documents)?,
@@ -2976,7 +2977,10 @@ impl RuntimeSessionService {
                 "peer message receiver receipt byte capacity",
             ));
         }
-        let _ = self.agent_provider_request_control_for_turn(&turn)?;
+        self.capture_agent_session_allowed_actions_with_observation(
+            &turn.pane_id,
+            observed_actions,
+        )?;
         #[cfg(test)]
         if self.take_peer_message_turn_commit_failure_for_tests() {
             return Err(MezError::invalid_state(

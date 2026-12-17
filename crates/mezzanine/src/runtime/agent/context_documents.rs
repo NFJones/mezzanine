@@ -7,7 +7,10 @@ use mez_agent::AgentContext;
 pub(crate) struct RuntimePromptContextRead {
     config_root: Option<std::path::PathBuf>,
     working_directory: Option<std::path::PathBuf>,
-    observed_pane_directory: Option<std::path::PathBuf>,
+    pane_directory: Box<dyn FnOnce() -> Option<std::path::PathBuf> + Send>,
+    skill_layers: Option<std::sync::Arc<Vec<crate::config::ConfigLayer>>>,
+    skill_trust: Option<crate::security::project::ProjectTrustStore>,
+    explicit_skill: Option<String>,
     objective_store: Option<crate::storage::transcript::AgentTranscriptStore>,
     conversation: String,
     automatic_objective: Option<String>,
@@ -20,6 +23,8 @@ pub(crate) struct RuntimePreparedPromptContextInputs {
     pub(crate) documents: Vec<ContextBlock>,
     pub(crate) objective: Option<String>,
     pub(crate) primary_name: Option<String>,
+    pub(crate) skills_available: bool,
+    pub(crate) explicit_skill: Option<mez_agent::SkillDocument>,
     pub(crate) project_membership: Option<mez_agent::messaging::ProjectMembership>,
 }
 
@@ -45,12 +50,46 @@ impl RuntimePromptContextRead {
         } else {
             None
         };
+        let policy = self
+            .skill_layers
+            .as_ref()
+            .map(|layers| crate::config::compose_effective_config(layers))
+            .transpose()?
+            .as_ref()
+            .map(crate::config::skill_discovery_policy)
+            .filter(|policy| policy.global != Some(false));
+        let (skills_available, explicit_skill) =
+            if policy.is_some() || self.explicit_skill.is_some() {
+                let provenance = self
+                    .skill_trust
+                    .as_ref()
+                    .zip(self.working_directory.as_deref())
+                    .map(|(trust, cwd)| {
+                        crate::security::project::resolve_project_trust_provenance(trust, cwd)
+                    });
+                let catalog = crate::integrations::skills::discover_skill_catalog(
+                    self.config_root.as_deref(),
+                    provenance.as_ref().and_then(|p| p.trusted_root()),
+                );
+                let document = self
+                    .explicit_skill
+                    .as_deref()
+                    .map(|name| RuntimeSessionService::read_explicit_prompt_skill(&catalog, name))
+                    .transpose()?;
+                (
+                    policy.is_some_and(|p| !p.project(&catalog).is_empty()),
+                    document,
+                )
+            } else {
+                (false, None)
+            };
         Ok(RuntimePreparedPromptContextInputs {
             documents,
             objective,
             primary_name,
-            project_membership: self
-                .observed_pane_directory
+            skills_available,
+            explicit_skill,
+            project_membership: (self.pane_directory)()
                 .as_deref()
                 .and_then(RuntimeSessionService::discover_runtime_message_project_membership),
         })
@@ -65,7 +104,21 @@ impl RuntimeSessionService {
         RuntimePromptContextRead {
             config_root: self.integration.config_root().map(ToOwned::to_owned),
             working_directory: dispatch.working_directory.clone(),
-            observed_pane_directory: self.observed_pane_working_directory(&dispatch.pane_id),
+            pane_directory: self.prompt_pane_directory(&dispatch.pane_id),
+            skill_layers: (self
+                .agent_enabled_actions()
+                .contains(mez_agent::AllowedAction::RequestSkills)
+                && self
+                    .agent_enabled_actions()
+                    .contains(mez_agent::AllowedAction::CallSkill)
+                && self
+                    .agent_shell_store()
+                    .get(&dispatch.pane_id)
+                    .is_some_and(|s| s.allowed_actions.is_none()))
+            .then(|| self.integration.config_layer_snapshot()),
+            skill_trust: self.integration.project_trust_store().cloned(),
+            explicit_skill: mez_agent::parse_skill_prompt_invocation(&dispatch.prompt)
+                .map(|invocation| invocation.name),
             objective_store: if self
                 .runtime_agent_conversation_is_ephemeral(&dispatch.conversation_id)
             {

@@ -1554,6 +1554,10 @@ impl AsyncRuntimeSessionActor {
         &mut self,
         reply: oneshot::Sender<Result<RuntimeLifecycleState>>,
     ) -> bool {
+        // Storage retirement can keep the actor alive after ingress closes.
+        // Do not let an unconsumed pre-launch grant survive that interval.
+        self.side_effect_routes
+            .reconcile_retained_hook_launch(|_| false);
         self.service.retire_actor_prompt_preparations();
         let message_stop = self.service.stop_stored_message_actions();
         if let Some(owner) = self.message_custody.as_mut() {

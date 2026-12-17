@@ -419,6 +419,7 @@ impl RuntimeSessionService {
     /// Close only prompt admission. Loop continuations retain independent custody.
     pub(crate) fn retire_actor_prompt_preparations(&mut self) {
         use crate::runtime::RuntimeAgentHistoryPreparationDispatch::*;
+        self.retire_actor_prompt_hooks();
         self.agent.cancel_issued_prompt_workers();
         self.presentation
             .pending_agent_prompt_history

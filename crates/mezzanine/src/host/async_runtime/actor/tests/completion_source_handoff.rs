@@ -538,6 +538,67 @@ model = "local-chat-model"
     }
 }
 
+/// Neither project registration nor explicit skill expansion can fall back to
+/// live actor-side discovery when the original worker has already returned.
+#[tokio::test(flavor = "current_thread")]
+async fn first_prompt_preserves_uncached_pty_directory_and_prepared_skill() {
+    let (fixture, mut service, primary) = super::replay_epoch_publication::setup();
+    let config = fixture.root.join("config");
+    let skill = config.join("skills/review/SKILL.md");
+    std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
+    std::fs::write(
+        &skill,
+        "---\nname: review\ndescription: Review workflow\n---\n\nOriginal worker document.\n",
+    )
+    .unwrap();
+    service.set_config_root(config);
+    service
+        .start_initial_pane_process(Some("cat >/dev/null"))
+        .unwrap();
+    service.remove_pane_current_working_directory("%1");
+    let cwd = service.pane_current_working_directory("%1").unwrap();
+    let expected = mez_agent::messaging::ProjectMembership::from_canonical_root(
+        crate::security::project::discover_project_root(&cwd)
+            .canonicalize()
+            .unwrap(),
+    );
+    let (_handle, mut actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+    let workers = actor.retain_history_workers_for_tests();
+    actor
+        .service
+        .execute_agent_shell_control_command(&primary, "$review check the diff")
+        .unwrap();
+    actor.dispatch_pending_agent_prompt_history();
+    let overlay = next_completion(&mut actor).await;
+    Box::pin(actor.handle_request(overlay)).await;
+    let history = next_completion(&mut actor).await;
+    std::fs::remove_file(skill).unwrap();
+    Box::pin(actor.handle_request(history)).await;
+    let tasks = actor.service.pending_agent_provider_tasks();
+    let context = &actor.service.agent_turn_contexts()[&tasks[0].turn_id];
+    assert!(
+        context
+            .blocks()
+            .iter()
+            .any(|b| b.label == "explicit skill review"
+                && b.content.contains("Original worker document.")
+                && b.content.contains("check the diff"))
+    );
+    let id = mez_core::ids::AgentId::opaque("agent-%1").unwrap();
+    assert_eq!(
+        actor
+            .service
+            .message_service()
+            .registered_identity(&id)
+            .unwrap()
+            .project_scope,
+        Some(expected.scope_id())
+    );
+    actor.service.terminate_all_pane_processes().unwrap();
+    drop(actor);
+    assert_eq!(workers.join().await.unwrap(), 2);
+}
+
 /// The first native registration must use the worker's project observation.
 /// A repository boundary added after that observation is not actor input.
 #[tokio::test(flavor = "current_thread")]

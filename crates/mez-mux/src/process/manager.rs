@@ -239,6 +239,17 @@ impl PaneProcessManager {
             .and_then(PaneProcess::current_working_directory)
     }
 
+    /// Capture the same primary and spawn fallback for a deferred directory read.
+    pub fn directory_probe(
+        &self,
+        pane_id: &str,
+    ) -> Option<impl FnOnce() -> Option<PathBuf> + Send + 'static + use<>> {
+        let process = self.processes.get(pane_id)?;
+        let pid = process.primary_pid();
+        let initial = process.initial_working_directory.clone();
+        Some(move || super::current_working_directory_for_pid(pid).or(initial))
+    }
+
     /// Returns the live primary process executable path for a pane.
     ///
     /// The value is sourced from the tracked process handle and is `None` when

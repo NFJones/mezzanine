@@ -421,6 +421,13 @@ impl RuntimeSessionService {
         }
     }
 
+    /// Retire logical prompt custody, not the physical hook or its audit.
+    pub(super) fn retire_actor_prompt_hooks(&mut self) {
+        for owner in std::mem::take(self.integration.retained_prompt_hooks()).into_values() {
+            self.cancel_retained_hook_dispatch(&owner.dispatch);
+        }
+    }
+
     fn cancel_retained_hook_dispatch(
         &mut self,
         dispatch: &super::RuntimeAgentPromptHistoryDispatch,
