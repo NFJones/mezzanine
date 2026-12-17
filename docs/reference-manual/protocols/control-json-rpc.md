@@ -577,6 +577,8 @@ original submission; cancellation or a change to its live owner can still
 prevent effects that have not started. External file edits after a worker's
 last read may not be detected by that check. Neither a worker decision nor the
 submission reply means the provider has started.
+Each issued preparation check expires after 30 minutes, independently of the
+subsequent turn timeout. A late result cannot start a turn or replay hooks.
 
 The asynchronous host writes shared readline recall for framed prompts and
 slash commands through its ordered persistence worker. A command reply does

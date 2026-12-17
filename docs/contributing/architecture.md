@@ -84,6 +84,12 @@ exact command before a worker starts. Restoring the old binding does not revive
 that command. Neither submission feedback nor a worker receipt acknowledges peer
 messages or authorizes inference. Those effects require turn admission.
 
+Each preparation claim has its own 30-minute monotonic deadline. Expiry or
+actor shutdown retires logical authority, not the permit held by a physical
+read. After a shared audit joins, each waiting pane reserves capacity before
+claiming its trust read and transfers that slot to its own overlay. The actor
+waits for capacity alongside ingress, never inside a request handler.
+
 Warm transcript reads may reuse bounded decoded metadata and rows only after
 matching freshly read bytes. The typed tail cache is scoped to the conversation,
 replay epoch, and archive cut. A cache hit does not replace receipt, payload,

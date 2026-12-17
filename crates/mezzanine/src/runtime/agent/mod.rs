@@ -1372,6 +1372,27 @@ impl RuntimeAgentComponent {
         Some(claim)
     }
 
+    /// The actor can return a live service without a supervisor transition.
+    /// Its issued callbacks can no longer reach that service after ingress closes.
+    pub(in crate::runtime) fn cancel_issued_prompt_workers(&mut self) {
+        let owners = self
+            .agent_command_lifecycles
+            .iter()
+            .filter_map(|(pane, owner)| {
+                owner.prompt_claim.as_ref().map(|_| {
+                    (
+                        pane.clone(),
+                        owner.conversation_id.clone(),
+                        owner.command_id,
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        for (pane, conversation, generation) in owners {
+            self.cancel_matching_agent_command(&pane, &conversation, generation);
+        }
+    }
+
     /// Revokes in-flight decisions before the submitting client detaches.
     pub(crate) fn revoke_prompt_workers_for_client(&self, client: &mez_core::ids::ClientId) {
         for owner in self.agent_command_lifecycles.values() {

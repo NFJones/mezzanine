@@ -416,6 +416,32 @@ impl RuntimeSessionService {
         self.presentation.pending_deferred_agent_commands.remove(0);
     }
 
+    /// Close only prompt admission. Loop continuations retain independent custody.
+    pub(crate) fn retire_actor_prompt_preparations(&mut self) {
+        use crate::runtime::RuntimeAgentHistoryPreparationDispatch::*;
+        self.agent.cancel_issued_prompt_workers();
+        self.presentation
+            .pending_agent_prompt_history
+            .retain(|item| {
+                let (pane, conversation, generation) = match item {
+                    Prompt(dispatch) => (
+                        &dispatch.pane_id,
+                        &dispatch.conversation_id,
+                        dispatch.claim_generation,
+                    ),
+                    PromptOverlay(dispatch) => (
+                        &dispatch.pane_id,
+                        &dispatch.conversation_id,
+                        dispatch.claim_generation,
+                    ),
+                    LoopContinuation(_) => return true,
+                };
+                self.agent
+                    .cancel_matching_agent_command(pane, conversation, generation);
+                false
+            });
+    }
+
     /// Retires only this pane's cancelled, unissued prompt preparation. Issued
     /// work has already left the queue and retains its own capacity permit.
     pub(crate) fn retire_cancelled_prompt_preparations(&mut self, pane_id: &str) {

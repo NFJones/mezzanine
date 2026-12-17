@@ -593,6 +593,45 @@ async fn first_prompt_uses_worker_project_membership() {
     assert_eq!(workers.join().await.unwrap(), 2);
 }
 
+/// Closing ingress revokes the issued decision even when the caller retains
+/// the returned service. Physical capacity is not returned until the read ends.
+#[tokio::test(flavor = "current_thread")]
+async fn prompt_history_shutdown_revokes_claim_but_not_native_capacity() {
+    let mut service = crate::test_support::runtime::RuntimeServiceFixture::new().build();
+    let primary = service
+        .attach_primary("shutdown", true, Size::new(160, 24).unwrap(), 10)
+        .unwrap();
+    service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap();
+    let (handle, mut actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+    let held = (0..7)
+        .map(|_| actor.service.reserve_agent_source_preparation().unwrap())
+        .collect::<Vec<_>>();
+    let workers = actor.retain_history_workers_for_tests();
+    let (started, release) = workers.hold_next_native_prompt();
+    actor
+        .service
+        .execute_agent_shell_control_command(&primary, "close during history")
+        .unwrap();
+    actor.dispatch_pending_agent_prompt_history();
+    let client = async {
+        tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+        handle.shutdown().await.unwrap();
+    };
+    let ((), exit) = tokio::join!(client, Box::pin(actor.run()));
+    assert!(!exit.service.agent_command_is_active("%1"));
+    assert!(exit.service.reserve_agent_source_preparation().is_err());
+    release.send(()).unwrap();
+    assert_eq!(workers.join().await.unwrap(), 2);
+    assert!(exit.service.reserve_agent_source_preparation().is_ok());
+    assert!(exit.service.pending_agent_provider_tasks().is_empty());
+    drop(held);
+}
+
 /// Source replacement must prevent history adoption in either order. If the
 /// worker commits first, the actor must still refuse its undelivered receipt.
 #[tokio::test(flavor = "current_thread")]

@@ -487,13 +487,17 @@ async fn async_framed_prompt_adoption_scaling_observation() {
 #[tokio::test(flavor = "current_thread")]
 async fn async_framed_typed_prompt_adopts_cold_and_warm_history() {
     for rows in [32, 320] {
-        for warm in [false, true] {
+        for phase in [
+            TypedHistory::Cold,
+            TypedHistory::Warm,
+            TypedHistory::Extended,
+        ] {
             qualify_prompt_history_worker_with_archive(
                 true,
                 false,
                 HeldPromptChange::None,
                 rows,
-                Some(warm),
+                Some(phase),
             )
             .await;
         }
@@ -504,17 +508,27 @@ async fn qualify_prompt_history_worker(control: bool, snapshots: bool, change: H
     qualify_prompt_history_worker_with_archive(control, snapshots, change, 0, None).await;
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TypedHistory {
+    Cold,
+    Warm,
+    Extended,
+}
+
 async fn qualify_prompt_history_worker_with_archive(
     control: bool,
     snapshots: bool,
     change: HeldPromptChange,
     rows: u64,
-    typed_warm: Option<bool>,
+    phase: Option<TypedHistory>,
 ) {
     use crate::security::project::{ProjectTrustStore, TrustDecision};
     use crate::test_support::replay_epoch::{CONVERSATION, Fixture};
     use futures_util::FutureExt;
 
+    let typed_warm = phase.map(|p| p != TypedHistory::Cold);
+    let extended = phase == Some(TypedHistory::Extended);
+    let mut prefix_bytes = 0;
     let started = StdArc::new(tokio::sync::Notify::new());
     let release = StdArc::new(tokio::sync::Notify::new());
     let mut service = if change == HeldPromptChange::TrustAndContextFailure {
@@ -657,6 +671,26 @@ context_window_tokens = 128000
                 ..template.clone()
             }
         }));
+        // Prime the original store handle, then extend via a separate writer.
+        // The final authored occurrence must reach the provider, not just the parser.
+        let arrival = extended.then(|| {
+            use mez_agent::transcript::TranscriptContextRecord;
+            use mez_agent::{ContextBlock, ContextBlockRecord, TranscriptContextEvent};
+            let mut row = archive.pop().unwrap();
+            let block = ContextBlock::user_event("later prompt", "one new authored arrival");
+            let record = ContextBlockRecord::allocate(&block).unwrap();
+            let event = TranscriptContextEvent::user_event(
+                fixture.source.checkpoint().unwrap().next_event_sequence() + 9,
+                &block.label,
+                &block.content,
+            )
+            .unwrap();
+            row.content = TranscriptContextRecord::new(event, record, None)
+                .unwrap()
+                .to_transcript_content()
+                .unwrap();
+            row
+        });
         let batch = crate::storage::transcript::TranscriptAppendBatch::owned_rows(archive).unwrap();
         fixture
             .store
@@ -667,7 +701,22 @@ context_window_tokens = 128000
                 .conversation_replay_snapshot(&conversation, &[], |_| None)
                 .unwrap();
             assert!(snapshot.replay.is_some());
-            assert_eq!(snapshot.view.committed.len() as u64, rows);
+            assert_eq!(
+                snapshot.view.committed.len() as u64,
+                rows - u64::from(extended)
+            );
+            prefix_bytes =
+                std::fs::metadata(transcript_store.transcript_path(&conversation).unwrap())
+                    .unwrap()
+                    .len();
+        }
+        if let Some(row) = arrival {
+            let suffix =
+                crate::storage::transcript::TranscriptAppendBatch::owned_rows(vec![row]).unwrap();
+            fixture
+                .store
+                .commit_accounted_transcript_batch(&suffix, 92)
+                .unwrap();
         }
         std::fs::metadata(transcript_store.transcript_path(&conversation).unwrap())
             .unwrap()
@@ -1155,10 +1204,10 @@ context_window_tokens = 128000
         }
         if let Some((warm, probe)) = typed_warm.zip(decode_probe) {
             let (decoded_rows, decoded_bytes) = probe.await.unwrap();
-            assert_eq!(decoded_rows, if warm { 0 } else { rows });
-            assert_eq!(decoded_bytes, if warm { 0 } else { archive_bytes - rows });
+            assert_eq!(decoded_rows, if warm { u64::from(extended) } else { rows });
+            assert_eq!(decoded_bytes, archive_bytes - prefix_bytes - decoded_rows);
             eprintln!(
-                "FRAMED_TYPED_DECODE warm={warm} rows={rows} decoded_rows={decoded_rows} decoded_bytes={decoded_bytes}"
+                "FRAMED_TYPED_DECODE warm={warm} phase={phase:?} rows={rows} decoded_rows={decoded_rows} decoded_bytes={decoded_bytes}"
             );
         }
         if rows > 0 {
@@ -1182,6 +1231,14 @@ context_window_tokens = 128000
             assert_eq!(claim.turn.conversation_id, conversation);
             let context = claim.context.durable();
             assert!(context.execution_group_is_pending(&fixture.group));
+            assert_eq!(
+                context
+                    .blocks()
+                    .iter()
+                    .filter(|block| block.content == "one new authored arrival")
+                    .count(),
+                usize::from(extended)
+            );
             assert_eq!(
                 context
                     .blocks()

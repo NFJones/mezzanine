@@ -1038,8 +1038,9 @@ impl AsyncRuntimeSessionActor {
                             gate.started.notify_one();
                             gate.release.notified().await;
                         }
-                        let (outcome, receipt, worker_elapsed_ms) =
-                            match tokio::task::spawn_blocking(move || {
+                        let (outcome, receipt, worker_elapsed_ms) = match tokio::time::timeout_at(
+                            claim.deadline().into(),
+                            tokio::task::spawn_blocking(move || {
                                 let _permit = permit;
                                 let started = std::time::Instant::now();
                                 let outcome = work
@@ -1058,18 +1059,26 @@ impl AsyncRuntimeSessionActor {
                                 let elapsed = u64::try_from(started.elapsed().as_millis())
                                     .unwrap_or(u64::MAX);
                                 (outcome, receipt, Some(elapsed))
-                            })
-                            .await
-                            {
-                                Ok(completed) => completed,
-                                Err(error) => (
-                                    Err(crate::MezError::invalid_state(format!(
-                                        "prompt overlay worker failed: {error}"
-                                    ))),
-                                    None,
-                                    None,
-                                ),
-                            };
+                            }),
+                        )
+                        .await
+                        {
+                            Ok(Ok(completed)) => completed,
+                            Err(_) => (
+                                Err(crate::MezError::invalid_state(
+                                    "prompt overlay preparation expired",
+                                )),
+                                None,
+                                None,
+                            ),
+                            Ok(Err(error)) => (
+                                Err(crate::MezError::invalid_state(format!(
+                                    "prompt overlay worker failed: {error}"
+                                ))),
+                                None,
+                                None,
+                            ),
+                        };
                         dispatch.worker_receipt = receipt;
                         let _ = sender
                             .send(AsyncRuntimeRequestEnvelope::new(
@@ -1175,49 +1184,58 @@ impl AsyncRuntimeSessionActor {
                 // waiter or the logical prompt owner is cancelled.
                 let history_work = std::mem::take(&mut dispatch.history_work);
                 let permit = dispatch.permit.take();
-                let prepared = tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
-                    #[cfg(test)]
-                    if let Some(gate) = native_gate {
-                        gate.started.notify_one();
-                        let _ = gate.release.blocking_recv();
-                    }
-                    #[cfg(test)]
-                    let decode_before = decode_probe
-                        .as_ref()
-                        .map(|_| mez_transcript_store::transcript_decode_work());
-                    let started = std::time::Instant::now();
-                    let history =
-                        crate::runtime::execute_runtime_agent_prompt_history_work(history_work);
-                    let (history, context_inputs) = match history {
-                        Ok(history) => match context_work.execute() {
-                            Ok(inputs) => (Ok(history), Some(inputs)),
+                let prepared = tokio::time::timeout_at(
+                    claim.deadline().into(),
+                    tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        #[cfg(test)]
+                        if let Some(gate) = native_gate {
+                            gate.started.notify_one();
+                            let _ = gate.release.blocking_recv();
+                        }
+                        #[cfg(test)]
+                        let decode_before = decode_probe
+                            .as_ref()
+                            .map(|_| mez_transcript_store::transcript_decode_work());
+                        let started = std::time::Instant::now();
+                        let history =
+                            crate::runtime::execute_runtime_agent_prompt_history_work(history_work);
+                        let (history, context_inputs) = match history {
+                            Ok(history) => match context_work.execute() {
+                                Ok(inputs) => (Ok(history), Some(inputs)),
+                                Err(error) => (Err(error), None),
+                            },
                             Err(error) => (Err(error), None),
-                        },
-                        Err(error) => (Err(error), None),
-                    };
-                    // Trust contraction is independent of a successful history
-                    // or context read. A refusal can carry policy evidence.
-                    let policy = policy_work.observe();
-                    let receipt = claim.commit(history.is_ok() && policy.admits_prompt());
-                    let elapsed_ms =
-                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                    #[cfg(test)]
-                    if let Some((probe, (rows, bytes))) = decode_probe.zip(decode_before) {
-                        let after = mez_transcript_store::transcript_decode_work();
-                        let _ = probe.send((after.0 - rows, after.1 - bytes));
-                    }
-                    (history, policy, context_inputs, receipt, elapsed_ms)
-                })
+                        };
+                        // Trust contraction is independent of a successful history
+                        // or context read. A refusal can carry policy evidence.
+                        let policy = policy_work.observe();
+                        let receipt = claim.commit(history.is_ok() && policy.admits_prompt());
+                        let elapsed_ms =
+                            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        #[cfg(test)]
+                        if let Some((probe, (rows, bytes))) = decode_probe.zip(decode_before) {
+                            let after = mez_transcript_store::transcript_decode_work();
+                            let _ = probe.send((after.0 - rows, after.1 - bytes));
+                        }
+                        (history, policy, context_inputs, receipt, elapsed_ms)
+                    }),
+                )
                 .await;
                 let (history, worker_elapsed_ms) = match prepared {
-                    Ok((history, policy, context_inputs, receipt, elapsed_ms)) => {
+                    Ok(Ok((history, policy, context_inputs, receipt, elapsed_ms))) => {
                         dispatch.policy_observation = Some(Box::new(policy));
                         dispatch.context_inputs = context_inputs;
                         dispatch.worker_receipt = receipt;
                         (history, Some(elapsed_ms))
                     }
-                    Err(error) => (
+                    Err(_) => (
+                        Err(crate::MezError::invalid_state(
+                            "prompt history preparation expired",
+                        )),
+                        None,
+                    ),
+                    Ok(Err(error)) => (
                         Err(crate::error::MezError::invalid_state(format!(
                             "prompt history worker failed: {error}"
                         ))),

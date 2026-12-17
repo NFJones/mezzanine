@@ -14875,6 +14875,10 @@ unissued effects. An in-process change to the frozen replay binding captured by
 a queued overlay MUST retire that submission, even if the old binding is
 restored before dispatch. The policy reads are not a filesystem lease: an
 external edit after the last observation for a check may escape that check.
+Each issued overlay or history claim expires after 30 minutes of monotonic
+time. Neither worker commit nor receipt consumption may use an expired claim.
+Actor shutdown MUST retire outstanding prompt admission without releasing a
+physical read's slot early. These limits do not start the provider turn clock.
 Accepted prompt-history and checked-bookkeeping completions MUST preserve
 service-owned deferred sources through fitting transfer, not a destructive
 strict drain. Only dispatch sources becoming ready across that serialized
@@ -16391,6 +16395,9 @@ The baseline command capabilities are:
   authorized decision publication, including acceptance and physical join of
   its audit append when auditing is enabled. A policy that permits operation
   without audit does not require an audit receipt.
+  When a joined audit covers multiple panes, each pane MUST retain its own
+  hold until capacity is available. A released slot alone MUST wake a waiting
+  actor; saturation is neither audit failure nor authority to repeat the audit.
   Human Pause MUST inhibit retained steering admission before submit hooks.
   An explicit Resume by the original submitting client MAY offer that idle
   pane's original conversation and compaction batch to checked admission;

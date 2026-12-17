@@ -737,11 +737,26 @@ impl Drop for RuntimeAgentCommandLifecycle {
 
 /// A worker decision is single-use and shares its state with the exact actor
 /// lifecycle that can revoke it. No filesystem or actor data is behind it.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(crate) struct RuntimePromptWorkerClaim {
     state: std::sync::Arc<std::sync::atomic::AtomicU8>,
     policy: RuntimePromptWorkerEpoch,
     history: Option<RuntimePromptWorkerEpoch>,
+    deadline: std::time::Instant,
+}
+
+impl Default for RuntimePromptWorkerClaim {
+    fn default() -> Self {
+        Self {
+            state: Default::default(),
+            policy: Default::default(),
+            history: None,
+            // A preparation is not a provider turn. Use the standard finite
+            // allowance without starting or extending the provider's clock.
+            deadline: std::time::Instant::now()
+                + std::time::Duration::from_millis(mez_agent::DEFAULT_AGENT_TURN_TIMEOUT_MS),
+        }
+    }
 }
 
 /// Shared ordering point for a captured policy image. The live owner retires
@@ -808,6 +823,10 @@ impl RuntimePromptWorkerClaim {
         }
     }
 
+    pub(crate) fn deadline(&self) -> std::time::Instant {
+        self.deadline
+    }
+
     pub(crate) fn commit(self, admitted: bool) -> Option<RuntimePromptWorkerReceipt> {
         self.advance_current(Self::PENDING, Self::COMMITTED)
             .then_some(RuntimePromptWorkerReceipt {
@@ -824,9 +843,10 @@ impl RuntimePromptWorkerClaim {
     // Commit and consumption take both locks in policy/history order.
     // No actor mutation or filesystem work runs inside this critical section.
     fn advance_current(&self, from: u8, to: u8) -> bool {
+        let advance = || std::time::Instant::now() < self.deadline && self.transition(from, to);
         self.policy.while_current(|| match &self.history {
-            Some(history) => history.while_current(|| self.transition(from, to)),
-            None => self.transition(from, to),
+            Some(history) => history.while_current(advance),
+            None => advance(),
         })
     }
 
@@ -848,6 +868,19 @@ impl RuntimePromptWorkerClaim {
 #[cfg(test)]
 mod prompt_worker_claim_tests {
     use super::*;
+
+    #[test]
+    fn prompt_worker_expiry_fences_commit_and_unconsumed_receipts() {
+        let mut claim = RuntimePromptWorkerClaim::default();
+        let receipt = claim.clone().commit(true).unwrap();
+        claim.deadline = std::time::Instant::now();
+        assert!(!claim.consume(&receipt));
+        let expired = RuntimePromptWorkerClaim {
+            deadline: std::time::Instant::now(),
+            ..Default::default()
+        };
+        assert!(expired.commit(true).is_none());
+    }
 
     #[test]
     fn prompt_worker_receipt_is_exact_and_consumed_once() {
