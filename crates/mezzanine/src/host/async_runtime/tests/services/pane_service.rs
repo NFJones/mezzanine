@@ -1639,8 +1639,13 @@ async fn async_fish_dirty_draft_no_prompt_exit_discards_draft_and_restores_respo
         )
     };
 
+    // Keep the actor and both drivers out of the combined debug test frame.
+    // Poll them together on the same thread and within the original deadline.
+    let client = Box::pin(client);
+    let pane_worker = Box::pin(pane_worker);
+    let actor = Box::pin(actor.run());
     let joined = tokio::time::timeout(Duration::from_secs(45), async {
-        tokio::join!(client, pane_worker, actor.run())
+        tokio::join!(client, pane_worker, actor)
     })
     .await;
     let (observed, mut actor_exit) = match joined {
@@ -2007,10 +2012,13 @@ async fn async_zsh_dirty_draft_no_prompt_exit_discards_draft_and_restores_respon
         client_handle.shutdown().await.unwrap()
     };
 
+    // As in the Fish case, keep all three futures off the debug test stack.
+    let client = Box::pin(client);
+    let pane_worker = Box::pin(pane_worker);
+    let actor = Box::pin(actor.run());
     let (lifecycle, supervisor, mut actor_exit) =
         tokio::time::timeout(Duration::from_secs(60), async {
-            let (client, worker, actor) = tokio::join!(client, pane_worker, actor.run());
-            (client, worker, actor)
+            tokio::join!(client, pane_worker, actor)
         })
         .await
         .expect("dirty Zsh no-prompt exit should not hang");
