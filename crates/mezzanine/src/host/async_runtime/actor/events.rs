@@ -1949,6 +1949,13 @@ impl AsyncRuntimeSessionActor {
             if result.as_ref().is_ok_and(|transition| transition.applied)
                 && std::mem::take(&mut self.side_effect_routes.overflow_joined_hook_for_test)
             {
+                if let Some(effect) = self
+                    .side_effect_routes
+                    .joined_hook_transcript_for_test
+                    .take()
+                {
+                    self.queue_runtime_side_effects(vec![effect])?;
+                }
                 let excess = (0..=self.available_committed_side_effect_capacity())
                     .map(|i| RuntimeSideEffect::ScheduleTimer {
                         key: RuntimeTimerKey::new(

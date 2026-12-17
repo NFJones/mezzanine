@@ -1554,6 +1554,8 @@ async fn required_hook_waits_for_exact_physical_join() {
     #[derive(Clone, Copy, PartialEq)]
     enum Boundary {
         Joined,
+        DuplicateAtJoin,
+        LateReceiptFailure,
         ReconciliationFailure,
         ConcurrentCleanupFailure,
         SyncFailure,
@@ -1564,6 +1566,8 @@ async fn required_hook_waits_for_exact_physical_join() {
     use Boundary::*;
     for boundary in [
         Joined,
+        DuplicateAtJoin,
+        LateReceiptFailure,
         ReconciliationFailure,
         ConcurrentCleanupFailure,
         SyncFailure,
@@ -1592,8 +1596,38 @@ async fn required_hook_waits_for_exact_physical_join() {
         let (handle, mut actor) = AsyncRuntimeActorFixture::from_service(service)
             .build()
             .unwrap();
-        actor.side_effect_routes.overflow_joined_hook_for_test =
-            matches!(boundary, ReconciliationFailure | ConcurrentCleanupFailure);
+        actor.side_effect_routes.overflow_joined_hook_for_test = matches!(
+            boundary,
+            ReconciliationFailure | ConcurrentCleanupFailure | DuplicateAtJoin | LateReceiptFailure
+        );
+        let (selected, selected_rx) = tokio::sync::oneshot::channel();
+        let (resume, resume_rx) = tokio::sync::oneshot::channel();
+        if boundary == DuplicateAtJoin {
+            actor.side_effect_routes.hold_duplicate_for_test = Some((selected, resume_rx));
+        }
+        let (release, predecessor) = tokio::sync::oneshot::channel();
+        if boundary == LateReceiptFailure {
+            use crate::storage::transcript::TranscriptAppendBatch;
+            use mez_agent::transcript::{TranscriptEntry, TranscriptRole};
+            // Force a real admission refusal only after shutdown closes ingress.
+            actor.transcript_receipt_predecessor = Some(predecessor);
+            actor.side_effect_routes.joined_hook_transcript_for_test =
+                Some(RuntimeSideEffect::PersistTranscriptEntries {
+                    store: AgentTranscriptStore::new(root.clone()),
+                    path: root.join("wrong-target"),
+                    batch: TranscriptAppendBatch::owned_rows(vec![TranscriptEntry {
+                        conversation_id: "conversation-hook".into(),
+                        sequence: 1,
+                        created_at_unix_seconds: 1,
+                        role: TranscriptRole::User,
+                        turn_id: "turn-1".into(),
+                        agent_id: "agent-%1".into(),
+                        pane_id: "%1".into(),
+                        content: "hook receipt".into(),
+                    }])
+                    .unwrap(),
+                });
+        }
         if boundary == ConcurrentCleanupFailure {
             actor.message_state.shutdown_storage_error =
                 Some(crate::MezError::conflict("fixture storage failure"));
@@ -1656,8 +1690,49 @@ async fn required_hook_waits_for_exact_physical_join() {
             work.run_before_join_for_tests().await;
             let bytes = std::fs::read(&audit).unwrap();
             assert!(!physical.worker_joined());
+            if boundary == DuplicateAtJoin {
+                // Hold an already selected duplicate between the loop poll and
+                // event application. No caller remains to collect its reply.
+                use crate::host::async_runtime::{
+                    AsyncRuntimeRequest, AsyncRuntimeRequestEnvelope,
+                };
+                let mut batch = RuntimeEventBatch::new();
+                batch.push(RuntimeEvent::Hook(event.clone()));
+                let (reply, ignored) = tokio::sync::oneshot::channel();
+                drop(ignored);
+                handle
+                    .sender
+                    .send(AsyncRuntimeRequestEnvelope::new(
+                        AsyncRuntimeRequest::SubmitRuntimeEvents {
+                            batch,
+                            release_reader_on_history_fence: false,
+                            reply,
+                        },
+                    ))
+                    .await
+                    .unwrap();
+                selected_rx.await.unwrap();
+                work.execute_owned().await.unwrap();
+                observation.finish();
+                resume.send(()).unwrap();
+                let error = handle.shutdown().await.unwrap_err();
+                assert!(error.message().contains("consumed=1"), "{error:?}");
+                assert!(receipt.is_adopted());
+                assert_eq!(std::fs::read(&audit).unwrap(), bytes);
+                return event;
+            }
             if matches!(boundary, ShutdownEntered | ShutdownFailed) {
-                handle.shutdown().await.unwrap();
+                let result = handle.shutdown().await;
+                if fail_sync {
+                    assert!(
+                        result
+                            .unwrap_err()
+                            .message()
+                            .contains("directory sync failure")
+                    );
+                } else {
+                    result.unwrap();
+                }
                 assert!(physical.worker_joined());
                 assert!(!receipt.is_adopted());
                 assert_eq!(
@@ -1694,6 +1769,13 @@ async fn required_hook_waits_for_exact_physical_join() {
                 assert_eq!(std::fs::read(&audit).unwrap(), bytes);
                 return event;
             }
+            if boundary == LateReceiptFailure {
+                assert!(handle.offer_program_hook().await.unwrap().is_none());
+                let error = handle.shutdown().await.unwrap_err();
+                release.send(()).unwrap();
+                assert!(error.message().contains("consumed=1"), "{error:?}");
+                return event;
+            }
             if boundary == ReconciliationFailure {
                 let error = handle.offer_program_hook().await.unwrap_err();
                 assert!(error.message().contains("consumed=1"), "{error:?}");
@@ -1704,7 +1786,17 @@ async fn required_hook_waits_for_exact_physical_join() {
                 assert_eq!(std::fs::read(&audit).unwrap(), bytes);
                 return event;
             }
-            handle.shutdown().await.unwrap();
+            let result = handle.shutdown().await;
+            if fail_sync {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .message()
+                        .contains("directory sync failure")
+                );
+            } else {
+                result.unwrap();
+            }
             event
         };
         let (event, mut exit) = tokio::time::timeout(Duration::from_secs(10), async {
@@ -1712,6 +1804,23 @@ async fn required_hook_waits_for_exact_physical_join() {
         })
         .await
         .unwrap();
+        if boundary == LateReceiptFailure {
+            let error = exit.shutdown_result.as_ref().unwrap().as_ref().unwrap_err();
+            assert!(error.message().contains("consumed=1"), "{error:?}");
+            assert!(
+                error
+                    .message()
+                    .contains("ordinary transcript receipt target changed"),
+                "{error:?}"
+            );
+        }
+        if fail_sync {
+            let error = exit.shutdown_result.as_ref().unwrap().as_ref().unwrap_err();
+            assert!(
+                error.message().contains("directory sync failure"),
+                "{error:?}"
+            );
+        }
         if boundary == ConcurrentCleanupFailure {
             let error = exit.shutdown_result.unwrap().unwrap_err();
             assert!(error.message().contains("fixture storage failure"));
@@ -1727,7 +1836,11 @@ async fn required_hook_waits_for_exact_physical_join() {
             exit.service.refused_program_hook_for_test(),
             (!matches!(
                 boundary,
-                Joined | ReconciliationFailure | ConcurrentCleanupFailure
+                Joined
+                    | ReconciliationFailure
+                    | ConcurrentCleanupFailure
+                    | DuplicateAtJoin
+                    | LateReceiptFailure
             ))
             .then_some(&event)
         );

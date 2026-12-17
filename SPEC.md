@@ -23478,6 +23478,9 @@ append succeeds and its worker has been joined. A failed write or revoked
 generation MUST leave the original result fenced. Shutdown MUST distinguish
 proven nonissuance from unproven retirement, join any started completion
 write, and prevent an unstarted write from being issued after retirement.
+Only the actor's joined dispatch may adopt that pending result. Shutdown
+MUST report physical write or join failures and preserve reconciliation
+errors alongside any later transcript admission failure, even after ingress closes.
 
 Hook identifiers MUST be nonempty and contain at most 256 UTF-8 bytes.
 Async hook failure diagnostics MUST respect the event payload limit without

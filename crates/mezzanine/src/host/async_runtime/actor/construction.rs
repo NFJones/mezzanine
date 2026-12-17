@@ -679,7 +679,10 @@ impl AsyncRuntimeSessionActor {
                 {
                     let _ = self.apply_runtime_hook_event(retirement);
                 }
-                self.service.retire_hook_audit().await;
+                if let Err(error) = self.service.retire_hook_audit().await {
+                    self.side_effect_routes
+                        .record_hook_retirement_failure(error);
+                }
                 // The shutdown reply must not outrun the original worker.
                 // Retirement does not need a persistence ingress callback.
                 if self.audit_restore.is_some() {
@@ -744,6 +747,10 @@ impl AsyncRuntimeSessionActor {
             )
         });
         for (stage, error) in [
+            (
+                "hook transcript receipt",
+                self.side_effect_routes.take_hook_receipt_failure(),
+            ),
             (
                 "transcript receipt join",
                 self.transcript_receipt_join_error.take(),

@@ -39,6 +39,9 @@ pub(super) struct PendingHookAudit {
     event: AsyncHookEvent,
     physical: AuditAppendReceipt,
     authority: Arc<AtomicBool>,
+    /// Set only when the serial actor selects its own next envelope. A worker
+    /// join racing an already selected duplicate cannot authorize that caller.
+    dispatching: bool,
     failure: Option<crate::MezError>,
 }
 
@@ -89,6 +92,13 @@ impl RuntimeSessionService {
         pending.failure.is_none().then(|| pending.physical.clone())
     }
 
+    pub(crate) fn dispatching_joined_hook(&mut self) -> bool {
+        self.integration
+            .pending_hook_audit()
+            .as_ref()
+            .is_some_and(|pending| pending.dispatching)
+    }
+
     /// Re-enter event reconciliation with the original outcome only. Physical
     /// failure and a revoked generation are both terminal, not append retries.
     pub(crate) fn poll_hook_audit(&mut self) -> Option<AsyncHookEvent> {
@@ -99,6 +109,7 @@ impl RuntimeSessionService {
         let pending = self.integration.pending_hook_audit().as_mut()?;
         let error = match physical.status() {
             AuditAppendStatus::Accepted if pending.authority.load(Ordering::SeqCst) => {
+                pending.dispatching = true;
                 return Some(pending.event.clone());
             }
             AuditAppendStatus::Accepted => {
@@ -114,20 +125,17 @@ impl RuntimeSessionService {
 
     /// Never release a continuation from shutdown. Revoke a queued write or
     /// join the original handle, keeping any first physical failure intact.
-    pub(crate) async fn retire_hook_audit(&mut self) {
-        if let Some(pending) = self.integration.pending_hook_audit()
-            && pending.failure.is_none()
-        {
-            let retirement = pending.physical.retire_hook_append().await;
-            pending.failure = Some(match pending.physical.status() {
-                AuditAppendStatus::ReturnedFailure(error) | AuditAppendStatus::Failed(error) => {
-                    error
-                }
-                _ => retirement.err().unwrap_or_else(|| {
-                    crate::MezError::conflict("runtime stopped before hook adoption")
-                }),
-            });
-        }
+    pub(crate) async fn retire_hook_audit(&mut self) -> Result<()> {
+        let Some(pending) = self.integration.pending_hook_audit() else {
+            return Ok(());
+        };
+        let retirement = pending.physical.retire_hook_append().await;
+        pending.failure.get_or_insert_with(|| {
+            retirement.as_ref().err().cloned().unwrap_or_else(|| {
+                crate::MezError::conflict("runtime stopped before hook adoption")
+            })
+        });
+        retirement
     }
 
     /// Applies one hook-worker completion through the transport-neutral transition contract.
@@ -135,8 +143,8 @@ impl RuntimeSessionService {
         &mut self,
         event: AsyncHookEvent,
     ) -> Result<RuntimeTransition> {
-        let already_audited = if self.integration.pending_hook_audit().is_some() {
-            if self.poll_hook_audit().as_ref() != Some(&event) {
+        let already_audited = if let Some(pending) = self.integration.pending_hook_audit() {
+            if !pending.dispatching || pending.event != event {
                 return Ok(RuntimeTransition::default());
             }
             self.integration.pending_hook_audit().take();
@@ -197,6 +205,7 @@ impl RuntimeSessionService {
                                     },
                                     physical,
                                     authority,
+                                    dispatching: false,
                                     failure: None,
                                 }));
                             return Ok(RuntimeTransition::default());

@@ -317,8 +317,17 @@ pub(crate) struct RuntimeSideEffectRouter {
     /// Adoption can retire the claim before reconciliation and any transcript
     /// admission have replied. Keep the serial slot fenced through that reply.
     hook_reconciliation: Option<crate::Result<tokio::sync::oneshot::Receiver<HookReply>>>,
+    hook_application_error: Option<crate::MezError>,
+    hook_receipt_failure: Option<Arc<OnceLock<crate::MezError>>>,
     #[cfg(test)]
     pub(in crate::host::async_runtime) overflow_joined_hook_for_test: bool,
+    #[cfg(test)]
+    pub(in crate::host::async_runtime) joined_hook_transcript_for_test: Option<RuntimeSideEffect>,
+    #[cfg(test)]
+    pub(in crate::host::async_runtime) hold_duplicate_for_test: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
     render_order: VecDeque<crate::host::async_runtime::ClientId>,
     renders: HashMap<crate::host::async_runtime::ClientId, RenderInvalidationReason>,
     flush_order: VecDeque<crate::host::async_runtime::ClientId>,
@@ -1475,6 +1484,47 @@ impl RuntimeSideEffectRouter {
         reply
     }
 
+    /// Physical retirement and joined application are mutually exclusive:
+    /// the latter takes the pending audit before applying the continuation.
+    pub(super) fn record_hook_retirement_failure(&mut self, error: crate::MezError) {
+        debug_assert!(self.hook_reconciliation.is_none());
+        self.hook_reconciliation = Some(Err(error));
+    }
+
+    pub(super) fn retain_hook_application(
+        &mut self,
+        result: &HookReply,
+    ) -> Arc<OnceLock<crate::MezError>> {
+        self.hook_application_error = result.as_ref().err().cloned();
+        let failure = Arc::new(OnceLock::new());
+        self.hook_receipt_failure = Some(failure.clone());
+        failure
+    }
+
+    /// Leave an empty slot in place until the original workers have joined.
+    pub(super) fn take_hook_receipt_failure(&mut self) -> Option<crate::MezError> {
+        let error = self.hook_receipt_failure.as_ref()?.get()?.clone();
+        self.hook_receipt_failure = None;
+        Some(error)
+    }
+
+    pub(super) fn finish_hook_reconciliation(&mut self) -> crate::Result<()> {
+        let result = match self.hook_reconciliation_ready() {
+            Ok(true) => return Ok(()),
+            Ok(false) => self.hook_application_error.clone().unwrap_or_else(|| {
+                crate::MezError::invalid_state("runtime stopped before hook reconciliation settled")
+            }),
+            Err(error) => error,
+        };
+        if let Some(error) = self.take_hook_receipt_failure() {
+            let mut errors = crate::error::TeardownErrors::default();
+            errors.record("hook reconciliation", result);
+            errors.record("hook transcript receipt", error);
+            return errors.finish();
+        }
+        Err(result)
+    }
+
     /// A deferred receipt reply cannot block the actor that must deliver it.
     /// Propagate a consumed failure to the supervised worker on its next poll
     /// and retain it for shutdown even if that poll is cancelled.
@@ -1486,13 +1536,19 @@ impl RuntimeSideEffectRouter {
         let error = match pending.as_mut().map_err(|error| error.clone())?.try_recv() {
             Ok(Ok(_)) => {
                 self.hook_reconciliation = None;
+                self.hook_receipt_failure = None;
+                self.hook_application_error = None;
                 return Ok(true);
             }
-            Ok(Err(error)) => error,
-            Err(TryRecvError::Empty) => return Ok(false),
-            Err(TryRecvError::Closed) => {
-                crate::MezError::invalid_state("hook reconciliation reply lost")
+            Ok(Err(error)) => {
+                // A delivered reply already includes any admission failure.
+                self.hook_receipt_failure = None;
+                error
             }
+            Err(TryRecvError::Empty) => return Ok(false),
+            Err(TryRecvError::Closed) => self.hook_application_error.clone().unwrap_or_else(|| {
+                crate::MezError::invalid_state("hook reconciliation reply lost")
+            }),
         };
         *pending = Err(error.clone());
         Err(error)

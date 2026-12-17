@@ -87,7 +87,9 @@ that its child stopped, and an uncertain audit write is never retried blindly.
 When a hook completion requires a deferred audit record, a visible line alone
 does not release the continuation. The original write must succeed and its
 worker must be joined. Shutdown waits for a started write without retrying it
-or starting a queued write out of order.
+or starting a queued write out of order. A duplicate callback cannot release
+the result. Shutdown reports failed writes and retains the original hook
+error even if transcript admission fails after the shutdown reply.
 
 Native patches with an audit record obligation have an additional settlement
 gate: producer transfer requires physical acceptance of the original record

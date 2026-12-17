@@ -1593,13 +1593,7 @@ impl AsyncRuntimeSessionActor {
         let result = storage_error.map_or(result, Err);
         // No more ingress can deliver a deferred hook reconciliation reply.
         // Observe it even on failed cleanup: the worker may never poll again.
-        let hook = match self.side_effect_routes.hook_reconciliation_ready() {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(MezError::invalid_state(
-                "runtime stopped before hook reconciliation settled",
-            )),
-            Err(error) => Err(error),
-        };
+        let hook = self.side_effect_routes.finish_hook_reconciliation();
         let result = match (result, hook) {
             (Err(primary), Err(secondary)) => {
                 let mut errors = crate::error::TeardownErrors::default();

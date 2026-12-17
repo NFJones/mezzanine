@@ -85,8 +85,45 @@ pub(in crate::host::async_runtime) enum TranscriptReceiptReply {
         oneshot::Sender<Result<RuntimeEventIngressReport>>,
         crate::error::MezError,
     ),
+    /// The actor keeps any application error independently of this reply.
+    /// A worker records failure before ingress, never success or authority.
+    HookEvent(
+        oneshot::Sender<Result<RuntimeEventIngressReport>>,
+        Result<RuntimeEventIngressReport>,
+        std::sync::Arc<std::sync::OnceLock<crate::MezError>>,
+    ),
     /// Number of accepted direct side effects.
     SideEffects(oneshot::Sender<Result<usize>>, usize),
+}
+
+impl TranscriptReceiptReply {
+    /// Group membership binds this observation to the same producer even
+    /// when a follower is dispatched much later than its predecessor.
+    pub(in crate::host::async_runtime) fn observe_hook_failure(
+        &self,
+        results: &[(u64, Result<TranscriptReceiptAcceptance>)],
+    ) {
+        let Some(error) = results.iter().find_map(|(_, result)| result.as_ref().err()) else {
+            return;
+        };
+        let record = |reply: &Self| {
+            if let Self::HookEvent(_, _, failure) = reply {
+                let _ = failure.set(error.clone());
+            }
+        };
+        if let Self::Group(group) = self {
+            if let Some(reply) = group
+                .lock()
+                .expect("actor-owned receipt reply group")
+                .reply
+                .as_ref()
+            {
+                record(reply);
+            }
+        } else {
+            record(self);
+        }
+    }
 }
 
 impl std::fmt::Debug for TranscriptReceiptReply {

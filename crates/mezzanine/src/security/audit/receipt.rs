@@ -169,12 +169,16 @@ impl AuditAppendReceipt {
         if matches!(*state, WorkerState::Unstarted) {
             let error = MezError::conflict("hook audit stopped before writing");
             self.fail_unstarted(error.clone());
-            *state = WorkerState::Joined(Err(error.clone()));
-            return Err(error);
+            *state = WorkerState::Joined(Err(error));
+            return Ok(());
         }
-        AuditAppendWork::join_worker(self, &mut state, None)
-            .await
-            .map(|_| ())
+        match AuditAppendWork::join_worker(self, &mut state, None).await? {
+            (AuditAppendStatus::Accepted, _) => Ok(()),
+            (AuditAppendStatus::ReturnedFailure(error) | AuditAppendStatus::Failed(error), _) => {
+                Err(error)
+            }
+            _ => Err(MezError::invalid_state("hook audit append is unproven")),
+        }
     }
 
     /// The actor is the only waiter; a stored permit covers notification

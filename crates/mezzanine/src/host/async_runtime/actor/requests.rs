@@ -756,7 +756,8 @@ impl AsyncRuntimeSessionActor {
         let results = receipts
             .into_iter()
             .map(|(id, _)| (id, Err(MezError::transcript_receipt_capacity_unavailable())))
-            .collect();
+            .collect::<Vec<_>>();
+        reply.observe_hook_failure(&results);
         let sender = self.sender.clone();
         self.spawn_transcript_receipt_worker(async move {
             let _ = sender
@@ -853,7 +854,8 @@ impl AsyncRuntimeSessionActor {
                             )),
                         )
                     })
-                    .collect();
+                    .collect::<Vec<_>>();
+                reply.observe_hook_failure(&results);
                 let _ = sender
                     .send(AsyncRuntimeRequestEnvelope::new(
                         AsyncRuntimeRequest::CompleteTranscriptReceipts {
@@ -970,6 +972,7 @@ impl AsyncRuntimeSessionActor {
                 u64::try_from(submitted.elapsed().as_millis()).unwrap_or(u64::MAX),
             ));
             finished.send_replace(true);
+            reply.observe_hook_failure(&results);
             let _ = sender
                 .send(AsyncRuntimeRequestEnvelope::new(
                     AsyncRuntimeRequest::CompleteTranscriptReceipts {
@@ -5394,6 +5397,15 @@ impl AsyncRuntimeSessionActor {
             } => {
                 let previous_lifecycle_state = self.service.lifecycle_state();
                 let previous_id = self.side_effect_routes.next_transcript_claim_id();
+                #[cfg(test)]
+                if self.service.hook_audit_receipt().is_some()
+                    && let Some((selected, resume)) =
+                        self.side_effect_routes.hold_duplicate_for_test.take()
+                {
+                    selected.send(()).unwrap();
+                    resume.await.unwrap();
+                }
+                let joined_hook = self.service.dispatching_joined_hook();
                 let result = Box::pin(self.apply_runtime_event_batch(batch)).await;
                 let should_notify = result.as_ref().is_ok_and(|report| report.applied > 0);
                 if should_notify {
@@ -5409,7 +5421,17 @@ impl AsyncRuntimeSessionActor {
                     self.notify_event_delivery();
                 }
                 self.notify_lifecycle_state_if_changed(previous_lifecycle_state);
-                if let Ok(report) = result {
+                if joined_hook {
+                    let failure = self.side_effect_routes.retain_hook_application(&result);
+                    if let Some(TranscriptReceiptReply::HookEvent(reply, result, _)) = self
+                        .start_transcript_receipt_admission(
+                            previous_id,
+                            TranscriptReceiptReply::HookEvent(reply, result, failure),
+                        )
+                    {
+                        let _ = reply.send(result);
+                    }
+                } else if let Ok(report) = result {
                     if let Some(TranscriptReceiptReply::Event(reply, report)) = self
                         .start_transcript_receipt_admission_with_reply(
                             previous_id,
@@ -5720,6 +5742,19 @@ impl AsyncRuntimeSessionActor {
                     }
                     TranscriptReceiptReply::EventError(sender, error) => {
                         let _ = sender.send(Err(error));
+                    }
+                    TranscriptReceiptReply::HookEvent(sender, result, _) => {
+                        let result = match (result, failure) {
+                            (Err(primary), Some(error)) => {
+                                let mut errors = crate::error::TeardownErrors::default();
+                                errors.record("hook reconciliation", primary);
+                                errors.record("hook transcript receipt", error);
+                                Err(errors.finish().unwrap_err())
+                            }
+                            (Ok(_), Some(error)) => Err(error),
+                            (result, None) => result,
+                        };
+                        let _ = sender.send(result);
                     }
                     TranscriptReceiptReply::SideEffects(sender, queued) => {
                         let _ = sender.send(failure.map_or(Ok(queued), Err));
