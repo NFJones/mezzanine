@@ -1428,10 +1428,15 @@ async fn async_attached_terminal_loop_clears_agent_prompt_on_submit() {
 
     let ((), exit) = tokio::join!(client, actor.run());
 
+    // Shutdown must retire admission before the blocked overlay can finish.
+    assert_eq!(
+        exit.service.agent_command_lifecycle_phase_for_tests("%1"),
+        Some(crate::runtime::RuntimeAgentCommandLifecyclePhase::Cancelled)
+    );
     overlay_release.notify_one();
     assert_eq!(workers.join().await.unwrap(), 1);
     assert!(exit.service.pending_agent_provider_tasks().is_empty());
-    assert!(exit.service.agent_command_is_active("%1"));
+    assert!(!exit.service.agent_command_is_active("%1"));
     let pane_text = exit
         .service
         .pane_screen("%1")
