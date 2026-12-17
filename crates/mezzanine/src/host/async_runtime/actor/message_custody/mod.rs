@@ -1589,6 +1589,16 @@ impl AsyncRuntimeSessionActor {
             .map(|()| self.service.lifecycle_state());
         let _ = self.service.clear_runtime_mcp_transports();
         let result = storage_error.map_or(result, Err);
+        // No more ingress can deliver a deferred hook reconciliation reply.
+        let result = result.and_then(|state| {
+            if self.side_effect_routes.hook_reconciliation_ready()? {
+                Ok(state)
+            } else {
+                Err(MezError::invalid_state(
+                    "runtime stopped before hook reconciliation settled",
+                ))
+            }
+        });
         self.message_state.shutdown_result = Some(result.clone());
         result
     }

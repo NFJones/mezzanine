@@ -1554,6 +1554,7 @@ async fn required_hook_waits_for_exact_physical_join() {
     #[derive(Clone, Copy, PartialEq)]
     enum Boundary {
         Joined,
+        ReconciliationFailure,
         SyncFailure,
         ShutdownQueued,
         ShutdownEntered,
@@ -1562,6 +1563,7 @@ async fn required_hook_waits_for_exact_physical_join() {
     use Boundary::*;
     for boundary in [
         Joined,
+        ReconciliationFailure,
         SyncFailure,
         ShutdownQueued,
         ShutdownEntered,
@@ -1585,9 +1587,10 @@ async fn required_hook_waits_for_exact_physical_join() {
             .attach_primary("joined-hook", true, Size::new(80, 24).unwrap(), 120)
             .unwrap();
         let offers = service.drain_program_hook_transition().side_effects;
-        let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
+        let (handle, mut actor) = AsyncRuntimeActorFixture::from_service(service)
             .build()
             .unwrap();
+        actor.side_effect_routes.overflow_joined_hook_for_test = boundary == ReconciliationFailure;
         let client = async {
             assert_eq!(handle.queue_runtime_side_effects(offers).await.unwrap(), 1);
             let (observer, observed) = tokio::sync::oneshot::channel();
@@ -1671,6 +1674,16 @@ async fn required_hook_waits_for_exact_physical_join() {
                 assert_eq!(receipt.is_adopted(), joined && !fail_sync);
             }
             assert_eq!(std::fs::read(&audit).unwrap(), bytes);
+            if boundary == ReconciliationFailure {
+                let error = handle.offer_program_hook().await.unwrap_err();
+                assert!(error.message().contains("consumed=1"), "{error:?}");
+                assert_eq!(
+                    handle.shutdown().await.unwrap_err().message(),
+                    error.message()
+                );
+                assert_eq!(std::fs::read(&audit).unwrap(), bytes);
+                return event;
+            }
             handle.shutdown().await.unwrap();
             event
         };
@@ -1681,7 +1694,7 @@ async fn required_hook_waits_for_exact_physical_join() {
         .unwrap();
         assert_eq!(
             exit.service.refused_program_hook_for_test(),
-            (boundary != Joined).then_some(&event)
+            (!matches!(boundary, Joined | ReconciliationFailure)).then_some(&event)
         );
         std::fs::remove_dir_all(root).unwrap();
     }

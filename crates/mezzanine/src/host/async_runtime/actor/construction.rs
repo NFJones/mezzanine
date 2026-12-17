@@ -536,7 +536,7 @@ impl AsyncRuntimeSessionActor {
             Some(returned) => returned,
             None if !closing => (
                 self.service.poll_hook_audit()?,
-                tokio::sync::oneshot::channel().0,
+                self.side_effect_routes.begin_hook_reconciliation(),
             ),
             None => return None,
         };

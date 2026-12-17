@@ -1943,6 +1943,24 @@ impl AsyncRuntimeSessionActor {
         {
             self.side_effect_routes
                 .retire_program_hook_claim(retired_without_result);
+            // Exercise a real consumed admission failure after the original
+            // receipt has been adopted and the serial claim is already gone.
+            #[cfg(test)]
+            if result.as_ref().is_ok_and(|transition| transition.applied)
+                && std::mem::take(&mut self.side_effect_routes.overflow_joined_hook_for_test)
+            {
+                let excess = (0..=self.available_committed_side_effect_capacity())
+                    .map(|i| RuntimeSideEffect::ScheduleTimer {
+                        key: RuntimeTimerKey::new(
+                            RuntimeTimerKind::PanePipeHealth,
+                            format!("hook-pressure-{i}"),
+                            1,
+                        ),
+                        delay_ms: 30_000,
+                    })
+                    .collect();
+                self.admit_committed_side_effects(excess)?;
+            }
             if let Some((owner, event)) = retained_owner
                 && result.as_ref().is_ok_and(|transition| transition.applied)
             {

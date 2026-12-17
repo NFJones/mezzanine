@@ -314,6 +314,11 @@ pub(crate) struct RuntimeSideEffectRouter {
     clipboard: VecDeque<RuntimeSideEffect>,
     hooks: VecDeque<RuntimeSideEffect>,
     claimed_hook: Option<ClaimedProgramHook>,
+    /// Adoption can retire the claim before reconciliation and any transcript
+    /// admission have replied. Keep the serial slot fenced through that reply.
+    hook_reconciliation: Option<crate::Result<tokio::sync::oneshot::Receiver<HookReply>>>,
+    #[cfg(test)]
+    pub(in crate::host::async_runtime) overflow_joined_hook_for_test: bool,
     render_order: VecDeque<crate::host::async_runtime::ClientId>,
     renders: HashMap<crate::host::async_runtime::ClientId, RenderInvalidationReason>,
     flush_order: VecDeque<crate::host::async_runtime::ClientId>,
@@ -1460,6 +1465,37 @@ impl RuntimeSideEffectRouter {
             prompt_launch: None,
         });
         (Some(offer), newly_drained)
+    }
+
+    /// Only a joined completion re-enters ingress without a waiting worker.
+    pub(super) fn begin_hook_reconciliation(&mut self) -> tokio::sync::oneshot::Sender<HookReply> {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        debug_assert!(self.hook_reconciliation.is_none());
+        self.hook_reconciliation = Some(Ok(result));
+        reply
+    }
+
+    /// A deferred receipt reply cannot block the actor that must deliver it.
+    /// Propagate a consumed failure to the supervised worker on its next poll
+    /// and retain it for shutdown even if that poll is cancelled.
+    pub(super) fn hook_reconciliation_ready(&mut self) -> crate::Result<bool> {
+        use tokio::sync::oneshot::error::TryRecvError;
+        let Some(pending) = self.hook_reconciliation.as_mut() else {
+            return Ok(true);
+        };
+        let error = match pending.as_mut().map_err(|error| error.clone())?.try_recv() {
+            Ok(Ok(_)) => {
+                self.hook_reconciliation = None;
+                return Ok(true);
+            }
+            Ok(Err(error)) => error,
+            Err(TryRecvError::Empty) => return Ok(false),
+            Err(TryRecvError::Closed) => {
+                crate::MezError::invalid_state("hook reconciliation reply lost")
+            }
+        };
+        *pending = Err(error.clone());
+        Err(error)
     }
 
     /// Consume the return only once, even when the worker has lost its reply.
