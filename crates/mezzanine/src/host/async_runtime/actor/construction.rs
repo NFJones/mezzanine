@@ -314,6 +314,8 @@ impl AsyncRuntimeSessionActor {
                     raw_identities: Default::default(),
                     delivery_notify: message_delivery_notify,
                     shutdown_result: None,
+                    #[cfg(test)]
+                    shutdown_storage_error: None,
                 },
             ),
             message_custody: None,

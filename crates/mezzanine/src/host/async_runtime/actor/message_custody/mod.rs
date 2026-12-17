@@ -1584,21 +1584,31 @@ impl AsyncRuntimeSessionActor {
             .message_custody
             .as_ref()
             .and_then(|owner| owner.failure.clone());
+        #[cfg(test)]
+        let storage_error = storage_error.or(self.message_state.shutdown_storage_error.take());
         let result = self
             .retire_all_raw_message_identities()
             .map(|()| self.service.lifecycle_state());
         let _ = self.service.clear_runtime_mcp_transports();
         let result = storage_error.map_or(result, Err);
         // No more ingress can deliver a deferred hook reconciliation reply.
-        let result = result.and_then(|state| {
-            if self.side_effect_routes.hook_reconciliation_ready()? {
-                Ok(state)
-            } else {
-                Err(MezError::invalid_state(
-                    "runtime stopped before hook reconciliation settled",
-                ))
+        // Observe it even on failed cleanup: the worker may never poll again.
+        let hook = match self.side_effect_routes.hook_reconciliation_ready() {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(MezError::invalid_state(
+                "runtime stopped before hook reconciliation settled",
+            )),
+            Err(error) => Err(error),
+        };
+        let result = match (result, hook) {
+            (Err(primary), Err(secondary)) => {
+                let mut errors = crate::error::TeardownErrors::default();
+                errors.record("message shutdown", primary);
+                errors.record("hook reconciliation", secondary);
+                errors.finish().map(|()| self.service.lifecycle_state())
             }
-        });
+            (result, hook) => result.and_then(|state| hook.map(|()| state)),
+        };
         self.message_state.shutdown_result = Some(result.clone());
         result
     }

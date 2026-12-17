@@ -34,6 +34,8 @@ pub(super) struct AsyncRuntimeMessageState {
     pub(super) delivery_notify: Arc<Notify>,
     /// Final cleanup evidence survives a dropped shutdown reply.
     pub(super) shutdown_result: Option<crate::Result<RuntimeLifecycleState>>,
+    #[cfg(test)]
+    pub(super) shutdown_storage_error: Option<MezError>,
 }
 
 /// Actor-owned cancellation cleanup emitted synchronously by transport leases.

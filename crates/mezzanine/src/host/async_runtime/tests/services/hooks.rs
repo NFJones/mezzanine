@@ -1555,6 +1555,7 @@ async fn required_hook_waits_for_exact_physical_join() {
     enum Boundary {
         Joined,
         ReconciliationFailure,
+        ConcurrentCleanupFailure,
         SyncFailure,
         ShutdownQueued,
         ShutdownEntered,
@@ -1564,6 +1565,7 @@ async fn required_hook_waits_for_exact_physical_join() {
     for boundary in [
         Joined,
         ReconciliationFailure,
+        ConcurrentCleanupFailure,
         SyncFailure,
         ShutdownQueued,
         ShutdownEntered,
@@ -1590,7 +1592,12 @@ async fn required_hook_waits_for_exact_physical_join() {
         let (handle, mut actor) = AsyncRuntimeActorFixture::from_service(service)
             .build()
             .unwrap();
-        actor.side_effect_routes.overflow_joined_hook_for_test = boundary == ReconciliationFailure;
+        actor.side_effect_routes.overflow_joined_hook_for_test =
+            matches!(boundary, ReconciliationFailure | ConcurrentCleanupFailure);
+        if boundary == ConcurrentCleanupFailure {
+            actor.message_state.shutdown_storage_error =
+                Some(crate::MezError::conflict("fixture storage failure"));
+        }
         let client = async {
             assert_eq!(handle.queue_runtime_side_effects(offers).await.unwrap(), 1);
             let (observer, observed) = tokio::sync::oneshot::channel();
@@ -1674,6 +1681,14 @@ async fn required_hook_waits_for_exact_physical_join() {
                 assert_eq!(receipt.is_adopted(), joined && !fail_sync);
             }
             assert_eq!(std::fs::read(&audit).unwrap(), bytes);
+            if boundary == ConcurrentCleanupFailure {
+                // No offer poll: shutdown is the sole observer of the consumed reply.
+                let error = handle.shutdown().await.unwrap_err();
+                assert!(error.message().contains("fixture storage failure"));
+                assert!(error.message().contains("consumed=1"), "{error:?}");
+                assert_eq!(std::fs::read(&audit).unwrap(), bytes);
+                return event;
+            }
             if boundary == ReconciliationFailure {
                 let error = handle.offer_program_hook().await.unwrap_err();
                 assert!(error.message().contains("consumed=1"), "{error:?}");
@@ -1692,9 +1707,18 @@ async fn required_hook_waits_for_exact_physical_join() {
         })
         .await
         .unwrap();
+        if boundary == ConcurrentCleanupFailure {
+            let error = exit.shutdown_result.unwrap().unwrap_err();
+            assert!(error.message().contains("fixture storage failure"));
+            assert!(error.message().contains("consumed=1"));
+        }
         assert_eq!(
             exit.service.refused_program_hook_for_test(),
-            (!matches!(boundary, Joined | ReconciliationFailure)).then_some(&event)
+            (!matches!(
+                boundary,
+                Joined | ReconciliationFailure | ConcurrentCleanupFailure
+            ))
+            .then_some(&event)
         );
         std::fs::remove_dir_all(root).unwrap();
     }
