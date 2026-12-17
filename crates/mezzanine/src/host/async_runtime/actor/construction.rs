@@ -736,17 +736,31 @@ impl AsyncRuntimeSessionActor {
         // A worker can be waiting for ingress capacity. Close admission first;
         // the durable receipt, not a discarded callback, owns restart recovery.
         self.join_transcript_receipt_workers(true).await;
-        if let Some(error) = self.transcript_receipt_join_error.take()
-            && !matches!(self.message_state.shutdown_result, Some(Err(_)))
-        {
-            self.message_state.shutdown_result = Some(Err(error));
-        }
-        if !self.deferred_transcript_receipts.is_empty()
-            && !matches!(self.message_state.shutdown_result, Some(Err(_)))
-        {
-            self.message_state.shutdown_result = Some(Err(crate::MezError::invalid_state(
+        // The earlier shutdown reply cannot include the final receipt drain.
+        // Keep its primary error and report every later failed stage on exit.
+        let deferred = (!self.deferred_transcript_receipts.is_empty()).then(|| {
+            crate::MezError::invalid_state(
                 "actor exited with transcript receipts still awaiting ordered persistence",
-            )));
+            )
+        });
+        for (stage, error) in [
+            (
+                "transcript receipt join",
+                self.transcript_receipt_join_error.take(),
+            ),
+            ("ordered transcript persistence", deferred),
+        ] {
+            let Some(error) = error else { continue };
+            self.message_state.shutdown_result =
+                Some(match self.message_state.shutdown_result.take() {
+                    Some(Err(primary)) => {
+                        let mut errors = crate::error::TeardownErrors::default();
+                        errors.record("actor shutdown", primary);
+                        errors.record(stage, error);
+                        errors.finish().map(|()| self.service.lifecycle_state())
+                    }
+                    _ => Err(error),
+                });
         }
 
         AsyncRuntimeActorExit {

@@ -1597,6 +1597,11 @@ async fn required_hook_waits_for_exact_physical_join() {
         if boundary == ConcurrentCleanupFailure {
             actor.message_state.shutdown_storage_error =
                 Some(crate::MezError::conflict("fixture storage failure"));
+            // The actor reports a failed receipt task only at final join, after
+            // the message shutdown reply. No transcript I/O is issued here.
+            let worker = tokio::spawn(std::future::pending::<()>());
+            worker.abort();
+            actor.transcript_receipt_workers.push(worker);
         }
         let client = async {
             assert_eq!(handle.queue_runtime_side_effects(offers).await.unwrap(), 1);
@@ -1711,6 +1716,12 @@ async fn required_hook_waits_for_exact_physical_join() {
             let error = exit.shutdown_result.unwrap().unwrap_err();
             assert!(error.message().contains("fixture storage failure"));
             assert!(error.message().contains("consumed=1"));
+            assert!(
+                error
+                    .message()
+                    .contains("transcript receipt admission task did not exit normally"),
+                "{error:?}"
+            );
         }
         assert_eq!(
             exit.service.refused_program_hook_for_test(),
