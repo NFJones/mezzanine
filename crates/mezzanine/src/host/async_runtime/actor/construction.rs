@@ -521,6 +521,14 @@ impl AsyncRuntimeSessionActor {
         });
     }
 
+    /// Close logical admission before any shutdown wait. A pending audit
+    /// restore can delay message shutdown; physical reads keep their slots.
+    pub(super) fn fence_prompt_shutdown(&mut self) {
+        self.side_effect_routes
+            .reconcile_retained_hook_launch(|_| false);
+        self.service.retire_actor_prompt_preparations();
+    }
+
     /// Runs the run operation for this subsystem.
     ///
     /// The function keeps parsing, state changes, and error propagation in
@@ -631,6 +639,7 @@ impl AsyncRuntimeSessionActor {
             {
                 // The shutdown reply must not outrun the original worker.
                 // Retirement does not need a persistence ingress callback.
+                self.fence_prompt_shutdown();
                 self.sender.close();
                 Box::pin(self.retire_pending_audit_restore()).await;
             }
