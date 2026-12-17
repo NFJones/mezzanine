@@ -529,6 +529,23 @@ impl AsyncRuntimeSessionActor {
         self.service.retire_actor_prompt_preparations();
     }
 
+    /// A serial hook result is independent of the worker waiting for its reply.
+    /// Use ordinary event reconciliation, including ordered receipt admission.
+    async fn apply_returned_hook(&mut self, closing: bool) {
+        if let Some((event, reply)) = self.side_effect_routes.take_hook_return(closing) {
+            let mut batch = super::RuntimeEventBatch::new();
+            batch.push(super::RuntimeEvent::Hook(event));
+            Box::pin(
+                self.handle_request(AsyncRuntimeRequest::SubmitRuntimeEvents {
+                    batch,
+                    release_reader_on_history_fence: false,
+                    reply,
+                }),
+            )
+            .await;
+        }
+    }
+
     /// Runs the run operation for this subsystem.
     ///
     /// The function keeps parsing, state changes, and error propagation in
@@ -556,6 +573,7 @@ impl AsyncRuntimeSessionActor {
                 self.apply_message_custody_event(event);
                 continue;
             }
+            self.apply_returned_hook(false).await;
             if let Some(request) = self.poll_audit_restore() {
                 let _ = Box::pin(self.handle_request(request)).await;
                 continue;
@@ -634,14 +652,15 @@ impl AsyncRuntimeSessionActor {
             ) {
                 self.sync_metrics_snapshot_to_service();
             }
-            if self.audit_restore.is_some()
-                && matches!(envelope.request, AsyncRuntimeRequest::Shutdown { .. })
-            {
+            if matches!(envelope.request, AsyncRuntimeRequest::Shutdown { .. }) {
+                self.fence_prompt_shutdown();
+                self.apply_returned_hook(true).await;
                 // The shutdown reply must not outrun the original worker.
                 // Retirement does not need a persistence ingress callback.
-                self.fence_prompt_shutdown();
-                self.sender.close();
-                Box::pin(self.retire_pending_audit_restore()).await;
+                if self.audit_restore.is_some() {
+                    self.sender.close();
+                    Box::pin(self.retire_pending_audit_restore()).await;
+                }
             }
             // Keep the large request dispatcher future off the enclosing actor
             // run-loop stack as new independently owned request families grow.

@@ -446,7 +446,9 @@ impl AsyncRuntimeSessionActor {
             return Ok(None);
         }
         let authority = self.service.program_hook_launch_authority();
-        let (offer, newly_drained) = self.side_effect_routes.offer_program_hook(authority);
+        let (offer, newly_drained) = self
+            .side_effect_routes
+            .offer_program_hook(authority, self.request_ingress_notify.clone());
         if newly_drained {
             self.record_side_effect_drain(1)?;
         }

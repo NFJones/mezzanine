@@ -23,6 +23,61 @@ pub(in crate::host::async_runtime) struct ProgramHookOffer {
     work: Option<(HookCompletionReceipt, RuntimeSideEffect)>,
     unstarted_drop: Arc<AtomicBool>,
     launch_authority: Arc<AtomicBool>,
+    delivery: Option<HookDelivery>,
+}
+
+type HookReply = crate::Result<crate::runtime::RuntimeEventIngressReport>;
+type HookReturn = (AsyncHookEvent, tokio::sync::oneshot::Sender<HookReply>);
+
+/// One return path for this serial claim. Publication is synchronous; only
+/// observation of the actor's reply is cancellable. No task owns a retry.
+#[derive(Debug)]
+pub(in crate::host::async_runtime) struct HookDelivery {
+    sender: Option<tokio::sync::oneshot::Sender<HookReturn>>,
+    wake: Arc<tokio::sync::Notify>,
+    issued: Option<HookCompletionReceipt>,
+}
+
+impl HookDelivery {
+    pub(in crate::host::async_runtime) fn issued(&mut self, receipt: HookCompletionReceipt) {
+        self.issued = Some(receipt);
+    }
+
+    pub(in crate::host::async_runtime) fn publish(
+        mut self,
+        event: AsyncHookEvent,
+    ) -> crate::Result<tokio::sync::oneshot::Receiver<HookReply>> {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        self.issued = None;
+        self.sender
+            .take()
+            .expect("single hook return")
+            .send((event, reply))
+            .map_err(|_| {
+                crate::MezError::invalid_state("hook actor lost before result delivery")
+            })?;
+        self.wake.notify_one();
+        Ok(result)
+    }
+}
+
+impl Drop for HookDelivery {
+    fn drop(&mut self) {
+        // After launch, dropping a worker proves neither a result nor reap.
+        if let Some(receipt) = self.issued.take()
+            && let Some(sender) = self.sender.take()
+        {
+            let (reply, _) = tokio::sync::oneshot::channel();
+            let _ = sender.send((
+                AsyncHookEvent::ProgramRetirementUnproven {
+                    receipt,
+                    error: "hook worker lost after issuance".into(),
+                },
+                reply,
+            ));
+            self.wake.notify_one();
+        }
+    }
 }
 
 /// A retained worker may be dropped while awaiting its one-shot grant.
@@ -44,6 +99,12 @@ impl Drop for RetainedHookPrelaunch {
 }
 
 impl ProgramHookOffer {
+    pub(in crate::host::async_runtime) fn take_delivery(&mut self) -> HookDelivery {
+        self.delivery
+            .take()
+            .expect("hook offer owns one return path")
+    }
+
     #[cfg(test)]
     pub(in crate::host::async_runtime) fn receipt_for_test(&self) -> Option<HookCompletionReceipt> {
         self.work.as_ref().map(|(receipt, _)| receipt.clone())
@@ -89,6 +150,7 @@ impl Drop for ProgramHookOffer {
 struct ClaimedProgramHook {
     receipt: HookCompletionReceipt,
     effect: RuntimeSideEffect,
+    returned: tokio::sync::oneshot::Receiver<HookReturn>,
     unstarted_drop: Arc<AtomicBool>,
     launch_authority: Arc<AtomicBool>,
     prompt_observation_started: bool,
@@ -1355,6 +1417,7 @@ impl RuntimeSideEffectRouter {
     pub(super) fn offer_program_hook(
         &mut self,
         launch_authority: Arc<AtomicBool>,
+        wake: Arc<tokio::sync::Notify>,
     ) -> (Option<ProgramHookOffer>, bool) {
         let newly_drained = self.claimed_hook.is_none();
         if let Some(claim) = &self.claimed_hook
@@ -1376,7 +1439,13 @@ impl RuntimeSideEffectRouter {
         };
         let receipt = HookCompletionReceipt::default();
         let unstarted_drop = Arc::new(AtomicBool::new(false));
+        let (sender, returned) = tokio::sync::oneshot::channel();
         let offer = ProgramHookOffer {
+            delivery: Some(HookDelivery {
+                sender: Some(sender),
+                wake,
+                issued: None,
+            }),
             work: Some((receipt.clone(), effect.clone())),
             unstarted_drop: Arc::clone(&unstarted_drop),
             launch_authority: Arc::clone(&launch_authority),
@@ -1384,12 +1453,24 @@ impl RuntimeSideEffectRouter {
         self.claimed_hook = Some(ClaimedProgramHook {
             receipt,
             effect,
+            returned,
             unstarted_drop,
             launch_authority,
             prompt_observation_started: false,
             prompt_launch: None,
         });
         (Some(offer), newly_drained)
+    }
+
+    /// Consume the return only once, even when the worker has lost its reply.
+    pub(super) fn take_hook_return(&mut self, closing: bool) -> Option<HookReturn> {
+        let returned = &mut self.claimed_hook.as_mut()?.returned;
+        if closing {
+            // Close first: a racing publication either belongs to this drain
+            // or sees a closed receiver, never a successful discarded send.
+            returned.close();
+        }
+        returned.try_recv().ok()
     }
 
     /// A dropped offer proves no spawn was issued. Retained prompts settle

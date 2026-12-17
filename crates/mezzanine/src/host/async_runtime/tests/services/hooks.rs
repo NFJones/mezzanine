@@ -882,6 +882,15 @@ async fn assert_audit_reload_waits_for_join(outcome: AuditReloadOutcome) {
 /// Hold an admitted hook across a live reload of required audit policy.
 #[tokio::test(flavor = "current_thread")]
 async fn async_hook_worker_survives_required_audit_reload() {
+    Box::pin(qualify_hook_reload(false)).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn completed_hook_survives_interrupted_delivery_during_reload() {
+    Box::pin(qualify_hook_reload(true)).await;
+}
+
+async fn qualify_hook_reload(interrupt: bool) {
     use crate::control::{decode_control_frame, encode_control_body};
     use crate::host::async_runtime::build_async_persistence_side_effect_service;
     use crate::host::async_runtime::side_effects::run_async_hook_worker_with_event_observer_for_tests;
@@ -899,7 +908,10 @@ async fn async_hook_worker_survives_required_audit_reload() {
     let release = root.join("release");
     let audit = root.join("audit.jsonl");
     let initial = format!(
-        "[audit]\nenabled=true\nrequired=true\npath={}\n\
+        "[agents]\nrouting=false\ndefault_provider='local-chat'\ndefault_model_profile='default'\n\
+         [providers.local-chat]\nkind='openai-compatible'\nbase_url='http://127.0.0.1:1/v1'\nmodels=['test-model']\ndefault_model='test-model'\n\
+         [model_profiles.default]\nprovider='local-chat'\nmodel='test-model'\n\
+         [audit]\nenabled=true\nrequired=true\npath={}\n\
          [hooks.held]\nevent='client_attach'\nprogram='/bin/sh'\n\
          timeout_ms=10000\nargs=['-c', 'printf x >> \"$1\"; while [ ! -e \"$2\" ]; do sleep 0.01; done; printf y >> \"$1\"; exit 7', 'hook', {}, {}]\n",
         serde_json::to_string(&audit).unwrap(),
@@ -932,6 +944,34 @@ async fn async_hook_worker_survives_required_audit_reload() {
     if let RuntimeSideEffect::RunProgramHook { plan, .. } = &mut later_hook {
         plan.hook_id = "later-hook".into();
     }
+    #[cfg(target_os = "linux")]
+    let (sibling, sibling_work, sibling_store, sibling_cid) = {
+        service.set_auth_store(crate::security::auth::AuthStore::new(
+            crate::security::auth::AuthPaths::under_config_root(&root.join("auth")),
+        ));
+        service.set_agent_transcript_store(AgentTranscriptStore::new(root.join("sibling-store")));
+        service
+            .start_initial_pane_process(Some("cat >/dev/null"))
+            .unwrap();
+        let (turn, effect) = Box::pin(crate::host::async_runtime::prepare_audited_sibling(
+            &mut service,
+            &root,
+        ))
+        .await;
+        let store = service.agent_turn_transcript_store(&turn).unwrap();
+        let cid = service
+            .agent_turn_ledger()
+            .turn(&turn)
+            .unwrap()
+            .conversation_id
+            .clone();
+        // The sibling has its own already-written provider audit. Restore the
+        // configured writer before the original attach hook is offered.
+        service
+            .replace_config_layers(service.config_layers().to_vec())
+            .unwrap();
+        (turn, effect, store, cid)
+    };
     let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
         .build()
         .unwrap();
@@ -953,16 +993,24 @@ async fn async_hook_worker_survives_required_audit_reload() {
         let (hook_event, original_event) = tokio::sync::oneshot::channel();
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let hook = AsyncRuntimeService::new_auxiliary("hook-reload", async move {
-            let report = run_async_hook_worker_with_event_observer_for_tests(
-                &worker_handle,
-                AsyncRuntimeSideEffectServiceConfig {
-                    max_polls: 2,
-                    drain_limit: 1,
-                    idle_interval: Duration::from_millis(1),
-                },
-                hook_event,
-            )
-            .await?;
+            let report = if interrupt {
+                crate::host::async_runtime::side_effects::interrupt_hook_delivery_for_tests(
+                    &worker_handle,
+                    hook_event,
+                )
+                .await?
+            } else {
+                run_async_hook_worker_with_event_observer_for_tests(
+                    &worker_handle,
+                    AsyncRuntimeSideEffectServiceConfig {
+                        max_polls: 2,
+                        drain_limit: 1,
+                        idle_interval: Duration::from_millis(1),
+                    },
+                    hook_event,
+                )
+                .await?
+            };
             let units = report.completed;
             let _ = hook_report.send(report);
             Ok(AsyncRuntimeServiceExit::completed(units))
@@ -1023,6 +1071,31 @@ async fn async_hook_worker_survives_required_audit_reload() {
             panic!("expected the original hook completion: {original:?}");
         };
         assert!(!receipt.is_adopted());
+        // No duplicate may supply the missing outcome. Observe it over live
+        // control before delivering any copy of the worker's result.
+        let reply = handle
+            .handle_control_input_for_connection_with_snapshots(
+                encode_control_body(
+                    r#"{"jsonrpc":"2.0","id":"refusal","method":"event/list","params":{}}"#,
+                ),
+                16384,
+                ControlConnectionState::trusted_existing_client(primary.clone()),
+                crate::storage::snapshot::SnapshotRepository::new(root.join("snapshots")),
+            )
+            .await
+            .unwrap();
+        let (body, _) = decode_control_frame(&reply.output, 16384).unwrap();
+        let events: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            events["result"]["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|e| e["object"]["hook_audit_refused"] == true)
+                .count(),
+            1,
+            "missing original refusal before redelivery"
+        );
         // Duplicate callback delivery is not authority to rerun the hook or
         // attempt its required audit again.
         for _ in 0..2 {
@@ -1032,6 +1105,41 @@ async fn async_hook_worker_survives_required_audit_reload() {
             assert_eq!(ingress.accepted, 1);
             assert_eq!(ingress.applied, 0);
             assert!(!receipt.is_adopted());
+        }
+        // Only settle an already-authorized response, never issue fresh
+        // inference against the unavailable required writer.
+        #[cfg(target_os = "linux")]
+        {
+            assert!(handle.agent_turn_is_running(&sibling).await.unwrap());
+            assert_eq!(
+                handle
+                    .queue_runtime_side_effects(vec![sibling_work])
+                    .await
+                    .unwrap(),
+                1
+            );
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if !handle.agent_turn_is_running(&sibling).await.unwrap()
+                        && let Ok(rows) = sibling_store.inspect(&sibling_cid)
+                        && rows
+                            .iter()
+                            .filter(|row| {
+                                row.turn_id == sibling
+                                    && row.role == TranscriptRole::Assistant
+                                    && row.content.contains("healthy sibling completed")
+                            })
+                            .count()
+                            == 1
+                        && sibling_store.pending_append_receipts().unwrap().is_empty()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("sibling must settle while audit remains disabled");
         }
         // Submit a separate conversation's storage work only after the hook
         // result was delivered. No new audit obligation is delegated here.
@@ -1155,6 +1263,18 @@ async fn async_hook_worker_survives_required_audit_reload() {
     };
     let ((report, original_receipt), mut exit) =
         tokio::join!(Box::pin(client), Box::pin(actor.run()));
+    #[cfg(target_os = "linux")]
+    {
+        exit.service.terminate_all_pane_processes().unwrap();
+        assert_eq!(
+            exit.service
+                .agent_turn_ledger()
+                .turn(&sibling)
+                .unwrap()
+                .state,
+            mez_agent::AgentTurnState::Completed
+        );
+    }
     assert_eq!(exit.service.config_layers()[0].text, initial);
     assert!(matches!(
         exit.service.refused_program_hook_for_test(),
@@ -1202,9 +1322,9 @@ async fn async_hook_worker_survives_required_audit_reload() {
             .any(|entry| entry["action"] == "runtime_lifecycle_program_hook")
     );
     std::fs::remove_dir_all(root).unwrap();
-    assert_eq!(report.polls, 2);
+    assert_eq!(report.polls, if interrupt { 1 } else { 2 });
     assert_eq!(report.completed, 1);
-    assert_eq!(report.submitted_events, 1);
+    assert_eq!(report.submitted_events, usize::from(!interrupt));
     assert_eq!(report.applied_events, 0);
 }
 
@@ -1358,6 +1478,64 @@ async fn async_hook_side_effect_service_executes_program_hooks() {
     let ((), exit) = tokio::join!(client, actor.run());
     assert!(exit.commands_processed >= 4);
     let _ = std::fs::remove_dir_all(root);
+}
+
+/// Losing an issued worker is not proof of cancellation. Losing the actor
+/// instead must fail delivery, not acknowledge an unobserved result.
+#[tokio::test(flavor = "current_thread")]
+async fn hook_delivery_distinguishes_worker_loss_from_actor_loss() {
+    for lose_actor in [false, true] {
+        let (handle, actor) = AsyncRuntimeActorFixture::from_service(test_service_with_event_log())
+            .build()
+            .unwrap();
+        let client = async {
+            handle
+                .queue_runtime_side_effects(vec![RuntimeSideEffect::RunProgramHook {
+                    plan: Box::new(HookExecutionPlan {
+                        hook_id: "lost-worker".into(),
+                        event: HookEvent::ClientDetach,
+                        run_in_focused_shell: false,
+                        target_pane_id: None,
+                        blocks_on_shell_availability: false,
+                        program: Some("/bin/true".into()),
+                        args: vec![],
+                        shell_command: None,
+                        event_payload_json: "{}".into(),
+                        timeout_ms: 1000,
+                        on_failure: HookOnFailure::Warn,
+                    }),
+                    triggering_event_completed: true,
+                    continuation: None,
+                }])
+                .await
+                .unwrap();
+            let mut offer = handle.offer_program_hook().await.unwrap().unwrap();
+            let mut delivery = offer.take_delivery();
+            let (receipt, _) = offer.begin().unwrap();
+            delivery.issued(receipt.clone());
+            if lose_actor {
+                handle.shutdown().await.unwrap();
+                assert!(
+                    delivery
+                        .publish(AsyncHookEvent::ProgramCancelled {
+                            receipt: receipt.clone()
+                        })
+                        .is_err()
+                );
+            } else {
+                drop(delivery);
+                assert!(handle.offer_program_hook().await.unwrap().is_none());
+                handle.shutdown().await.unwrap();
+            }
+            receipt
+        };
+        let (original, mut exit) = tokio::join!(Box::pin(client), Box::pin(actor.run()));
+        assert!(!original.is_adopted());
+        if !lose_actor {
+            assert!(matches!(exit.service.refused_program_hook_for_test(),
+                Some(AsyncHookEvent::ProgramRetirementUnproven {receipt, ..}) if *receipt == original));
+        }
+    }
 }
 
 /// Verifies the hook worker claims its dedicated FIFO route without scanning

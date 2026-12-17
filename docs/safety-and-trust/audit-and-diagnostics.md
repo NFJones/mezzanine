@@ -77,6 +77,14 @@ auditable work until it durably writes the restoration record and joins that
 worker. A visible record on a failed reload does not prove the live policy changed.
 Restoration does not rerun refused hooks or other work.
 
+A shell command can succeed even when its post-hook cannot start because the
+required audit was refused. The original command result remains recorded;
+the refusal blocks its continuation, not the whole session. An async hook
+that already ran keeps its result in the serial hook slot even if the worker
+misses the reply. Later hooks cannot displace it. Unrelated control requests
+and previously authorized work can still proceed. A lost worker is not proof
+that its child stopped, and an uncertain audit write is never retried blindly.
+
 Native patches with an audit record obligation have an additional settlement
 gate: producer transfer requires physical acceptance of the original record
 and its worker's observed join. A post-commit logging failure retains confirmed

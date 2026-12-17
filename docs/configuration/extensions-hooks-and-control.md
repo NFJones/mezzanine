@@ -103,11 +103,13 @@ revokes async program-hook offers that workers have not yet committed to issue.
 This refusal is distinct from an executed hook's result. Already-issued
 attempts keep their original results and completion owners.
 
-Once the running session has installed that policy, `config/reload` itself
-requires an audit record and is refused with `audit logging is required but
-disabled`. Setting `audit.enabled = true` on disk does not restore auditing in
-that running session through `config/reload`. A refused hook offer is not
-replayed when auditing is enabled again.
+Ordinary reloads are refused while required logging is disabled. An attached
+interactive primary can restore logging with a new `config/reload` request
+and a distinct idempotency key. Keep `audit.required = true` and change only
+`audit.enabled` to `true` and, optionally, `audit.path` in the primary layer.
+The new policy takes effect only after the ordered writer durably records the
+restoration and its worker joins. This does not replay a refused hook or
+release a previously refused result for continuation.
 
 Native basic-action paths do not execute or queue program/focused-shell hooks
 for prompt, turn, permission, semantic patch or MCP events. A required or

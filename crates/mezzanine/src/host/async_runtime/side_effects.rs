@@ -537,7 +537,24 @@ pub(super) async fn run_async_hook_worker_with_event_observer_for_tests(
         |_, _| false,
         None,
         None,
-        Some(observer),
+        Some((observer, false)),
+    )
+    .await
+}
+
+/// Stop observing after the child has returned, before waiting for the actor.
+#[cfg(test)]
+pub(super) async fn interrupt_hook_delivery_for_tests(
+    handle: &AsyncRuntimeSessionHandle,
+    observer: tokio::sync::oneshot::Sender<AsyncHookEvent>,
+) -> Result<AsyncHookSideEffectServiceReport> {
+    run_async_hook_side_effect_service_inner(
+        handle,
+        AsyncRuntimeSideEffectServiceConfig::default(),
+        |_, _| false,
+        None,
+        None,
+        Some((observer, true)),
     )
     .await
 }
@@ -554,7 +571,7 @@ async fn run_async_hook_side_effect_service_inner<S>(
         tokio::sync::oneshot::Sender<()>,
         tokio::sync::oneshot::Receiver<()>,
     )>,
-    #[cfg(test)] mut event_observer: Option<tokio::sync::oneshot::Sender<AsyncHookEvent>>,
+    #[cfg(test)] mut event_observer: Option<(tokio::sync::oneshot::Sender<AsyncHookEvent>, bool)>,
 ) -> Result<AsyncHookSideEffectServiceReport>
 where
     S: FnMut(u64, RuntimeLifecycleState) -> bool,
@@ -582,7 +599,7 @@ where
         }
 
         report.polls = report.polls.saturating_add(1);
-        let Some(offer) = handle.offer_program_hook().await? else {
+        let Some(mut offer) = handle.offer_program_hook().await? else {
             if report.polls >= config.max_polls {
                 return Ok(report);
             }
@@ -605,6 +622,7 @@ where
         }
 
         let authority = offer.launch_authority();
+        let mut delivery = offer.take_delivery();
         let mut prelaunch = offer.retain_prelaunch_proof();
         let Some((
             receipt,
@@ -663,6 +681,7 @@ where
                     return false;
                 }
                 prelaunch.commit_issuance();
+                delivery.issued(receipt.clone());
                 true
             })
             .await
@@ -699,12 +718,20 @@ where
             }
         };
         #[cfg(test)]
-        let observation = event_observer
-            .take()
-            .map(|observer| (observer, event.clone()));
-        let mut batch = RuntimeEventBatch::new();
-        batch.push(RuntimeEvent::Hook(event));
-        let ingress = super::pane_io::submit_pane_runtime_events_bounded(handle, batch).await;
+        let observed_event = event.clone();
+        let result = delivery.publish(event)?;
+        #[cfg(test)]
+        let observation = match event_observer.take() {
+            Some((observer, true)) => {
+                observer.send(observed_event).unwrap();
+                return Ok(report);
+            }
+            Some((observer, false)) => Some((observer, observed_event)),
+            None => None,
+        };
+        let ingress = result.await.map_err(|_| {
+            MezError::invalid_state("hook actor lost before result acknowledgement")
+        })?;
         // Retire this known unissued claim if the actor is reachable, but
         // never convert a shared authorization error into local success.
         if let Some(error) = authorization_error {

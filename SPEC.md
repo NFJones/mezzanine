@@ -23466,6 +23466,12 @@ program-hook offers that have not crossed the worker's issuance boundary.
 The runtime MUST retain a refusal without reporting hook completion or
 reissuing the refused offer when audit is enabled again. Work that has
 crossed issuance remains owned by its original completion path.
+The serial worker MUST transfer its exact result to the original claim before
+waiting for a reply. Losing that reply MUST NOT discard the result or cause
+another launch, audit append, or continuation. Worker loss after issuance
+without a result leaves retirement unproven. A pre-append policy refusal
+MUST preserve the result without stopping unrelated safe work or control.
+An uncertain physical append or loss of the actor is not a policy refusal.
 
 Hook identifiers MUST be nonempty and contain at most 256 UTF-8 bytes.
 Async hook failure diagnostics MUST respect the event payload limit without
