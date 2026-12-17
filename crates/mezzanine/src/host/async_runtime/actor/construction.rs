@@ -529,21 +529,19 @@ impl AsyncRuntimeSessionActor {
         self.service.retire_actor_prompt_preparations();
     }
 
-    /// A serial hook result is independent of the worker waiting for its reply.
-    /// Use ordinary event reconciliation, including ordered receipt admission.
-    async fn apply_returned_hook(&mut self, closing: bool) {
-        if let Some((event, reply)) = self.side_effect_routes.take_hook_return(closing) {
-            let mut batch = super::RuntimeEventBatch::new();
-            batch.push(super::RuntimeEvent::Hook(event));
-            Box::pin(
-                self.handle_request(AsyncRuntimeRequest::SubmitRuntimeEvents {
-                    batch,
-                    release_reader_on_history_fence: false,
-                    reply,
-                }),
-            )
-            .await;
-        }
+    /// The claim reserves one ingress slot independent of mailbox capacity.
+    /// Dispatch it like any other event, even if its reply is no longer observed.
+    fn returned_hook(&mut self, closing: bool) -> Option<AsyncRuntimeRequestEnvelope> {
+        let (event, reply) = self.side_effect_routes.take_hook_return(closing)?;
+        let mut batch = super::RuntimeEventBatch::new();
+        batch.push(super::RuntimeEvent::Hook(event));
+        Some(AsyncRuntimeRequestEnvelope::new(
+            AsyncRuntimeRequest::SubmitRuntimeEvents {
+                batch,
+                release_reader_on_history_fence: false,
+                reply,
+            },
+        ))
     }
 
     /// Runs the run operation for this subsystem.
@@ -573,13 +571,16 @@ impl AsyncRuntimeSessionActor {
                 self.apply_message_custody_event(event);
                 continue;
             }
-            self.apply_returned_hook(false).await;
-            if let Some(request) = self.poll_audit_restore() {
+            let returned_hook = self.returned_hook(false);
+            if returned_hook.is_none()
+                && let Some(request) = self.poll_audit_restore()
+            {
                 let _ = Box::pin(self.handle_request(request)).await;
                 continue;
             }
-            if self.request_scheduler.requests_since_clipboard_cleanup
-                >= MAX_REQUESTS_BEFORE_CLIPBOARD_CLEANUP
+            if returned_hook.is_none()
+                && self.request_scheduler.requests_since_clipboard_cleanup
+                    >= MAX_REQUESTS_BEFORE_CLIPBOARD_CLEANUP
                 && self.queued_request_count() > 0
                 && let Ok(cleanup) = self.client_clipboard_route_cleanup_rx.try_recv()
             {
@@ -600,7 +601,8 @@ impl AsyncRuntimeSessionActor {
                 }
             }
             let custody_wakeup = self.message_custody_wakeup();
-            let envelope = if let Some(envelope) = self.dequeue_request() {
+            let envelope = if let Some(envelope) = returned_hook.or_else(|| self.dequeue_request())
+            {
                 envelope
             } else {
                 let audit_receipt = self.audit_restore_receipt();
@@ -654,7 +656,9 @@ impl AsyncRuntimeSessionActor {
             }
             if matches!(envelope.request, AsyncRuntimeRequest::Shutdown { .. }) {
                 self.fence_prompt_shutdown();
-                self.apply_returned_hook(true).await;
+                if let Some(returned) = self.returned_hook(true) {
+                    Box::pin(self.handle_request(returned.request)).await;
+                }
                 // The shutdown reply must not outrun the original worker.
                 // Retirement does not need a persistence ingress callback.
                 if self.audit_restore.is_some() {

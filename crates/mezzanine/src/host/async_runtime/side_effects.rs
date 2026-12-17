@@ -719,7 +719,9 @@ where
         };
         #[cfg(test)]
         let observed_event = event.clone();
-        let result = delivery.publish(event)?;
+        let result = delivery
+            .publish(event)
+            .map_err(|error| authorization_error.clone().unwrap_or(error))?;
         #[cfg(test)]
         let observation = match event_observer.take() {
             Some((observer, true)) => {
@@ -729,15 +731,15 @@ where
             Some((observer, false)) => Some((observer, observed_event)),
             None => None,
         };
-        let ingress = result.await.map_err(|_| {
-            MezError::invalid_state("hook actor lost before result acknowledgement")
-        })?;
+        let ingress = result.await;
         // Retire this known unissued claim if the actor is reachable, but
         // never convert a shared authorization error into local success.
         if let Some(error) = authorization_error {
             return Err(error);
         }
-        let ingress = ingress?;
+        let ingress = ingress.map_err(|_| {
+            MezError::invalid_state("hook actor lost before result acknowledgement")
+        })??;
         #[cfg(test)]
         if let Some((observer, event)) = observation {
             observer

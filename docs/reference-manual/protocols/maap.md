@@ -95,6 +95,10 @@ execution group before consuming worker delivery ownership. Terminal context is
 retained before optional result installation; completed-hook/audit failures stay
 typed errors, not a reason to resubmit the performed action. Exact duplicate
 delivery does not invoke those gates again or count another applied execution.
+If required auditing is disabled while a native shell action runs, a refused
+post-hook start leaves the original action status and raw result intact. The
+hook does not launch and the affected turn cannot continue. Restoring logging
+does not rerun the command or the hook.
 Retirement handoff witnesses identify exact immutable original-conversation
 evidence, not merely a turn or persistence key. Repeating the same owned snapshot
 does not enqueue another candidate; changed evidence requires distinct acceptance.
