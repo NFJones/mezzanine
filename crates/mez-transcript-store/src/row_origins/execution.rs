@@ -151,7 +151,7 @@ impl AgentTranscriptStore {
                  CREATE INDEX execution_sources_sequence ON execution_sources(sequence);
                  PRAGMA user_version=5;",
             )?;
-        } else if version != 5 {
+        } else if !matches!(version, 5 | 6) {
             return Err(invalid("original execution requires indexed accounting"));
         }
         for source in sources {

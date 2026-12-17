@@ -23,7 +23,7 @@ type ReceiptRowClaims<'a> = BTreeMap<(&'a str, u64), &'a TranscriptEntry>;
 /// It does not bind SQLite's VFS or journal I/O to a directory descriptor.
 pub(super) struct ReconciledOrdinaryAppend {
     pub(super) raw: crate::store::ReconciledRawTranscript,
-    connection: Connection,
+    pub(super) connection: Connection,
     placement: PlacementSelection,
 }
 
@@ -280,7 +280,8 @@ impl AgentTranscriptStore {
         &self,
         batch: &TranscriptAppendBatch,
         lease: &File,
-        extension: Option<crate::store::ValidatedRawExtension>,
+        mut extension: Option<crate::store::ValidatedRawExtension>,
+        receipt: &AppendReceipt,
         check_owner: impl Fn() -> Result<()>,
     ) -> Result<(usize, ReconciledOrdinaryAppend)> {
         let Some(accounting) = batch.row_accounting() else {
@@ -300,6 +301,14 @@ impl AgentTranscriptStore {
         #[cfg(any(test, feature = "test-support"))]
         self.check_transcript_append_failure_for_tests()
             .map_err(before_raw)?;
+        if let Some(extension) = &mut extension {
+            self.check_acquired_conversation_lock(batch.conversation_id(), lease)
+                .map_err(before_raw)?;
+            check_owner().map_err(before_raw)?;
+            extension.present = self
+                .arm_sealed_suffix(batch, extension, &receipt.suffix_owner())
+                .map_err(before_raw)?;
+        }
         let rows = batch.entries().iter().collect::<Vec<_>>();
         let (bytes, source) = self
             .reconcile_conversation_rows_locked(
@@ -324,6 +333,7 @@ impl AgentTranscriptStore {
                 batch,
                 accounting,
                 &source,
+                receipt,
                 lease,
                 &check_owner,
             )
@@ -344,6 +354,7 @@ impl AgentTranscriptStore {
         batch: &TranscriptAppendBatch,
         accounting: &crate::TranscriptAppendAccounting,
         source: &crate::store::ReconciledRawTranscript,
+        receipt: &AppendReceipt,
         lease: &File,
         check_owner: &impl Fn() -> Result<()>,
     ) -> Result<(Connection, PlacementSelection)> {
@@ -383,6 +394,7 @@ impl AgentTranscriptStore {
             }
         }
         self.publish_row_digests_in_transaction(&transaction, batch)?;
+        self.publish_raw_cut(&transaction, batch, source, &receipt.suffix_owner())?;
         placement.check()?;
         check_owner()?;
         self.check_acquired_conversation_lock(batch.conversation_id(), lease)?;
@@ -569,7 +581,7 @@ impl AgentTranscriptStore {
         .map_err(|error| recovered(error.at_ordinary_append_stage(Stage::ReceiptAdmission)))?;
         let extension = admitted.extension.take();
         let (bytes, source) = self
-            .reconcile_ordinary_accounting_locked(batch, &lease, extension, || {
+            .reconcile_ordinary_accounting_locked(batch, &lease, extension, &receipt, || {
                 self.check_append_receipt_root(&admitted.root)?;
                 check_selection()
             })
@@ -606,20 +618,30 @@ impl AgentTranscriptStore {
         lease: &File,
     ) -> Result<bool> {
         let mut receipts = self.read_locked_append_receipts(&[cid])?;
+        let pending = self.preflight_sealed_suffix(
+            cid,
+            receipts
+                .iter()
+                .map(|(_, r, rows)| (r.suffix_owner(), rows.as_slice())),
+        )?;
         if !receipts.iter().any(|(_, receipt, _)| {
             receipt.row_accounting.is_some() || receipt.initial_replay_epoch.is_some()
         }) {
             return Ok(false);
         }
         let claimed = ordinary_receipt_claims(&receipts)?;
-        let mut already_complete = receipts
-            .iter()
-            .all(|(_, receipt, _)| receipt.row_accounting.is_some());
+        let mut already_complete = pending.is_none()
+            && receipts
+                .iter()
+                .all(|(_, receipt, _)| receipt.row_accounting.is_some());
         for (_, receipt, _) in &receipts {
             if receipt.row_accounting.is_some() {
                 let batch = receipt.batch()?;
                 self.ordinary_accounting_state_locked(&batch)?;
-                already_complete &= self.replay_cut_covers_complete_accounting_locked(&batch)?;
+                if pending.is_none() {
+                    already_complete &=
+                        self.replay_cut_covers_complete_accounting_locked(&batch)?;
+                }
             }
         }
         if already_complete {
@@ -628,17 +650,21 @@ impl AgentTranscriptStore {
             // Actual off-actor settlement still validates exact archive bytes.
             return Ok(false);
         }
-        let committed_count = match self.inspect_claimed_transcript_rows_locked(cid, |sequence| {
-            claimed.get(&(cid, sequence)).copied()
-        }) {
-            Ok((count, true)) => count,
-            Ok((_, false)) => {
-                return Err(TranscriptStoreError::conflict(
-                    "replay recovery receipt conflicts with durable source",
-                ));
+        let committed_count = if let Some((count, _)) = &pending {
+            *count
+        } else {
+            match self.inspect_claimed_transcript_rows_locked(cid, |sequence| {
+                claimed.get(&(cid, sequence)).copied()
+            }) {
+                Ok((count, true)) => count,
+                Ok((_, false)) => {
+                    return Err(TranscriptStoreError::conflict(
+                        "replay recovery receipt conflicts with durable source",
+                    ));
+                }
+                Err(error) if error.kind() == crate::TranscriptStoreErrorKind::NotFound => 0,
+                Err(error) => return Err(error),
             }
-            Err(error) if error.kind() == crate::TranscriptStoreErrorKind::NotFound => 0,
-            Err(error) => return Err(error),
         };
         // Preflight every typed initial claim before changing rows or roots.
         // These helpers share this held lease; global preflight would reacquire
@@ -652,7 +678,15 @@ impl AgentTranscriptStore {
                 )?;
             }
         }
-        receipts.sort_by_key(|(_, receipt, _)| (receipt.first_sequence, receipt.generation));
+        receipts.sort_by_key(|(_, receipt, _)| {
+            (
+                pending
+                    .as_ref()
+                    .is_some_and(|(_, id)| receipt.suffix_owner() != *id),
+                receipt.first_sequence,
+                receipt.generation,
+            )
+        });
         for (_, receipt, _) in receipts {
             if receipt.initial_replay_epoch.is_some() {
                 let batch = receipt.batch()?;
@@ -660,8 +694,20 @@ impl AgentTranscriptStore {
                 self.settle_prepared_transcript_receipt_locked(&batch, &receipt, lease, None)?;
             } else if receipt.row_accounting.is_some() {
                 let batch = receipt.batch()?;
-                let (_, source) =
-                    self.reconcile_ordinary_accounting_locked(&batch, lease, None, || Ok(()))?;
+                let extension = match self.warm_overlap(cid, batch.entries(), true)? {
+                    Some((_, true, extension)) => extension,
+                    Some(_) => {
+                        return Err(TranscriptStoreError::conflict("replay overlap changed"));
+                    }
+                    None => None,
+                };
+                let (_, source) = self.reconcile_ordinary_accounting_locked(
+                    &batch,
+                    lease,
+                    extension,
+                    &receipt,
+                    || Ok(()),
+                )?;
                 self.settle_prepared_transcript_receipt_locked(
                     &batch,
                     &receipt,

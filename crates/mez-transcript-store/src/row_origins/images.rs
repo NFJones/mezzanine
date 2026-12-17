@@ -192,8 +192,13 @@ impl AgentTranscriptStore {
             }
         }
         let origins = self.transcript_row_origins_locked(conversation, rows)?;
+        // Legacy capture can add previously absent placement. Verify the old
+        // physical generation first, then invalidate atomically with capture.
+        self.sealed_reader(conversation)?;
         let mut connection = self.open_row_origins_locked(conversation)?;
         let transaction = connection.transaction()?;
+        let version = transaction.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        crate::store::raw_frontier::invalidate(&transaction, version)?;
         for (sequence, origin) in &origins {
             let previous: Option<String> = transaction
                 .query_row(
@@ -394,6 +399,7 @@ impl AgentTranscriptStore {
 /// fresh source proof or adopts changed bytes as an append commitment.
 pub fn forget_row_digests(connection: &Connection, sequence: Option<u64>) -> Result<()> {
     let version: u32 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    crate::store::raw_frontier::invalidate(connection, version)?;
     if version >= 4 {
         if version >= 5 {
             if let Some(sequence) = sequence {

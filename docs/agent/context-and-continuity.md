@@ -320,6 +320,16 @@ slots fail visibly. Existing summary text limits stay at one MiB; the v3 file
 allows sixteen MiB to accommodate accounting metadata during migration.
 Accounting remains outside model messages and billed usage.
 
+For larger conversations, ordinary saves check the active tail, any rows they
+overlap and the new bytes on the synced writer. They don't reread untouched
+sealed rows on every save. An external edit to one of those rows can be detected
+**after a later save succeeds**. Reading that history, reopening it cold, or
+repairing its index checks the original seals and refuses damaged data. Keep
+`history.tsv`, `row-origins.sqlite3` and any pending append receipts together;
+deleting the index database also loses required occurrence and seal evidence.
+After an interrupted write, only the original receipt can complete its exact
+partial bytes. Recovery does not rerun provider requests or actions.
+
 A loop captured from a historical prefix keeps its original summary and exact
 selected raw window as typed memory-only history, including original occurrence
 placement and producer fields. Covered task dependencies stay in copy backing,

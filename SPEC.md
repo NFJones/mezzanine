@@ -12103,6 +12103,33 @@ with their fingerprints. These descriptors MUST travel with saved conversation
 state; they MUST NOT permit lifetime archive decoding or covered-source expansion
 as a fallback.
 
+Projection version 6 adds physical frame seals, a committed frontier and a
+rebuildable sequence locator. New ordinary accounting converts at 128 rows or
+one MiB after checking the complete framed RAW image, deferring conversion
+while another retained receipt can add original placement. `history.tsv` remains the
+only transcript source. Each newline-terminated frame is one segment; the last
+frame is active up to one MiB. A larger frame is sealed separately with an empty
+active tail. Seals bind the conversation and occurrence namespace, chronology,
+offsets, exact physical bytes and original placement evidence. A reader MUST
+verify consumed segments against the committed seals. Cold adoption, migration
+and repair MUST check the entire committed image. Repair MAY regenerate offsets
+and proof nodes but MUST NOT replace the committed seals to fit changed data.
+Unconverted history retains complete checks. Neither a locator nor a file
+length, timestamp or cached digest alone proves any row.
+
+Warm ordinary receipt admission, commit, standalone settlement and late
+acknowledgment MAY omit untouched sealed segments. Out-of-band damage
+to such bytes can therefore be detected **after** an append acknowledgment.
+This exception MUST NOT cover active or overlapping frames, the newly synced
+suffix, or the writer's original proposal and accounting. Missing or conflicting
+authority MUST refuse use. A physical suffix intent binds the original cut,
+receipt generation and proposal digest before any converted RAW extension.
+Only that retained receipt MAY resume an exact byte prefix, including a split
+UTF-8 character or missing newline. A contiguous suffix of one proposal MAY
+share a RAW sync; the writer MUST recheck its synced source and durably publish
+accounting before retiring the receipt. No replay cut or other batch can supply
+that acknowledgment. Existing receipt codecs and custody fences are unchanged.
+
 Repaired authored estimates MUST use that same occurrence-bound cost projection
 on subsequent replay. The raw envelope's format and occurrence remain validated
 before cache selection; cached costs MUST be checked against actual rendering.

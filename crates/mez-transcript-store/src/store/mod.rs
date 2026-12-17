@@ -13,6 +13,7 @@ mod frozen_copy;
 mod legacy_fixtures;
 mod presentation_append;
 mod presentation_retention;
+pub(crate) mod raw_frontier;
 pub use presentation_retention::PresentationRetentionClaim;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -50,6 +51,7 @@ pub(super) struct ReconciledRawTranscript {
     path: PathBuf,
     file: std_fs::File,
     appended_image: Option<(u64, [u8; 32])>,
+    cut: Option<raw_frontier::Cut>,
 }
 
 /// A checked admission image for an entirely new suffix under the same lease.
@@ -58,6 +60,7 @@ pub(super) struct ValidatedRawExtension {
     source: ReconciledRawTranscript,
     committed: u64,
     digest: Sha256,
+    pub(crate) present: u64,
 }
 
 /// Placement observed on the original append descriptor immediately before writing.
@@ -921,6 +924,7 @@ impl AgentTranscriptStore {
     pub fn under_config_root(config_root: impl Into<PathBuf>) -> Self {
         Self {
             handle_identity: Arc::new(()),
+            raw_frontiers: Default::default(),
             root: config_root.into().join("agent-sessions"),
             saved_session_retention: default_saved_session_retention_policy(),
             presentation_compaction_threshold: PRESENTATION_CLEAR_TAIL_COMPACT_BYTES,
@@ -1016,6 +1020,7 @@ impl AgentTranscriptStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             handle_identity: Arc::new(()),
+            raw_frontiers: Default::default(),
             root: root.into(),
             saved_session_retention: default_saved_session_retention_policy(),
             presentation_compaction_threshold: PRESENTATION_CLEAR_TAIL_COMPACT_BYTES,
@@ -1362,6 +1367,10 @@ impl AgentTranscriptStore {
             }
             _ => {
                 catalog::note_exact_repair();
+                raw_frontier::verify_directory(
+                    &self.session_dir_for(conversation_id)?,
+                    conversation_id,
+                )?;
                 self.upsert_catalog_from_files(conversation_id, None)?;
                 let Some(record) = catalog::record(self, conversation_id)? else {
                     return Ok(None);
@@ -1712,10 +1721,14 @@ impl AgentTranscriptStore {
             return Ok((0, None));
         }
         let mut bytes = 0usize;
-        let verify_appended_image = extension.is_some();
+        let present = extension.as_ref().map_or(0, |e| e.present);
+        let cut = extension.as_ref().and_then(|e| e.source.cut.clone());
+        // Retain a physical image for conversion even for an empty archive
+        // or a mixed retry. Small legacy retries retain their strict scan.
+        let verify_appended_image = publish_catalog_at_batch_end && cut.is_none();
         let (mut path, mut source, committed, matched, validated_raw) =
             if let Some(extension) = extension {
-                if entries[0].sequence <= extension.committed {
+                if cut.is_none() && entries[0].sequence <= extension.committed {
                     return Err(TranscriptStoreError::invalid_state(
                         "validated transcript extension overlaps its admission prefix",
                     ));
@@ -1724,16 +1737,13 @@ impl AgentTranscriptStore {
                     extension.source.path,
                     Some(extension.source.file),
                     extension.committed,
-                    0,
+                    entries.partition_point(|entry| entry.sequence <= extension.committed),
                     extension.digest,
                 )
             } else {
-                let path = self.existing_transcript_path_for(conversation_id)?;
+                let path = self.selected_raw_path(conversation_id)?;
                 let mut source = match std_fs::symlink_metadata(&path) {
-                    Ok(_) => Some(Self::open_checked_raw_transcript(
-                        &path,
-                        OpenOptions::new().read(true),
-                    )?),
+                    Ok(_) => Some(self.reconciliation_reader(conversation_id, &path)?),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                     Err(error) => return Err(error.into()),
                 };
@@ -1805,13 +1815,62 @@ impl AgentTranscriptStore {
                     lease,
                     &check_admitted_root,
                 )?;
-                if source.is_some() {
+                if let Some(cut) = &cut {
+                    cut.recheck(self, conversation_id, &writer.file, entries)?;
+                    if writer.file.metadata()?.len() != cut.end + present {
+                        return Err(TranscriptStoreError::conflict(
+                            "interrupted RAW suffix changed",
+                        ));
+                    }
+                    if !self.summary_matches_cut(conversation_id, cut)? {
+                        self.repair_sealed_summary(conversation_id, &writer.file, cut)?;
+                        check_admitted_root()?;
+                        self.check_acquired_conversation_lock(conversation_id, lease)?;
+                        cut.recheck(self, conversation_id, &writer.file, entries)?;
+                    }
+                } else if source.is_some() {
                     self.check_raw_image(
                         conversation_id,
                         &writer,
                         prefix_digest,
                         "transcript raw bytes changed before extension",
                     )?;
+                    // On a legacy partial retry, a crash may have torn the
+                    // derived sidecar. Repair before the next row consumes it.
+                    if publish_catalog_at_batch_end
+                        && matched != 0
+                        && let Err(error) = self.read_summary_sidecar(conversation_id)
+                    {
+                        if error.kind() != TranscriptStoreErrorKind::InvalidArgs
+                            && error.io_kind() != Some(std::io::ErrorKind::InvalidData)
+                        {
+                            return Err(error);
+                        }
+                        let mut input = &writer.file;
+                        input.rewind()?;
+                        let mut summary = ConversationSummaryAccumulator::default();
+                        Self::visit_validated_transcript(conversation_id, input, |row| {
+                            summary.observe(&row)
+                        })?;
+                        self.check_raw_image(
+                            conversation_id,
+                            &writer,
+                            prefix_digest,
+                            "transcript raw bytes changed during summary repair",
+                        )?;
+                        check_admitted_root()?;
+                        self.check_acquired_conversation_lock(conversation_id, lease)?;
+                        if let Some(mut summary) = summary.finish() {
+                            summary.project_root =
+                                saved_session_project_root(summary.directory.as_deref());
+                            self.write_summary_sidecar(&summary)?;
+                        }
+                    }
+                    // No-op retries, conflicts and gaps must leave the sealed
+                    // generation intact. Only a real direct extension changes it.
+                    if !publish_catalog_at_batch_end {
+                        self.prepare_unindexed_append(conversation_id)?;
+                    }
                 }
                 path = writer.path;
                 source = Some(writer.file);
@@ -1821,6 +1880,14 @@ impl AgentTranscriptStore {
             })?;
             check_admitted_root()?;
             self.check_selected_raw_transcript(conversation_id, &path, file)?;
+            if cut.is_some() {
+                bytes = self.write_sealed_suffix(&entries[matched..], file, present, || {
+                    check_admitted_root()?;
+                    self.check_acquired_conversation_lock(conversation_id, lease)
+                })?;
+                self.check_selected_raw_transcript(conversation_id, &path, file)?;
+                break;
+            }
             bytes = bytes.saturating_add(self.write_transcript_row_locked(
                 entry,
                 file,
@@ -1864,16 +1931,30 @@ impl AgentTranscriptStore {
             self.check_acquired_conversation_lock(conversation_id, lease)?;
             self.check_selected_raw_transcript(conversation_id, &path, file)?;
             file.sync_all()?;
+            #[cfg(test)]
+            raw_frontier::WORK.with_borrow_mut(|w| w.syncs += 1);
             file.set_permissions(std_fs::Permissions::from_mode(0o600))?;
-            file.rewind()?;
-            let mut summary = ConversationSummaryAccumulator::default();
-            Self::visit_validated_transcript(conversation_id, &mut *file, |row| {
-                summary.observe(&row);
-            })?;
-            self.check_selected_raw_transcript(conversation_id, &path, file)?;
-            if let Some(mut summary) = summary.finish() {
-                summary.project_root = saved_session_project_root(summary.directory.as_deref());
-                self.write_summary_sidecar(&summary)?;
+            let current = match &cut {
+                Some(cut) if bytes == 0 => self.summary_matches_cut(conversation_id, cut)?,
+                Some(_) => true,
+                None => false,
+            };
+            if !current {
+                raw_frontier::verified_file(
+                    &self.session_dir_for(conversation_id)?,
+                    conversation_id,
+                    true,
+                )?;
+                file.rewind()?;
+                let mut summary = ConversationSummaryAccumulator::default();
+                Self::visit_validated_transcript(conversation_id, &mut *file, |row| {
+                    summary.observe(&row);
+                })?;
+                self.check_selected_raw_transcript(conversation_id, &path, file)?;
+                if let Some(mut summary) = summary.finish() {
+                    summary.project_root = saved_session_project_root(summary.directory.as_deref());
+                    self.write_summary_sidecar(&summary)?;
+                }
             }
             if !publish_catalog_at_batch_end {
                 self.upsert_catalog_from_files(conversation_id, None)?;
@@ -1894,13 +1975,14 @@ impl AgentTranscriptStore {
         }
         let appended_image = appended_digest
             .zip(entries.last())
-            .map(|(digest, row)| (row.sequence, digest.finalize().into()));
+            .map(|(digest, row)| (committed.max(row.sequence), digest.finalize().into()));
         Ok((
             bytes,
             source.map(|file| ReconciledRawTranscript {
                 path,
                 file,
                 appended_image,
+                cut,
             }),
         ))
     }
@@ -3905,7 +3987,7 @@ impl AgentTranscriptStore {
         path: &Path,
         file: &std_fs::File,
     ) -> Result<()> {
-        if self.existing_transcript_path_for(conversation_id)? != path {
+        if self.selected_raw_path(conversation_id)? != path {
             return Err(TranscriptStoreError::conflict(
                 "transcript raw file changed during reconciliation",
             ));
@@ -3993,6 +4075,7 @@ impl AgentTranscriptStore {
             path,
             file,
             appended_image: None,
+            cut: None,
         })
     }
 
@@ -4008,11 +4091,17 @@ impl AgentTranscriptStore {
         changed_message: &'static str,
     ) -> Result<()> {
         let mut file = &writer.file;
-        self.check_selected_raw_transcript(conversation_id, &writer.path, file)?;
+        self.check_reconciled_raw_source_locked(conversation_id, writer)?;
         let before = file.metadata()?;
         file.rewind()?;
         let mut digest = Sha256::new();
         let mut scratch = [0; 8192];
+        #[cfg(test)]
+        raw_frontier::WORK.with_borrow_mut(|w| {
+            w.passes += 1;
+            w.read += before.len();
+            w.hashed += before.len();
+        });
         let complete = {
             let mut prefix = file.take(before.len());
             while prefix.limit() != 0 {
@@ -4024,7 +4113,7 @@ impl AgentTranscriptStore {
             }
             prefix.limit() == 0
         };
-        self.check_selected_raw_transcript(conversation_id, &writer.path, file)?;
+        self.check_reconciled_raw_source_locked(conversation_id, writer)?;
         let actual: [u8; 32] = digest.finalize().into();
         if !complete
             || actual != expected
@@ -4055,6 +4144,7 @@ impl AgentTranscriptStore {
 
     /// Appends one validated transcript entry while its conversation lock is held.
     fn append_one_locked(&self, entry: &TranscriptEntry) -> Result<usize> {
+        self.prepare_unindexed_append(&entry.conversation_id)?;
         let path = self.prepare_transcript_append_locked(&entry.conversation_id)?;
         let mut file = Self::open_checked_raw_transcript(
             &path,
@@ -4086,6 +4176,8 @@ impl AgentTranscriptStore {
             )));
         }
         file.sync_all()?;
+        #[cfg(test)]
+        raw_frontier::WORK.with_borrow_mut(|w| w.syncs += 1);
         file.set_permissions(std_fs::Permissions::from_mode(0o600))?;
         #[cfg(any(test, feature = "test-support"))]
         if self
@@ -4691,15 +4783,9 @@ impl AgentTranscriptStore {
     ///
     /// Returns a not-found error when the conversation file does not exist.
     pub fn inspect(&self, conversation_id: &str) -> Result<Vec<TranscriptEntry>> {
-        let path = self.existing_transcript_path_for(conversation_id)?;
-        if !path.exists() {
-            return Err(TranscriptStoreError::new(
-                TranscriptStoreErrorKind::NotFound,
-                "conversation transcript not found",
-            ));
-        }
         let mut data = String::new();
-        std_fs::File::open(path)?.read_to_string(&mut data)?;
+        self.history_reader(conversation_id)?
+            .read_to_string(&mut data)?;
         data.lines()
             .filter(|line| !line.trim().is_empty())
             .map(decode_archive_transcript_entry)
@@ -4719,8 +4805,7 @@ impl AgentTranscriptStore {
         conversation_id: &str,
         mut stable: Option<&mut crate::StableRecordCapture>,
     ) -> Result<u64> {
-        let path = self.existing_transcript_path_for(conversation_id)?;
-        let file = std_fs::File::open(path)?;
+        let file = self.history_reader(conversation_id)?;
         Self::visit_validated_transcript(conversation_id, file, |entry| {
             if let Some(stable) = stable.as_deref_mut() {
                 stable.observe(&entry);
@@ -4738,19 +4823,15 @@ impl AgentTranscriptStore {
         committed_prefix_required: bool,
         mut stable: Option<&mut crate::StableRecordCapture>,
     ) -> Result<Vec<TranscriptEntry>> {
-        let path = self.existing_transcript_path_for(conversation_id)?;
-        let file = match std_fs::File::open(path) {
+        let file = match self.history_reader(conversation_id) {
             Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(error) if error.kind() == TranscriptStoreErrorKind::NotFound => {
                 if count == 0 && !committed_prefix_required {
                     return Ok(Vec::new());
                 }
-                return Err(TranscriptStoreError::new(
-                    TranscriptStoreErrorKind::NotFound,
-                    "conversation transcript not found",
-                ));
+                return Err(error);
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(error),
         };
         let mut tail = std::collections::VecDeque::new();
         Self::visit_validated_transcript(conversation_id, file, |entry| {
@@ -4786,6 +4867,9 @@ impl AgentTranscriptStore {
         entries: &[TranscriptEntry],
         capture_extension: bool,
     ) -> Result<(u64, bool, Option<ValidatedRawExtension>)> {
+        if let Some(observation) = self.warm_overlap(conversation_id, entries, capture_extension)? {
+            return Ok(observation);
+        }
         let first = entries.first().map(|entry| entry.sequence);
         let mut digest = Sha256::new();
         let (count, matches, source) = self.scan_claimed_transcript_rows_locked(
@@ -4803,6 +4887,7 @@ impl AgentTranscriptStore {
                 source,
                 committed: count,
                 digest,
+                present: 0,
             });
         Ok((count, matches, extension))
     }
@@ -4813,7 +4898,11 @@ impl AgentTranscriptStore {
         conversation_id: &str,
         entries: &[TranscriptEntry],
         source: &ReconciledRawTranscript,
+        db: &rusqlite::Connection,
     ) -> Result<(u64, bool)> {
+        if let Some(cut) = &source.cut {
+            return self.verify_warm_settlement(conversation_id, source, entries, cut, db);
+        }
         if let Some((count, digest)) = source.appended_image {
             self.check_raw_image(
                 conversation_id,
@@ -4845,7 +4934,7 @@ impl AgentTranscriptStore {
         conversation_id: &str,
         source: &ReconciledRawTranscript,
     ) -> Result<()> {
-        let selected = self.existing_transcript_path_for(conversation_id)?;
+        let selected = self.selected_raw_path(conversation_id)?;
         // Publishing the row-origins marker can promote the flat archive by
         // rename. Only that direction is valid here, and only for the same inode.
         if selected != source.path
@@ -4877,8 +4966,9 @@ impl AgentTranscriptStore {
         digest: Option<&mut Sha256>,
         mut expected: impl FnMut(u64) -> Option<&'a TranscriptEntry>,
     ) -> Result<(u64, bool, ReconciledRawTranscript)> {
-        let path = self.existing_transcript_path_for(conversation_id)?;
-        let file = Self::open_checked_raw_transcript(&path, OpenOptions::new().read(true))
+        let path = self.selected_raw_path(conversation_id)?;
+        let file = self
+            .reconciliation_reader(conversation_id, &path)
             .map_err(|error| {
                 if error.io_kind() == Some(std::io::ErrorKind::NotFound) {
                     TranscriptStoreError::new(
@@ -4916,6 +5006,7 @@ impl AgentTranscriptStore {
                 path,
                 file,
                 appended_image: None,
+                cut: None,
             },
         ))
     }
@@ -4948,9 +5039,18 @@ impl AgentTranscriptStore {
         mut digest: Option<&mut Sha256>,
         mut observe: impl FnMut(TranscriptEntry),
     ) -> Result<u64> {
+        #[cfg(test)]
+        raw_frontier::WORK.with_borrow_mut(|w| w.passes += 1);
         let mut reader = BufReader::new(file);
         let mut line = String::new();
         while reader.read_line(&mut line)? != 0 {
+            #[cfg(test)]
+            raw_frontier::WORK.with_borrow_mut(|w| {
+                w.read += line.len() as u64;
+                if digest.is_some() {
+                    w.hashed += line.len() as u64;
+                }
+            });
             if !line.ends_with('\n') {
                 return Err(TranscriptStoreError::invalid_state(
                     "restored transcript has an unterminated row",
@@ -4980,15 +5080,8 @@ impl AgentTranscriptStore {
         &self,
         conversation_id: &str,
     ) -> Result<Vec<TranscriptEntry>> {
-        let path = self.existing_transcript_path_for(conversation_id)?;
-        if !path.exists() {
-            return Err(TranscriptStoreError::new(
-                TranscriptStoreErrorKind::NotFound,
-                "conversation transcript not found",
-            ));
-        }
         let mut entries = Vec::new();
-        let mut reader = BufReader::new(std_fs::File::open(path)?);
+        let mut reader = BufReader::new(self.history_reader(conversation_id)?);
         let mut line = String::new();
         while reader.read_line(&mut line)? != 0 {
             if !line.ends_with('\n') {
@@ -5092,7 +5185,7 @@ impl AgentTranscriptStore {
         let mut line = String::new();
         let mut expected = 0u64;
         if path.exists() {
-            let mut reader = BufReader::new(std_fs::File::open(path)?);
+            let mut reader = BufReader::new(self.history_reader(conversation_id)?);
             while reader.read_line(&mut line)? != 0 {
                 if !line.ends_with('\n') {
                     return Err(TranscriptStoreError::invalid_state(
@@ -5151,15 +5244,8 @@ impl AgentTranscriptStore {
         conversation_id: &str,
         through_sequence: u64,
     ) -> Result<Vec<TranscriptEntry>> {
-        let path = self.existing_transcript_path_for(conversation_id)?;
-        if !path.exists() {
-            return Err(TranscriptStoreError::new(
-                TranscriptStoreErrorKind::NotFound,
-                "conversation transcript not found",
-            ));
-        }
         let mut entries = Vec::new();
-        let mut reader = BufReader::new(std_fs::File::open(path)?);
+        let mut reader = BufReader::new(self.history_reader(conversation_id)?);
         let mut line = String::new();
         while reader.read_line(&mut line)? != 0 {
             if !line.ends_with('\n') {
@@ -5774,14 +5860,7 @@ impl AgentTranscriptStore {
                 "recent transcript byte limit must be non-zero",
             ));
         }
-        let path = self.existing_transcript_path_for(conversation_id)?;
-        if !path.exists() {
-            return Err(TranscriptStoreError::new(
-                TranscriptStoreErrorKind::NotFound,
-                "conversation transcript not found",
-            ));
-        }
-        let mut file = std_fs::File::open(path)?;
+        let mut file = self.history_reader(conversation_id)?;
         let length = file.metadata()?.len();
         let start = length.saturating_sub(max_bytes);
         let seek_start = if start > 0 {
@@ -5835,15 +5914,9 @@ impl AgentTranscriptStore {
         if max_entries == 0 {
             return Ok(Vec::new());
         }
-        let path = self.existing_transcript_path_for(conversation_id)?;
-        if !path.exists() {
-            return Err(TranscriptStoreError::new(
-                TranscriptStoreErrorKind::NotFound,
-                "conversation transcript not found",
-            ));
-        }
+        let mut file = self.history_reader(conversation_id)?;
         let mut first_line = String::new();
-        BufReader::new(std_fs::File::open(&path)?).read_line(&mut first_line)?;
+        BufReader::new(&file).read_line(&mut first_line)?;
         if !first_line.is_empty() && {
             let first = decode_archive_transcript_entry(first_line.trim_end_matches(['\r', '\n']))?;
             first.sequence != 1 || first.conversation_id != conversation_id
@@ -5853,7 +5926,6 @@ impl AgentTranscriptStore {
             ));
         }
         const READ_CHUNK_BYTES: usize = 64 * 1024;
-        let mut file = std_fs::File::open(path)?;
         let mut position = file.metadata()?.len();
         if position > 0 {
             file.seek(SeekFrom::End(-1))?;
@@ -5913,8 +5985,7 @@ impl AgentTranscriptStore {
         conversation_id: &str,
         through_sequence: u64,
     ) -> Result<Vec<TranscriptEntry>> {
-        let path = self.existing_transcript_path_for(conversation_id)?;
-        let mut file = std_fs::File::open(path)?;
+        let mut file = self.history_reader(conversation_id)?;
         let mut position = file.metadata()?.len();
         if position > 0 {
             file.seek(SeekFrom::End(-1))?;
@@ -6009,21 +6080,14 @@ impl AgentTranscriptStore {
     /// coherent snapshot, while an unsynchronized caller keeps the pre-existing
     /// behaviour of observing whatever the durable file currently contains.
     pub fn next_sequence(&self, conversation_id: &str) -> Result<u64> {
-        let path = self.existing_transcript_path_for(conversation_id)?;
-        let length = match std_fs::metadata(&path) {
-            Ok(metadata) => metadata.len(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Err(TranscriptStoreError::new(
-                    TranscriptStoreErrorKind::NotFound,
-                    "conversation transcript not found",
-                ));
-            }
-            Err(error) => return Err(error.into()),
-        };
+        if let Some(next) = self.sealed_next_sequence(conversation_id)? {
+            return Ok(next);
+        }
+        let mut file = self.history_reader(conversation_id)?;
+        let length = file.metadata()?.len();
         if length == 0 {
             return Ok(1);
         }
-        let mut file = std_fs::File::open(&path)?;
         let record_start = self.last_complete_record_start(&mut file, length)?;
         let mut record = Vec::new();
         file.seek(SeekFrom::Start(record_start))?;
@@ -7412,7 +7476,7 @@ impl AgentTranscriptStore {
             return Ok(Vec::new());
         }
         let mut bytes = Vec::new();
-        std_fs::File::open(path)?
+        self.history_reader(conversation_id)?
             .take(max_bytes)
             .read_to_end(&mut bytes)?;
         bytes
@@ -7746,6 +7810,13 @@ impl AgentTranscriptStore {
     /// the owning module so callers receive typed results instead of relying
     /// on duplicated control-flow logic.
     pub(super) fn existing_transcript_path_for(&self, conversation_id: &str) -> Result<PathBuf> {
+        raw_frontier::verify_directory(&self.session_dir_for(conversation_id)?, conversation_id)?;
+        self.selected_raw_path(conversation_id)
+    }
+
+    /// Path identity only. History consumers must use the verified selector;
+    /// the append lane checks the original descriptor and selected spans itself.
+    pub(crate) fn selected_raw_path(&self, conversation_id: &str) -> Result<PathBuf> {
         let path = self.transcript_path_for(conversation_id)?;
         if path.try_exists()? {
             return Ok(path);

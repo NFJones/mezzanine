@@ -223,6 +223,20 @@ impl ArchiveCut {
         allow_absent: bool,
     ) -> Result<()> {
         self.validate()?;
+        if !full
+            && let Some(bytes) = store.visit_sealed_window(
+                cid,
+                self.through_sequence,
+                self.byte_offset,
+                ANCHOR_BYTES,
+                None,
+            )?
+        {
+            if payload::digest(&bytes) != self.anchor_sha256 {
+                return Err(invalid("archive cut boundary changed"));
+            }
+            return self.verify_last_image(store, cid);
+        }
         let Some(mut file) = open_archive(store, cid, allow_absent && self.through_sequence == 0)?
         else {
             return Ok(());
@@ -233,6 +247,15 @@ impl ArchiveCut {
         if anchor(&mut file, self.byte_offset)? != self.anchor_sha256 {
             return Err(invalid("archive cut boundary changed"));
         }
+        self.verify_last_image(store, cid)?;
+        if full && prefix_digest(&mut file, &Self::empty(), self.byte_offset)? != self.prefix_sha256
+        {
+            return Err(invalid("frozen archive prefix changed before publication"));
+        }
+        Ok(())
+    }
+
+    fn verify_last_image(&self, store: &AgentTranscriptStore, cid: &str) -> Result<()> {
         if let Some(expected) = &self.last_row
             && store
                 .indexed_row_reference_locked(cid, expected.sequence)?
@@ -240,10 +263,6 @@ impl ArchiveCut {
                 != Some(expected)
         {
             return Err(invalid("required archive cut image changed or disappeared"));
-        }
-        if full && prefix_digest(&mut file, &Self::empty(), self.byte_offset)? != self.prefix_sha256
-        {
-            return Err(invalid("frozen archive prefix changed before publication"));
         }
         Ok(())
     }
@@ -567,6 +586,79 @@ fn read_window(
     allow_absent: bool,
     identity: Option<&ReplayEpochIdentity>,
 ) -> Result<Window> {
+    cut.validate()?;
+    let mut window = Window {
+        rows: Vec::new(),
+        ends: Vec::new(),
+    };
+    let prior = identity.and_then(|identity| {
+        store
+            .replay_tail_cache
+            .0
+            .lock()
+            .ok()?
+            .as_ref()
+            .filter(|cached| {
+                cached.conversation == cid && &cached.identity == identity && &cached.cut == cut
+            })
+            .cloned()
+    });
+    let mut retained = Vec::new();
+    if let Some(bytes) = store.visit_sealed_window(
+        cid,
+        cut.through_sequence,
+        cut.byte_offset,
+        ANCHOR_BYTES,
+        Some(&mut |frame, end| {
+            let index = window.rows.len();
+            let cached = prior.as_ref().and_then(|prior| {
+                let start = usize::try_from(end.checked_sub(cut.byte_offset)?)
+                    .ok()?
+                    .checked_sub(frame.len())?;
+                (prior.window.ends.get(index) == Some(&end)
+                    && prior.bytes.get(start..start + frame.len()) == Some(frame))
+                .then(|| prior.window.rows[index].clone())
+            });
+            let row = match cached {
+                Some(row) => row,
+                None => {
+                    let line = std::str::from_utf8(frame)
+                        .map_err(|_| invalid("invalid archive tail encoding"))?;
+                    decode_archive_transcript_entry(line.trim_end_matches(['\r', '\n']))?
+                }
+            };
+            if row.conversation_id != cid || row.sequence != cut.through_sequence + index as u64 + 1
+            {
+                return Err(invalid("archive tail is missing, reordered or foreign"));
+            }
+            if end - cut.byte_offset <= MAX_CACHED_TAIL_BYTES as u64 {
+                retained.extend_from_slice(frame);
+            }
+            cut.reject_reentry(store, cid, &row)?;
+            window.rows.push(row);
+            window.ends.push(end);
+            Ok(())
+        }),
+    )? {
+        if payload::digest(&bytes) != cut.anchor_sha256 {
+            return Err(invalid("archive cut boundary changed"));
+        }
+        cut.verify_last_image(store, cid)?;
+        if let Some(identity) = identity
+            && window.rows.len() <= MAX_CACHED_TAIL_ROWS
+            && window.ends.last().copied() == Some(cut.byte_offset + retained.len() as u64)
+            && let Ok(mut slot) = store.replay_tail_cache.0.lock()
+        {
+            *slot = Some(Arc::new(CachedTail {
+                conversation: cid.to_owned(),
+                identity: identity.clone(),
+                cut: cut.clone(),
+                bytes: retained,
+                window: window.clone(),
+            }));
+        }
+        return Ok(window);
+    }
     cut.verify(store, cid, false, allow_absent)?;
     let Some(mut file) = open_archive(store, cid, allow_absent && cut.through_sequence == 0)?
     else {
@@ -799,7 +891,10 @@ fn open_archive(
     cid: &str,
     allow_absent: bool,
 ) -> Result<Option<File>> {
-    let path = store.existing_transcript_path_for(cid)?;
+    if let Some(file) = store.sealed_reader(cid)? {
+        return Ok(Some(file));
+    }
+    let path = store.selected_raw_path(cid)?;
     match fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.file_type().is_file() => {
             let file = fs::OpenOptions::new()

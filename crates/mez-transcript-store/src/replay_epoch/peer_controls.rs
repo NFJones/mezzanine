@@ -45,19 +45,24 @@ impl AgentTranscriptStore {
             }
             Ok(())
         };
-        let path = self.existing_transcript_path_for(conversation)?;
-        match std::fs::File::open(path) {
-            Ok(file) => {
-                let mut checked = Ok(());
-                Self::visit_validated_transcript(conversation, file, |row| {
-                    if checked.is_ok() {
-                        checked = select(&row);
-                    }
-                })?;
-                checked?;
+        if let Some(originals) = self.sealed_occurrences(conversation, &requested)? {
+            for row in originals {
+                select(&row)?;
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+        } else {
+            match self.history_reader(conversation) {
+                Ok(file) => {
+                    let mut checked = Ok(());
+                    Self::visit_validated_transcript(conversation, file, |row| {
+                        if checked.is_ok() {
+                            checked = select(&row);
+                        }
+                    })?;
+                    checked?;
+                }
+                Err(error) if error.kind() == crate::TranscriptStoreErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
         }
         for row in proposed_sources {
             select(row)?;

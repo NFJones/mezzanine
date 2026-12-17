@@ -1,8 +1,7 @@
 //! Reuses decoded legacy rows, never an earlier observation of the archive.
 
-use crate::{AgentTranscriptStore, Result, TranscriptStoreError, TranscriptStoreErrorKind};
+use crate::{AgentTranscriptStore, Result};
 use mez_agent::TranscriptEntry;
-use std::fs::File;
 use std::io::{Cursor, Read};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -34,14 +33,8 @@ impl AgentTranscriptStore {
         &self,
         conversation: &str,
     ) -> Result<Vec<TranscriptEntry>> {
-        let path = self.existing_transcript_path_for(conversation)?;
-        if !path.exists() {
-            return Err(TranscriptStoreError::new(
-                TranscriptStoreErrorKind::NotFound,
-                "conversation transcript not found",
-            ));
-        }
-        let mut file = File::open(&path)?;
+        let path = self.selected_raw_path(conversation)?;
+        let mut file = self.history_reader(conversation)?;
         let mut bytes = Vec::new();
         (&mut file)
             .take(MAX_BYTES as u64 + 1)

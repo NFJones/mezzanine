@@ -18,23 +18,25 @@ impl AgentTranscriptStore {
         conversation: &str,
         required_entries: u64,
     ) -> Result<Option<TranscriptStoreError>> {
-        if required_entries == 0 {
-            return Ok(None);
-        }
         let _lease = self.acquire_conversation_lock(conversation)?;
         use crate::error::TranscriptStoreErrorKind;
         // Resolve the archive before classifying read errors. Namespace and
         // recovery errors must never be interpreted as damage to raw rows.
-        let path = self.existing_transcript_path_for(conversation)?;
-        let file = match fs::File::open(path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Some(TranscriptStoreError::new(
-                    TranscriptStoreErrorKind::NotFound,
-                    "required transcript archive is missing",
-                )));
-            }
-            Err(error) => return Err(error.into()),
+        let path = self.selected_raw_path(conversation)?;
+        let file = match self.sealed_reader(conversation) {
+            Ok(Some(file)) => file,
+            Err(error) => return Ok(Some(error)),
+            Ok(None) if required_entries == 0 => return Ok(None),
+            Ok(None) => match fs::File::open(path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(Some(TranscriptStoreError::new(
+                        TranscriptStoreErrorKind::NotFound,
+                        "required transcript archive is missing",
+                    )));
+                }
+                Err(error) => return Err(error.into()),
+            },
         };
         match Self::visit_validated_transcript(conversation, file, |_| {}) {
             Ok(count) if count >= required_entries => Ok(None),

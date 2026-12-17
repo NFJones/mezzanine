@@ -744,22 +744,25 @@ fn replay_cursor_refuses_pending_retired_occurrence_reentry() {
 fn replay_cursor_requires_interior_original_image_for_reentry_guard() {
     for pending in [false, true] {
         let fixture = Fixture::new();
+        let mut row = fixture.batch.entries()[0].clone();
+        row.sequence = 289;
+        // Install the durable arrival before damaging its covered original.
+        // An unindexed writer now also verifies the prior sealed generation.
+        if !pending {
+            fixture.store.append(&row).unwrap();
+        }
         let connection =
             rusqlite::Connection::open(fixture.directory().join("row-origins.sqlite3")).unwrap();
         connection
             .execute("DELETE FROM row_digests WHERE sequence = '1'", [])
             .unwrap();
         drop(connection);
-        let mut row = fixture.batch.entries()[0].clone();
-        row.sequence = 289;
         let mut work = fixture.work();
         if pending {
             let batch = TranscriptAppendBatch::owned_rows(vec![row]).unwrap();
             work.inputs.pending_entries =
                 crate::runtime::persistence::RuntimePendingTranscriptContext::from_batch(&batch)
                     .unwrap();
-        } else {
-            fixture.store.append(&row).unwrap();
         }
         assert!(
             execute_runtime_agent_history_epoch_work(work).is_err(),
@@ -780,11 +783,9 @@ fn replay_cursor_keeps_unindexed_tail_outside_cut_without_inventing_proof() {
         .store
         .commit_accounted_transcript_batch(&batch, 2)
         .unwrap();
-    let connection =
+    let mut connection =
         rusqlite::Connection::open(fixture.directory().join("row-origins.sqlite3")).unwrap();
-    connection
-        .execute("DELETE FROM row_digests WHERE sequence = '289'", [])
-        .unwrap();
+    mez_transcript_store::row_origins::install_unindexed_row_fixture(&mut connection, 289).unwrap();
     drop(connection);
     let history = execute_runtime_agent_history_epoch_work(fixture.work()).unwrap();
     assert_eq!(

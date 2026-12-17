@@ -129,6 +129,7 @@ impl AgentTranscriptStore {
             )?;
         }
         self.revise_execution_image_in_transaction(&transaction, edit)?;
+        crate::store::raw_frontier::invalidate(&transaction, version)?;
         if version >= 2 {
             if let Some(record) = edit.record {
                 record.validate_format()?;

@@ -111,6 +111,12 @@ pub(super) struct AppendReceipt {
 }
 
 impl AppendReceipt {
+    /// Bind the physical write to the original generation and accounting,
+    /// not just its visible TSV rows or its queue position.
+    fn suffix_owner(&self) -> String {
+        format!("{}:{}", self.filename(), self.digest)
+    }
+
     /// Encodes every owned domain into one versioned receipt identity.
     fn from_batch(batch: &TranscriptAppendBatch, generation: u64) -> Result<Self> {
         if generation == 0 {
@@ -1031,6 +1037,25 @@ impl AgentTranscriptStore {
         self.has_unsettled_append_receipts_locked(conversation_id, &_lease)
     }
 
+    /// Conversion freezes the presence or absence of each original image.
+    /// Do not freeze a legacy row while another retained producer may still
+    /// publish its accounting. The caller owns this conversation's lease.
+    pub(crate) fn conversion_has_pending_owner(
+        &self,
+        cid: &str,
+        owner: &str,
+        through: u64,
+    ) -> Result<bool> {
+        Ok(self
+            .read_locked_append_receipts(&[cid])?
+            .iter()
+            .any(|(_, receipt, _)| {
+                (receipt.row_accounting.is_some() || receipt.initial_row_accounting.is_some())
+                    && receipt.first_sequence <= through
+                    && receipt.suffix_owner() != owner
+            }))
+    }
+
     /// Checks append ownership while the caller retains the ordinary mutation
     /// lease. Native custody spans its preparation and canonical commit journals
     /// under that same lease and must not recursively acquire it.
@@ -1415,9 +1440,19 @@ impl AgentTranscriptStore {
             inventory_directory,
             paths,
         )?;
-        // Admission must not leave a replayable receipt for a sequence that
-        // already belongs to different durable content. Check the complete
-        // archive off-actor so an older batch cannot hide behind a long tail.
+        // A pending physical write cannot be adopted by a newly minted
+        // receipt, even if the text happens to be identical.
+        if let Some(owner) = self.sealed_suffix_owner(&receipt.conversation_id)?
+            && (receipt.suffix_owner() != owner
+                || !pending
+                    .iter()
+                    .any(|(_, original, _)| original.suffix_owner() == owner))
+        {
+            return Err(TranscriptStoreError::conflict(
+                "original RAW suffix receipt required",
+            ));
+        }
+        // Check every overlapping frame, including old sealed rows.
         let (committed_count, extension) = match self.inspect_receipt_overlap_for_append_locked(
             &receipt.conversation_id,
             entries,
@@ -1804,18 +1839,27 @@ impl AgentTranscriptStore {
             // The scan must observe the selected source without entering edit
             // recovery here. Replay acquires its own lease and rechecks it.
             let _lease = self.acquire_conversation_lock_without_recovery(conversation_id)?;
-            let committed_count = match self
-                .inspect_claimed_transcript_rows_locked(conversation_id, |sequence| {
+            let committed_count = if let Some((count, _)) = self.preflight_sealed_suffix(
+                conversation_id,
+                receipts
+                    .iter()
+                    .filter(|(_, r, _)| r.conversation_id == conversation_id)
+                    .map(|(_, r, rows)| (r.suffix_owner(), rows.as_slice())),
+            )? {
+                count
+            } else {
+                match self.inspect_claimed_transcript_rows_locked(conversation_id, |sequence| {
                     claimed.get(&(conversation_id, sequence)).copied()
                 }) {
-                Ok((count, true)) => count,
-                Ok((_, false)) => {
-                    return Err(TranscriptStoreError::conflict(
-                        "transcript recovery receipt conflicts with durable contents",
-                    ));
+                    Ok((count, true)) => count,
+                    Ok((_, false)) => {
+                        return Err(TranscriptStoreError::conflict(
+                            "transcript recovery receipt conflicts with durable contents",
+                        ));
+                    }
+                    Err(error) if error.kind() == TranscriptStoreErrorKind::NotFound => 0,
+                    Err(error) => return Err(error),
                 }
-                Err(error) if error.kind() == TranscriptStoreErrorKind::NotFound => 0,
-                Err(error) => return Err(error),
             };
             let mut next = committed_count.checked_add(1).ok_or_else(|| {
                 TranscriptStoreError::invalid_state("transcript recovery sequence overflow")
@@ -1858,6 +1902,17 @@ impl AgentTranscriptStore {
                     right.0.generation,
                 ))
         });
+        // An interrupted writer may have started after an older, overlapping
+        // receipt was admitted. Finish that writer before idempotent retries.
+        for group in receipts.chunk_by_mut(|a, b| a.0.conversation_id == b.0.conversation_id) {
+            if let Some(owner) = self.sealed_suffix_owner(&group[0].0.conversation_id)? {
+                let index = group
+                    .iter()
+                    .position(|(r, _)| r.suffix_owner() == owner)
+                    .ok_or_else(|| TranscriptStoreError::conflict("missing RAW suffix owner"))?;
+                group[..=index].rotate_right(1);
+            }
+        }
         for (receipt, _) in receipts {
             let batch = receipt.batch()?;
             if initial_projection::require_supported_initial_projection(
@@ -2088,6 +2143,7 @@ impl AgentTranscriptStore {
                     conversation_id,
                     entries,
                     &source.raw,
+                    &source.connection,
                 )?
             }
             None => self.inspect_receipt_overlap_locked(conversation_id, entries)?,

@@ -285,8 +285,16 @@ impl AgentTranscriptStore {
         let lease = self.acquire_conversation_lock(conversation_id)?;
         self.require_no_startup_refusal(conversation_id)?;
         self.check_replay_compatibility_locked(conversation_id)?;
+        // Only an authenticated interrupted writer may precede the normal
+        // handoff probe. Strict readers cannot consume its unfinished frame.
+        let interrupted = self.sealed_suffix_owner(conversation_id)?.is_some();
+        if interrupted {
+            self.recover_accounted_appends_for_replay_locked(conversation_id, &lease)?;
+        }
         let mut checked_legacy = self.checked_legacy_handoff_rows_locked(conversation_id)?;
-        if self.recover_accounted_appends_for_replay_locked(conversation_id, &lease)? {
+        if !interrupted
+            && self.recover_accounted_appends_for_replay_locked(conversation_id, &lease)?
+        {
             checked_legacy = None;
         }
         let (mut replay, owner) = self

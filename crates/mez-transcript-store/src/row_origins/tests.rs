@@ -187,7 +187,9 @@ fn accounted_overlap_refusal_can_follow_sqlite_rollback() {
         "transaction must spill"
     );
 
-    let raw = store.existing_transcript_path_for("source").unwrap();
+    // Path only: a checked history read would open the placement database
+    // before the admission under test gets to recover its hot journal.
+    let raw = store.selected_raw_path("source").unwrap();
     let original_raw = fs::read(&raw).unwrap();
     let mut conflicting = rows[0].clone();
     conflicting.content = "conflicts after SQLite rollback".into();

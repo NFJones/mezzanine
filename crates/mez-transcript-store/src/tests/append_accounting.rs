@@ -90,6 +90,420 @@ fn ordinary_receipt_admission_and_late_settlement_decode_each_row_once() {
     }
 }
 
+/// Exercise the real admission, writer and late-acknowledgement owners. Keep
+/// row width and delta fixed; cold conversion is outside the measured calls.
+#[test]
+fn ordinary_warm_append_work_is_independent_of_history() {
+    use crate::store::raw_frontier::{LEGACY_CONTROL, WORK};
+    for legacy in [true, false] {
+        LEGACY_CONTROL.set(legacy);
+        let root = temp_root("warm-append-work");
+        let store = AgentTranscriptStore::new(&root);
+        let mut samples = Vec::new();
+        for (cid, count) in [("scale-a", 159), ("scale-b", 1599)] {
+            let make = |seq| {
+                let mut row = entry(cid, seq, TranscriptRole::Assistant);
+                // Exactly 384 bytes per physical frame, including the LF.
+                row.content.clear();
+                row.content = "x".repeat(383 - encode_transcript_entry(&row).unwrap().len());
+                row
+            };
+            let prefix =
+                TranscriptAppendBatch::owned_rows((1..=count).map(make).collect()).unwrap();
+            store.commit_accounted_transcript_batch(&prefix, 1).unwrap();
+            let warm = TranscriptAppendBatch::owned_rows(vec![make(count + 1)]).unwrap();
+            store.commit_accounted_transcript_batch(&warm, 2).unwrap();
+            let delta = TranscriptAppendBatch::owned_rows(vec![make(count + 2)]).unwrap();
+            let length = fs::metadata(store.transcript_path(cid).unwrap())
+                .unwrap()
+                .len();
+            assert_eq!(length, (count + 1) * 384);
+            eprintln!("legacy={legacy} prefix={length}");
+            let mut measure = |name, call: &dyn Fn()| {
+                WORK.take();
+                let before = crate::transcript_decode_work();
+                let start = std::time::Instant::now();
+                call();
+                let elapsed = start.elapsed();
+                let after = crate::transcript_decode_work();
+                let decoded = (after.0 - before.0, after.1 - before.1);
+                let work = WORK.take();
+                eprintln!("{count} {name}: {decoded:?} {work:?} {elapsed:?}");
+                if !legacy && !matches!(name, "cold" | "repair") {
+                    assert_eq!(work.passes, 0);
+                    assert!(work.read < 8192 && work.siblings <= 62 * work.points);
+                    samples.push(decoded.0);
+                }
+            };
+            measure("admission", &|| {
+                store.accept_transcript_append_receipt(&delta, 3).unwrap();
+            });
+            measure("commit", &|| {
+                store.commit_accounted_transcript_batch(&delta, 3).unwrap();
+            });
+            measure("overlap", &|| {
+                assert_eq!(
+                    store.commit_accounted_transcript_batch(&warm, 2).unwrap(),
+                    0
+                );
+            });
+            store.accept_transcript_append_receipt(&delta, 4).unwrap();
+            measure("settlement", &|| {
+                store.settle_transcript_append_receipt(&delta, 4).unwrap();
+            });
+            measure("late", &|| {
+                store.settle_transcript_append_receipt(&delta, 4).unwrap();
+            });
+            measure("cold", &|| {
+                AgentTranscriptStore::new(&root)
+                    .settle_transcript_append_receipt(&delta, 4)
+                    .unwrap();
+            });
+            if !legacy {
+                measure("repair", &|| {
+                    assert!(store.rebuild_raw_frame_index(cid).unwrap())
+                });
+            }
+            assert_eq!(store.inspect(cid).unwrap().len() as u64, count + 2);
+        }
+        fs::remove_dir_all(root).unwrap();
+        assert!(samples.iter().all(|&rows| rows <= 12), "{samples:?}");
+    }
+}
+
+/// Cross the conversion threshold, then populate the live handle's checked cut.
+fn converted(store: &AgentTranscriptStore, cid: &str) -> TranscriptAppendBatch {
+    let rows = (1..=128)
+        .map(|seq| entry(cid, seq, TranscriptRole::Assistant))
+        .collect();
+    let batch = TranscriptAppendBatch::owned_rows(rows).unwrap();
+    store.commit_accounted_transcript_batch(&batch, 1).unwrap();
+    store.settle_transcript_append_receipt(&batch, 1).unwrap();
+    batch
+}
+
+/// Only untouched sealed frames may defer detection past retirement. The
+/// previously active frame stays protected even though a newer row landed.
+#[test]
+fn converted_post_sync_damage_detection_boundary() {
+    for index in [0, 127, 128] {
+        let root = temp_root("converted-post-sync");
+        let store = AgentTranscriptStore::new(&root);
+        let cid = "converted";
+        let prefix = converted(&store, cid);
+        let batch =
+            TranscriptAppendBatch::owned_rows(vec![entry(cid, 129, TranscriptRole::Assistant)])
+                .unwrap();
+        let path = store.transcript_path(cid).unwrap();
+        let (observed, entered) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        *store.receipt_settlement_scan_barrier.lock().unwrap() =
+            Some(crate::types::ArchiveRecoveryReadBarrier { observed, resume });
+        let writer = std::thread::spawn({
+            let store = store.clone();
+            let batch = batch.clone();
+            move || store.commit_accounted_transcript_batch(&batch, 2)
+        });
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        let original = fs::read(&path).unwrap();
+        let mut changed = original.clone();
+        let row = changed.split_mut(|&b| b == b'\n').nth(index).unwrap();
+        let pos = row.windows(7).position(|w| w == b"content").unwrap();
+        row[pos] = b'C';
+        fs::write(&path, &changed).unwrap();
+        release.send(()).unwrap();
+        let result = writer.join().unwrap();
+        assert_eq!(result.is_ok(), index == 0, "{index}: {result:?}");
+        assert_eq!(journals(&root).len(), usize::from(index != 0));
+        assert!(store.inspect(cid).is_err());
+        assert!(
+            AgentTranscriptStore::new(&root)
+                .accept_transcript_append_receipt(&batch, 3)
+                .is_err()
+        );
+        assert!(store.settle_transcript_append_receipt(&prefix, 1).is_err());
+        assert_eq!(fs::read(&path).unwrap(), changed);
+        fs::write(&path, &original).unwrap();
+        assert_eq!(
+            store.commit_accounted_transcript_batch(&batch, 2).unwrap(),
+            0
+        );
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert!(journals(&root).is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn converted_torn_suffix_requires_original_receipt_and_exact_bytes() {
+    for fault in ["utf8", "newline", "complete", "summary", "wrong", "owner"] {
+        let root = temp_root("converted-torn");
+        let store = AgentTranscriptStore::new(&root);
+        let cid = "converted";
+        let prefix = converted(&store, cid);
+        let batch = TranscriptAppendBatch::owned_rows(
+            (129..=131)
+                .map(|seq| {
+                    let mut row = entry(cid, seq, TranscriptRole::Assistant);
+                    row.content = "雪".into();
+                    row
+                })
+                .collect(),
+        )
+        .unwrap();
+        store.fail_transcript_append_before_sync();
+        assert!(store.commit_accounted_transcript_batch(&batch, 2).is_err());
+        let path = store.transcript_path(cid).unwrap();
+        let complete = fs::read(&path).unwrap();
+        let mut torn = complete.clone();
+        let last = torn.windows(3).rposition(|w| w == "雪".as_bytes()).unwrap();
+        match fault {
+            "utf8" => torn.truncate(last + 1),
+            "newline" => {
+                torn.pop();
+            }
+            "wrong" => torn[last] ^= 1,
+            "summary" => fs::write(root.join(cid).join("summary.json"), b"{\"version\":").unwrap(),
+            "owner" => {
+                fs::remove_file(&journals(&root)[0].0).unwrap();
+            }
+            _ => (),
+        }
+        fs::write(&path, &torn).unwrap();
+        let reopened = AgentTranscriptStore::new(&root);
+        let retained = journals(&root);
+        assert!(
+            reopened
+                .commit_accounted_transcript_batch(&batch, 3)
+                .is_err()
+        );
+        assert_eq!(journals(&root), retained);
+        if fault == "owner" {
+            assert!(
+                reopened
+                    .commit_accounted_transcript_batch(&batch, 2)
+                    .is_err()
+            );
+        } else if fault == "wrong" {
+            assert!(reopened.recover_append_receipts().is_err());
+        } else {
+            if fault == "utf8" {
+                let replay = reopened
+                    .conversation_replay_snapshot(cid, &[], |_| {
+                        Some((ConversationTranscriptRead::Latest(3), true))
+                    })
+                    .unwrap();
+                assert_eq!(replay.view.committed, batch.entries());
+                for (seq, origin) in batch.row_accounting().unwrap().origins() {
+                    assert_eq!(&replay.row_origins[seq], origin);
+                }
+            } else {
+                reopened.recover_append_receipts().unwrap();
+            }
+            assert_eq!(fs::read(&path).unwrap(), complete);
+            assert!(journals(&root).is_empty());
+            let final_store = AgentTranscriptStore::new(&root);
+            final_store
+                .settle_transcript_append_receipt(&prefix, 1)
+                .unwrap();
+            final_store
+                .settle_transcript_append_receipt(&batch, 2)
+                .unwrap();
+            assert_eq!(final_store.inspect(cid).unwrap().len(), 131);
+            fs::remove_dir_all(root).unwrap();
+            continue;
+        }
+        assert_eq!(journals(&root), retained);
+        assert_eq!(fs::read(&path).unwrap(), torn);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn converted_waits_for_delayed_accounting_and_preserves_seals_on_noop() {
+    let root = temp_root("converted-delayed");
+    let store = AgentTranscriptStore::new(&root);
+    let cid = "delayed";
+    let first =
+        TranscriptAppendBatch::owned_rows(vec![entry(cid, 1, TranscriptRole::Assistant)]).unwrap();
+    store.accept_transcript_append_receipt(&first, 1).unwrap();
+    store.append_many(first.entries()).unwrap();
+    let rest = TranscriptAppendBatch::owned_rows(
+        (2..=128)
+            .map(|seq| entry(cid, seq, TranscriptRole::Assistant))
+            .collect(),
+    )
+    .unwrap();
+    store.commit_accounted_transcript_batch(&rest, 2).unwrap();
+    assert!(!store.rebuild_raw_frame_index(cid).unwrap());
+    store.recover_append_receipts().unwrap();
+    assert!(store.rebuild_raw_frame_index(cid).unwrap());
+    assert_eq!(store.append_many(first.entries()).unwrap(), 0);
+    assert!(
+        store
+            .append_many(&[entry(cid, 130, TranscriptRole::Assistant)])
+            .is_err()
+    );
+    assert!(
+        store
+            .append_many(&[entry(cid, 1, TranscriptRole::User)])
+            .is_err()
+    );
+    assert!(store.rebuild_raw_frame_index(cid).unwrap());
+    let reopened = AgentTranscriptStore::new(&root);
+    reopened
+        .settle_transcript_append_receipt(&first, 1)
+        .unwrap();
+    reopened.settle_transcript_append_receipt(&rest, 2).unwrap();
+    assert!(journals(&root).is_empty());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn converted_mixed_system_sources_require_checked_scan_not_point_lookup() {
+    let root = temp_root("converted-mixed-sources");
+    let store = AgentTranscriptStore::new(&root);
+    let cid = "mixed";
+    let first = entry(cid, 1, TranscriptRole::System);
+    store
+        .accept_append_receipt(std::slice::from_ref(&first), 1)
+        .unwrap();
+    store.append(&first).unwrap();
+    let rest = TranscriptAppendBatch::owned_rows(
+        (2..=128)
+            .map(|seq| entry(cid, seq, TranscriptRole::Assistant))
+            .collect(),
+    )
+    .unwrap();
+    store.commit_accounted_transcript_batch(&rest, 2).unwrap();
+    assert!(store.rebuild_raw_frame_index(cid).unwrap());
+    let ids = rest
+        .row_accounting()
+        .unwrap()
+        .origins()
+        .values()
+        .take(1)
+        .copied()
+        .collect();
+    assert!(store.sealed_occurrences(cid, &ids).unwrap().is_none());
+    store.recover_append_receipts().unwrap();
+    assert!(journals(&root).is_empty());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn legacy_partial_receipt_repairs_torn_summary_in_one_retry() {
+    let root = temp_root("legacy-partial-summary");
+    let store = AgentTranscriptStore::new(&root);
+    let original = batch("partial");
+    store.fail_transcript_append_after_first();
+    assert!(
+        store
+            .commit_accounted_transcript_batch(&original, 1)
+            .is_err()
+    );
+    fs::write(root.join("partial/summary.json"), b"{\"version\":").unwrap();
+    let cold = AgentTranscriptStore::new(&root);
+    cold.recover_append_receipts().unwrap();
+    assert_eq!(cold.inspect("partial").unwrap(), original.entries());
+    assert_eq!(cold.summary("partial").unwrap().unwrap().entries, 2);
+    assert!(journals(&root).is_empty());
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// Historical framing is physical evidence, not a request to normalize it.
+/// The oversized row is outside the active tail but still checked on demand.
+#[test]
+fn converted_preserves_crlf_and_checks_oversized_occurrences_on_use() {
+    let root = temp_root("converted-large");
+    let store = AgentTranscriptStore::new(&root);
+    let cid = "converted";
+    let first = entry(cid, 1, TranscriptRole::User);
+    store.append(&first).unwrap();
+    let path = store.transcript_path(cid).unwrap();
+    let original = format!("{}\r\n", encode_transcript_entry(&first).unwrap());
+    fs::write(&path, &original).unwrap();
+    let mut large = entry(cid, 2, TranscriptRole::Assistant);
+    large.content = "x".repeat(1024 * 1024 + 1);
+    let batch = TranscriptAppendBatch::owned_rows(vec![large]).unwrap();
+    store.commit_accounted_transcript_batch(&batch, 2).unwrap();
+    let ids = batch
+        .row_accounting()
+        .unwrap()
+        .origins()
+        .values()
+        .copied()
+        .collect();
+    assert_eq!(
+        store.sealed_occurrences(cid, &ids).unwrap().unwrap(),
+        batch.entries()
+    );
+    let mut bytes = fs::read(&path).unwrap();
+    assert!(bytes.starts_with(original.as_bytes()));
+    bytes[5000] = b'y';
+    fs::write(&path, &bytes).unwrap();
+    assert!(store.sealed_occurrences(cid, &ids).is_err());
+    assert!(store.settle_transcript_append_receipt(&batch, 2).is_err());
+    assert!(store.inspect(cid).is_err());
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// Neither damaged placement nor changed source may be blessed by rebuilding
+/// the disposable locator. A rollback leaves the original evidence intact.
+#[test]
+fn converted_repair_requires_original_bytes_and_accounting() {
+    let root = temp_root("converted-repair");
+    let store = AgentTranscriptStore::new(&root);
+    let cid = "converted";
+    let prefix = converted(&store, cid);
+    let path = store.transcript_path(cid).unwrap();
+    let raw = fs::read(&path).unwrap();
+    let db = rusqlite::Connection::open(root.join(cid).join("row-origins.sqlite3")).unwrap();
+    db.execute_batch("UPDATE raw_frames SET start=start+1 WHERE sequence=3; DELETE FROM raw_nodes WHERE height=0 AND slot=0;").unwrap();
+    assert!(store.settle_transcript_append_receipt(&prefix, 1).is_err());
+    let mut damaged = raw.clone();
+    let pos = damaged.windows(7).position(|w| w == b"content").unwrap();
+    damaged[pos] = b'C';
+    fs::write(&path, &damaged).unwrap();
+    assert!(store.rebuild_raw_frame_index(cid).is_err());
+    assert_eq!(fs::read(&path).unwrap(), damaged);
+    fs::write(&path, &raw).unwrap();
+    assert!(store.inspect(cid).is_err());
+    assert!(store.rebuild_raw_frame_index(cid).unwrap());
+    store.settle_transcript_append_receipt(&prefix, 1).unwrap();
+    assert_eq!(store.next_sequence(cid).unwrap(), 129);
+    db.execute_batch(
+        "DELETE FROM row_digests WHERE sequence='3'; DELETE FROM origins WHERE sequence='3';",
+    )
+    .unwrap();
+    assert!(store.inspect(cid).is_err());
+    assert!(store.rebuild_raw_frame_index(cid).is_err());
+    assert!(store.archive_session(cid, 123).is_err());
+    drop(db);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn converted_archive_restores_original_seals_and_occurrences() {
+    let root = temp_root("converted-restore");
+    let store = AgentTranscriptStore::new(&root);
+    let cid = "converted";
+    let prefix = converted(&store, cid);
+    let path = store.transcript_path(cid).unwrap();
+    let raw = fs::read(&path).unwrap();
+    store.archive_session(cid, 123).unwrap();
+    assert!(!path.exists());
+    store.restore_archived_session(cid).unwrap();
+    let reopened = AgentTranscriptStore::new(&root);
+    reopened
+        .settle_transcript_append_receipt(&prefix, 1)
+        .unwrap();
+    assert_eq!(fs::read(&path).unwrap(), raw);
+    assert_eq!(reopened.inspect(cid).unwrap(), prefix.entries());
+    assert!(journals(&root).is_empty());
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// Captures exact journal evidence without interpreting it as source authority.
 fn journals(root: &std::path::Path) -> Vec<(PathBuf, Vec<u8>)> {
     let mut paths = fs::read_dir(root.join(".append-receipts"))

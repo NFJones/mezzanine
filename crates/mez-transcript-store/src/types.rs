@@ -196,6 +196,8 @@ type ForkLockContention = (String, std::sync::mpsc::Sender<()>);
 pub struct AgentTranscriptStore {
     /// In-process ownership shared only by clones of this store handle.
     pub(super) handle_identity: Arc<()>,
+    /// Cold verification is scoped to this handle and the exact committed cut.
+    pub(super) raw_frontiers: super::store::raw_frontier::Frontiers,
     /// Stores the root value for this data structure.
     ///
     /// The field is part of the structured state exchanged across this module

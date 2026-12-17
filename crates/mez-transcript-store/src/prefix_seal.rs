@@ -13,7 +13,7 @@ use super::encoding::{decode_archive_transcript_entry, encode_transcript_entry};
 use crate::error::{Result, TranscriptStoreError};
 use mez_agent::transcript::{TranscriptEntry, validate_conversation_id};
 use sha2::{Digest, Sha256};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
@@ -141,8 +141,8 @@ impl AgentTranscriptStore {
         )? {
             return Ok(None);
         }
-        let path = self.existing_transcript_path_for(&source.conversation_id)?;
-        let file = match Self::open_checked_raw_transcript(&path, OpenOptions::new().read(true)) {
+        let path = self.selected_raw_path(&source.conversation_id)?;
+        let file = match self.reconciliation_reader(&source.conversation_id, &path) {
             Ok(file) => file,
             Err(error) if error.io_kind() == Some(std::io::ErrorKind::NotFound) => return Ok(None),
             Err(error) => return Err(error),

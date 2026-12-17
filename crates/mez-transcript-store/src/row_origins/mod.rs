@@ -30,6 +30,16 @@ mod images;
 pub(super) use images::IndexedRowImage;
 pub(super) use images::forget_row_digests;
 
+/// Model a pre-seal placement with no image for one original row. Deleting
+/// an image from a sealed generation instead represents data loss.
+#[cfg(any(test, feature = "test-support"))]
+pub fn install_unindexed_row_fixture(connection: &mut Connection, sequence: u64) -> Result<()> {
+    let tx = connection.transaction()?;
+    forget_row_digests(&tx, Some(sequence))?;
+    tx.commit()?;
+    Ok(())
+}
+
 /// Exact archive sequence to original legacy occurrence for one frozen read.
 pub type TranscriptRowOrigins = BTreeMap<u64, ContextBlockOccurrenceId>;
 
@@ -344,8 +354,19 @@ impl AgentTranscriptStore {
         } else if let Some(file) = &selected {
             check_initialized_row_origins_name(&path, file)?;
         }
+        Self::validate_placement_schema(&connection)?;
+        connection.execute_batch("PRAGMA synchronous=FULL;")?;
+        let selected = if retain_selection {
+            selected.or_else(|| published.map(|(_, staging)| staging))
+        } else {
+            None
+        };
+        Ok((connection, selected))
+    }
+
+    pub(crate) fn validate_placement_schema(connection: &Connection) -> Result<()> {
         let version: u32 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if !matches!(version, 1..=5) {
+        if !matches!(version, 1..=6) {
             return Err(TranscriptStoreError::invalid_state(
                 "unsupported transcript row origins version",
             ));
@@ -365,7 +386,7 @@ impl AgentTranscriptStore {
             [],
             |row| row.get(0),
         )?;
-        if execution != (version == 5) {
+        if execution != (version >= 5) {
             return Err(TranscriptStoreError::invalid_state(
                 "transcript execution source schema conflicts with its version",
             ));
@@ -387,19 +408,13 @@ impl AgentTranscriptStore {
                 ));
             }
         }
-        connection.execute_batch("PRAGMA synchronous=FULL;")?;
         let namespace: String = connection.query_row(
             "SELECT namespace FROM origin_meta WHERE singleton=1",
             [],
             |row| row.get(0),
         )?;
         ContextBlockOccurrenceId::for_legacy_archive_row(&namespace, 1, 0)?;
-        let selected = if retain_selection {
-            selected.or_else(|| published.map(|(_, staging)| staging))
-        } else {
-            None
-        };
-        Ok((connection, selected))
+        Ok(())
     }
 
     /// Resolves only the checked logical window. Unmapped rows use the durable
@@ -611,7 +626,8 @@ impl AgentTranscriptStore {
             return Ok(false);
         };
         ContextBlockOccurrenceId::for_legacy_archive_row(&namespace, 1, 0)?;
-        let actual = file_digest(&self.existing_transcript_path_for(conversation)?)?;
+        // The intent authenticates either side of the atomic replacement.
+        let actual = file_digest(&self.selected_raw_path(conversation)?)?;
         if actual != old && actual != new {
             return Err(TranscriptStoreError::conflict(
                 "transcript row origins rewrite source changed",
@@ -628,7 +644,7 @@ impl AgentTranscriptStore {
             )?;
             let version: u32 =
                 transaction.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-            if matches!(version, 2..=5) {
+            if matches!(version, 2..=6) {
                 transaction.execute(
                     "DELETE FROM row_costs WHERE origin NOT IN (SELECT origin FROM origins)",
                     [],
@@ -640,6 +656,23 @@ impl AgentTranscriptStore {
         transaction.commit()?;
         Ok(true)
     }
+}
+
+/// Check the logical image when a producer published one. Imported legacy
+/// frames need not have one, and validation must not invent an occurrence.
+pub(crate) fn verify_frame_image(db: &Connection, row: &TranscriptEntry) -> Result<()> {
+    if let Some((origin, digest)) = images::indexed_row(db, row.sequence)? {
+        let actual: String = Sha256::digest(encode_transcript_entry(row)?.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        if actual != digest || authored_origin(row)?.is_some_and(|id| id != origin) {
+            return Err(TranscriptStoreError::conflict(
+                "sealed row placement or image changed",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Writes structurally indexed IDs without an integer narrowing or text match.

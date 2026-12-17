@@ -203,7 +203,11 @@ impl AgentTranscriptStore {
         conversation_id: &str,
     ) -> Result<File> {
         let file = self.open_conversation_lock(conversation_id)?;
+        #[cfg(test)]
+        let start = std::time::Instant::now();
         flock(&file, FlockOperation::LockExclusive).map_err(std::io::Error::from)?;
+        #[cfg(test)]
+        crate::store::raw_frontier::WORK.with_borrow_mut(|w| w.lease += start.elapsed());
         self.check_acquired_conversation_lock(conversation_id, &file)?;
         Ok(file)
     }
@@ -521,6 +525,10 @@ impl AgentTranscriptStore {
         }
         let _lock = self.acquire_conversation_lock(conversation_id)?;
         self.require_no_pending_presentation_append_locked(conversation_id)?;
+        crate::store::raw_frontier::verify_directory(
+            &self.session_dir_path(conversation_id)?,
+            conversation_id,
+        )?;
         self.ensure_archive_directory()?;
         if archive_path(self, conversation_id).is_file()
             || archive_sidecar_path(self, conversation_id).is_file()
@@ -657,6 +665,7 @@ impl AgentTranscriptStore {
                 "session archive did not contain its conversation directory",
             ));
         }
+        crate::store::raw_frontier::verify_directory(&extracted, conversation_id)?;
         fs::rename(&extracted, &active)?;
         set_private_dir_permissions(&active)?;
         let _ = fs::remove_dir_all(&extraction_root);
@@ -826,6 +835,10 @@ impl AgentTranscriptStore {
                 let active_exists = self.session_dir_path(conversation_id)?.is_dir()
                     || self.legacy_transcript_path(conversation_id)?.is_file();
                 if active_exists {
+                    crate::store::raw_frontier::verify_directory(
+                        &self.session_dir_path(conversation_id)?,
+                        conversation_id,
+                    )?;
                     self.upsert_catalog_from_active_files(conversation_id)?;
                     let archive = archive_path(self, conversation_id);
                     let sidecar = archive_sidecar_path(self, conversation_id);
