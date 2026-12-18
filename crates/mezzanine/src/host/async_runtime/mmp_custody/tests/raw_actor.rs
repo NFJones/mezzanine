@@ -848,6 +848,58 @@ async fn raw_actor_reserves_once_and_replies_only_after_original_storage_adoptio
     assert_eq!(fixture.probe.attempts.load(Ordering::SeqCst), 2);
 }
 
+/// The worker owns an actual committed marker but has not returned it. Loss of
+/// the actor must not report supervisor completion early or manufacture an ACK.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_actor_publication_waits_for_committed_worker_retirement() {
+    use crate::host::session::{SessionSupervisor, SessionSupervisorState};
+    let fixture = Fixture::new(true);
+    let (committed, witness) = tokio::sync::oneshot::channel();
+    let (release, gate) = std::sync::mpsc::channel();
+    *fixture.probe.committed_gate.lock().unwrap() = Some((committed, gate));
+    let (handle, actor, root, target) = actor_fixture(&fixture).await;
+    let (published, mut publication) = tokio::sync::mpsc::channel(1);
+    let supervisor = SessionSupervisor::with_runtime_completion_handler(move |result| {
+        published.try_send(result.clone()).unwrap();
+        Ok(())
+    });
+    let guard = supervisor.guard_custody_actor_for_tests("original-session", &actor);
+    drop(root);
+    let runner = tokio::spawn(async move {
+        let _guard = guard;
+        actor.run().await
+    });
+    let (connection, owner, _identity) = hello(&handle).await;
+    let input = send(&connection, &target, "committed-before-cancel");
+    let caller = tokio::spawn(async move {
+        handle
+            .handle_message_input_with_owner(input, 2 * 1024 * 1024, connection, 20, Some(owner))
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), witness)
+        .await
+        .unwrap()
+        .unwrap();
+    let committed = fixture.disk();
+    assert!(committed.0 > 2);
+    runner.abort();
+    assert!(runner.await.is_err());
+    assert!(caller.await.unwrap().is_err());
+    assert!(supervisor.contains("original-session").unwrap());
+    assert!(publication.try_recv().is_err());
+    release.send(()).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), publication.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.session_id, "original-session");
+    assert_eq!(result.state, SessionSupervisorState::Failed);
+    assert!(result.failure.unwrap().contains("cancelled"));
+    wait_until_unlocked(&fixture.path).await;
+    assert_eq!(fixture.disk(), committed);
+    assert_eq!(fixture.probe.attempts.load(Ordering::SeqCst), 1);
+}
+
 /// A cancelled send caller and explicit raw lease retirement cannot erase an
 /// issued original. Graceful shutdown retains the original until actual commit;
 /// adoption preserves its historical sender without reviving raw registration.

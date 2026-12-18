@@ -1351,8 +1351,11 @@ If the ordinary writer has stopped and a transcript check still blocks an
 unissued input, final shutdown reports an error after other runnable work drains.
 The original remains on disk without a delivery ACK. A shutdown error is not
 permission to resend or replay an action.
-It does not protect canonical settlement against forced actor abort or runtime
-destruction. Ordinary product construction still uses the in-memory path; the
+If a supervised actor exits during a write, the supervisor waits for the
+original storage worker to retire before publishing session completion.
+This is not a delivery ACK. Forced actor loss does not finish canonical
+settlement; recovery must consult the original store.
+Ordinary product construction still uses the in-memory path; the
 internal root is not enabled there until native/raw/bridge acceptance, restore,
 supervision and full storage quotas/control journals are integrated.
 

@@ -228,6 +228,7 @@ impl MmpCustodyRoot {
                 worker,
             }),
             observer: tokio::sync::Mutex::new(()),
+            retirement: Some(tokio::sync::watch::channel(false).0),
             destination,
             ownership,
             runtime,

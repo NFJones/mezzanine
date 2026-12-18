@@ -219,10 +219,20 @@ struct NativeRuntimeCompletionGuard {
     inner: Arc<SessionSupervisorInner>,
     session_id: String,
     generation: u64,
+    retirement: Option<watch::Receiver<bool>>,
     armed: bool,
 }
 
 impl NativeRuntimeCompletionGuard {
+    /// Keep the receiver in the guard across cancellation. A vanished sender
+    /// cannot certify a join; leave the exact shutdown receipt pending instead.
+    async fn await_retirement(&mut self) -> bool {
+        match &mut self.retirement {
+            Some(receipt) => receipt.wait_for(|done| *done).await.is_ok(),
+            None => true,
+        }
+    }
+
     /// Uses the whole guard so async disjoint-field capture cannot leave its
     /// Drop outside the spawned future while capturing only `armed`.
     fn disarm(&mut self) {
@@ -234,13 +244,31 @@ impl Drop for NativeRuntimeCompletionGuard {
     /// Retains pending cleanup instead of silently leaving a dead Running entry.
     fn drop(&mut self) {
         if self.armed {
-            let _ = self.inner.finish_runtime(
-                &self.session_id,
-                self.generation,
-                SessionSupervisorState::Failed,
-                None,
-                Some("session runtime task was cancelled before completion".to_string()),
-            );
+            let inner = self.inner.clone();
+            let id = self.session_id.clone();
+            let generation = self.generation;
+            let fail = move || {
+                let _ = inner.finish_runtime(
+                    &id,
+                    generation,
+                    SessionSupervisorState::Failed,
+                    None,
+                    Some("session runtime task was cancelled before completion".to_string()),
+                );
+            };
+            if let Some(mut receipt) = self.retirement.take()
+                && !*receipt.borrow()
+            {
+                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                    runtime.spawn(async move {
+                        if receipt.wait_for(|done| *done).await.is_ok() {
+                            fail();
+                        }
+                    });
+                }
+            } else {
+                fail();
+            }
         }
     }
 }
@@ -638,6 +666,10 @@ impl SessionSupervisor {
             inner: inner.clone(),
             session_id: session_id.clone(),
             generation,
+            retirement: runtime
+                .actor
+                .as_ref()
+                .and_then(|actor| actor.message_retirement_receipt()),
             armed: true,
         };
         tokio::spawn(async move {
@@ -667,6 +699,10 @@ impl SessionSupervisor {
                         "session runtime panicked before completion",
                     ))
                 });
+            if !completion_guard.await_retirement().await {
+                completion_guard.disarm();
+                return;
+            }
             #[cfg(test)]
             let publication_probe = { inner.runtime_completion_probe.lock().unwrap().take() };
             #[cfg(test)]
@@ -926,6 +962,40 @@ impl SessionSupervisor {
     #[cfg(test)]
     pub(crate) fn fail_next_stop(&self) {
         self.inner.fail_next_stop.store(1, Ordering::SeqCst);
+    }
+
+    /// Attach the actual completion guard to a process-free actor whose
+    /// physical store worker is controlled by the custody fixture.
+    #[cfg(test)]
+    pub(in crate::host) fn guard_custody_actor_for_tests(
+        &self,
+        id: &str,
+        actor: &crate::host::async_runtime::AsyncRuntimeSessionActor,
+    ) -> impl Drop + use<> {
+        let generation = self.inner.next_generation.fetch_add(1, Ordering::Relaxed);
+        assert!(
+            self.inner
+                .entries()
+                .unwrap()
+                .insert(
+                    id.to_string(),
+                    SupervisorEntry {
+                        generation,
+                        native: PaneProcessRetirementOwner::default(),
+                        completion: watch::channel(ExactCompletionState::Pending).0,
+                        completion_claimed: false,
+                        state: SupervisorEntryState::Starting { cancelled: false },
+                    }
+                )
+                .is_none()
+        );
+        NativeRuntimeCompletionGuard {
+            inner: self.inner.clone(),
+            session_id: id.to_string(),
+            generation,
+            retirement: actor.message_retirement_receipt(),
+            armed: true,
+        }
     }
 
     /// Shared test-only receipt injection, never a child/reap proof substitute.
@@ -2479,6 +2549,7 @@ mod tests {
             inner: supervisor.inner.clone(),
             session_id: "$unpolled".to_string(),
             generation: 7,
+            retirement: None,
             armed: true,
         };
         let task = async move {

@@ -305,6 +305,8 @@ struct Inner {
     /// The opening worker installs the actual fence before touching SQLite.
     /// Workers and fallback retirement retain this cell beyond root drop.
     ownership: Arc<Mutex<Option<Arc<RootOwnership>>>>,
+    /// Observers do not keep this root alive. Only the final drain sends true.
+    retirement: Option<tokio::sync::watch::Sender<bool>>,
     /// Runtime used to install blocking workers and fallback retirement custody.
     runtime: Handle,
     /// Live identity shared only with receipts issued by this exact root.
@@ -333,6 +335,16 @@ struct Inner {
 pub(crate) struct MmpCustodyRoot(Arc<Inner>);
 
 impl MmpCustodyRoot {
+    /// Physical retirement only: not adoption, delivery or permission to replay.
+    pub(in crate::host) fn retirement_receipt(&self) -> tokio::sync::watch::Receiver<bool> {
+        // The sender is taken only by Inner::drop after the last root is gone.
+        self.0
+            .retirement
+            .as_ref()
+            .expect("live root owns retirement sender")
+            .subscribe()
+    }
+
     /// Only a scheduling hint for the original actor. Even a verified untouched
     /// plan must go through recovery and actual paired refusal before release.
     pub(crate) fn joined_quota_refusal(&self) -> bool {
@@ -450,6 +462,7 @@ impl MmpCustodyRoot {
         Self(Arc::new(Inner {
             state: Mutex::new(State::Opening(worker)),
             observer: tokio::sync::Mutex::new(()),
+            retirement: Some(tokio::sync::watch::channel(false).0),
             destination,
             ownership,
             runtime,
@@ -967,9 +980,9 @@ impl Drop for Inner {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let state = std::mem::replace(state, State::Unavailable(ownership_error()));
         let runtime = self.runtime.clone();
-        let ownership = self.ownership.clone();
+        let ownership = std::mem::take(&mut self.ownership);
+        let retirement = self.retirement.take();
         self.runtime.spawn(async move {
-            let _ownership = ownership;
             match state {
                 State::Opening(worker) => {
                     let result = worker.await;
@@ -1044,6 +1057,10 @@ impl Drop for Inner {
                 state => {
                     let _ = runtime.spawn_blocking(move || drop(state)).await;
                 }
+            }
+            drop(ownership);
+            if let Some(retirement) = retirement {
+                retirement.send_replace(true);
             }
         });
     }

@@ -18,6 +18,13 @@ pub(super) struct Probe {
     attempts: AtomicUsize,
     /// One-shot loss after real marker completion but before the root gets it.
     panic_after_commit: AtomicBool,
+    /// Hold the genuine positive inside the worker while the actor exits.
+    committed_gate: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            std::sync::mpsc::Receiver<()>,
+        )>,
+    >,
     /// Isolated crash child exits only after the selected real worker commit.
     exit_after_commit: AtomicBool,
     /// One-shot actual loss after durable uncommitted cleanup but before receipt.
@@ -33,6 +40,7 @@ impl Probe {
             gate: (Mutex::new(released), std::sync::Condvar::new()),
             attempts: AtomicUsize::new(0),
             panic_after_commit: AtomicBool::new(false),
+            committed_gate: Mutex::new(None),
             exit_after_commit: AtomicBool::new(false),
             panic_after_refusal: AtomicBool::new(false),
             relocate_after_commit: Mutex::new(None),
@@ -50,6 +58,11 @@ impl Probe {
     /// Injects actual thread panic only after the production port committed.
     pub(super) fn after_write(&self, outcome: &MessageAcceptanceWriteOutcome) {
         if matches!(outcome, MessageAcceptanceWriteOutcome::Committed(_)) {
+            let gate = self.committed_gate.lock().unwrap().take();
+            if let Some((committed, release)) = gate {
+                let _ = committed.send(());
+                release.recv_timeout(Duration::from_secs(10)).unwrap();
+            }
             self.relocate_if_requested();
         }
         if matches!(outcome, MessageAcceptanceWriteOutcome::Committed(_))
@@ -254,6 +267,7 @@ async fn store_owner_outlives_root_until_actual_worker_has_retired() {
         .unwrap();
     root.start(&mut service, &ticket, None).unwrap();
     fixture.probe.started.notified().await;
+    let mut retirement = root.retirement_receipt();
     drop(root);
 
     let competing = fixture.root();
@@ -262,8 +276,14 @@ async fn store_owner_outlives_root_until_actual_worker_has_retired() {
         CustodyWorkerStatus::Unavailable
     );
     drop(competing);
+    assert!(!*retirement.borrow());
     fixture.probe.release();
 
+    tokio::time::timeout(Duration::from_secs(10), retirement.wait_for(|done| *done))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(fixture.disk().0 > 0);
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let next = fixture.root();

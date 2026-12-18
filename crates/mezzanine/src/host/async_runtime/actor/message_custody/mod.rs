@@ -275,6 +275,15 @@ impl ActorMessageCustody {
 }
 
 impl AsyncRuntimeSessionActor {
+    /// A supervisor can await the original drain without pinning the root.
+    pub(in crate::host) fn message_retirement_receipt(
+        &self,
+    ) -> Option<tokio::sync::watch::Receiver<bool>> {
+        self.message_custody
+            .as_ref()
+            .map(|owner| owner.root.retirement_receipt())
+    }
+
     /// Exercises the actual production custody pump without dispatching a live
     /// provider in boundary tests. No status or commit fact is manufactured.
     #[cfg(test)]

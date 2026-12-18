@@ -18520,8 +18520,12 @@ The ownership fence alone does not establish that a staged record is recoverable
 and lower-level multi-connection store access does not itself acquire this runtime
 fence. The private directory remains trusted against same-user path replacement.
 Orderly supervision MUST retain the root through settlement; last-root cleanup
-MUST NOT claim canonical acknowledgement. This worker component does not itself
-wire durable ingress, later control-drain scheduling or restart recovery.
+MUST NOT claim canonical acknowledgement. For a supervised runtime with a
+registered root, completion publication MUST also wait for physical retirement
+of that root's outstanding worker, including on actor unwind or cancellation.
+Loss of the retirement observer or sender MUST NOT substitute for a join.
+This fence does not adopt a result on a discarded actor. A subsequent restart
+MUST reconcile the original store without reissuing the operation.
 
 Explicit failed-stage recovery MUST preserve an actual committed acceptance.
 Only exact absence at the untouched original generation, or validated private
