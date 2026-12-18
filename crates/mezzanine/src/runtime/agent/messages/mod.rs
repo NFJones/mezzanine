@@ -90,6 +90,10 @@ impl RuntimeSessionService {
         if self.message_restore_pending() {
             return Ok(0);
         }
+        #[cfg(test)]
+        if self.pressure_barrier_closed() {
+            return Ok(0);
+        }
         let agent = &mut *self.agent;
         let shells = &agent.agent_shell_store;
         agent.peer_message_overlay_refusals.retain(|pane, refusal| {

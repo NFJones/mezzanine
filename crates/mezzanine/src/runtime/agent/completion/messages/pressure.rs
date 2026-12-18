@@ -36,11 +36,6 @@ impl AdmissionRotation {
         let selected = sources
             .iter()
             .enumerate()
-            .filter(|(index, r)| {
-                !sources[..*index]
-                    .iter()
-                    .any(|earlier| earlier.shares_channel(r))
-            })
             .min_by_key(|(_, r)| {
                 let dependency = live(r);
                 let id = r
@@ -59,17 +54,53 @@ impl AdmissionRotation {
         }
     }
 
+    pub(super) fn yield_destination(&mut self, dependency: bool, destination: Option<AgentId>) {
+        self.after[usize::from(dependency)] = destination;
+    }
+
     pub(super) fn accepted(&mut self, dependency: bool, destination: Option<AgentId>) {
         self.burst = if dependency {
             self.burst.saturating_add(1).min(3)
         } else {
             0
         };
-        self.after[usize::from(dependency)] = destination;
+        self.yield_destination(dependency, destination);
     }
 }
 
 impl RuntimeSessionService {
+    /// Defer only receive in the closed-cycle fixture. No synthetic release,
+    /// acknowledgement, provider task or wake is injected by the barrier.
+    #[cfg(test)]
+    pub(crate) fn defer_receive_until_pressured_for_tests(
+        &mut self,
+        count: usize,
+    ) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.agent.completion_settlements.pressure_barrier = Some((count, released.clone()));
+        released
+    }
+
+    #[cfg(test)]
+    pub(in crate::runtime::agent) fn pressure_barrier_closed(&mut self) -> bool {
+        let state = &mut self.agent.completion_settlements;
+        let Some((count, released)) = &state.pressure_barrier else {
+            return false;
+        };
+        if state
+            .messages
+            .values()
+            .filter(|r| r.phase == Phase::Queued && r.pressure.is_some())
+            .count()
+            < *count
+        {
+            return true;
+        }
+        released.store(true, std::sync::atomic::Ordering::SeqCst);
+        state.pressure_barrier = None;
+        false
+    }
+
     /// Once a sender parks, subsequent arrivals participate in selection
     /// rather than seizing a just-released slot in the inline path.
     pub(in crate::runtime::agent) fn has_queued_native_sends(&self) -> bool {
@@ -111,20 +142,75 @@ impl RuntimeSessionService {
             && meta <= 1024 * 1024 - reserve * 4096
     }
 
-    /// One pressure waiter per turn. Later semantic siblings remain owned
-    /// by their original group and may not leapfrog the blocked occurrence.
-    pub(super) fn earlier_pressured_send(&self, receipt: &MessageCompletionReceipt) -> bool {
+    /// Account for all staged sources, including non-head siblings.
+    #[cfg(test)]
+    pub(crate) fn staged_message_count_for_tests(&self) -> usize {
+        self.agent
+            .completion_settlements
+            .messages
+            .values()
+            .filter(|r| r.phase == Phase::Queued)
+            .count()
+    }
+
+    /// Channel heads depend on original order, not mutable budget retry order.
+    /// A pressure waiter also holds its own turn's unrelated staged siblings.
+    pub(super) fn blocked_by_original_send(&self, receipt: &MessageCompletionReceipt) -> bool {
         self.agent
             .completion_settlements
             .messages
             .values()
             .any(|earlier| {
-                earlier.phase == Phase::Queued
-                    && earlier.pressure.is_some()
-                    && earlier.original_order != receipt.original_order
-                    && (earlier.turn.turn_id == receipt.turn.turn_id
+                matches!(
+                    earlier.phase,
+                    Phase::Queued | Phase::Prepared | Phase::Issued
+                ) && earlier.original_order != receipt.original_order
+                    && ((earlier.pressure.is_some()
+                        && earlier.turn.turn_id == receipt.turn.turn_id)
                         || (earlier.original_order < receipt.original_order
                             && earlier.shares_channel(receipt)))
             })
+    }
+
+    /// A spent recovery timer does not let a stale original pin its charge.
+    pub(super) fn pressure_binding_changed(&self, r: &MessageCompletionReceipt) -> bool {
+        !self
+            .message_service()
+            .sender_registration_is_current(&r.registration)
+            || !self.request_parent_anchor_is_current(&r.turn, &r.parent_anchor)
+            || self
+                .agent_shell_store()
+                .get(&r.turn.pane_id)
+                .is_none_or(|s| {
+                    s.session_id != r.turn.conversation_id
+                        || s.native_message_incarnation != r.sender_epoch
+                })
+            || r.recipients
+                .iter()
+                .zip(&r.native_recipients)
+                .any(|(token, expected)| {
+                    !self.message_service().sender_registration_is_current(token)
+                        || self.native_send_target(token.agent_id())
+                            != expected.as_ref().map(|(id, epoch)| (id.as_str(), epoch))
+                })
+    }
+
+    /// Only an unissued pressure waiter has an independent recovery wake.
+    pub(crate) fn next_pressure_check(
+        &self,
+    ) -> Option<(std::time::Instant, RuntimeMessageActionSource)> {
+        if self.message_restore_pending()
+            || self.agent.completion_settlements.message_storage_stopping
+        {
+            return None;
+        }
+        self.agent
+            .completion_settlements
+            .messages
+            .values()
+            .filter_map(|r| Some((r.pressure.as_ref()?.deadline?, r)))
+            .filter(|(_, r)| self.stored_message_dispatch_candidate(r))
+            .min_by_key(|(at, r)| (*at, r.original_order))
+            .map(|(at, r)| (at, r.source.clone()))
     }
 }

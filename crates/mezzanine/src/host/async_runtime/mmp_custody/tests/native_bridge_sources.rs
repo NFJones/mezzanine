@@ -251,7 +251,8 @@ async fn qualify_shared_budget(bytes: bool, bridge_first: bool) {
         .service
         .execute_running_message_actions_for_turn(&turn, &mut execution)
         .unwrap();
-    let queued = actor.service.pending_stored_message_actions().len();
+    let queued = actor.service.staged_message_count_for_tests();
+    assert_eq!(actor.service.pending_stored_message_actions().len(), 1);
     if !bridge_first {
         assert!(
             actor
@@ -264,7 +265,8 @@ async fn qualify_shared_budget(bytes: bool, bridge_first: bool) {
                 .is_err()
         );
     }
-    let expected = count - usize::from(bridge_first);
+    // Bridge and ordinary sources must both leave room for two replies.
+    let expected = count - usize::from(bridge_first) - if bytes { 0 } else { 2 };
     assert_eq!(
         queued, expected,
         "bytes={bytes} bridge_first={bridge_first}"
@@ -279,7 +281,7 @@ async fn qualify_shared_budget(bytes: bool, bridge_first: bool) {
             .iter()
             .filter(|result| result.status == ActionStatus::Failed)
             .count(),
-        usize::from(bridge_first)
+        count - expected
     );
     assert_eq!(
         actor.service.message_service().next_message_sequence(),

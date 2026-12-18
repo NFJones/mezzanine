@@ -509,6 +509,7 @@ impl AsyncRuntimeSessionActor {
             .as_ref()
             .map(|reader| reader.task.clone());
         let stored_send_ready = self.send_admission_ready();
+        let pressure_at = self.service.next_pressure_check().map(|(at, _)| at);
         let stored_send_retry = stored_send_ready
             .then(|| self.service.stored_message_budget_retry_at())
             .flatten();
@@ -690,6 +691,10 @@ impl AsyncRuntimeSessionActor {
                     }
                 } => event,
                 event = application => event,
+                _ = async move {
+                    if let Some(at) = pressure_at { tokio::time::sleep_until(Instant::from_std(at)).await; }
+                    else { pending::<()>().await; }
+                } => CustodyEvent::StoredSendBudgetRetry,
                 _ = async move {
                     if let Some(at) = expiry_at { tokio::time::sleep_until(at).await; }
                     else { pending::<()>().await; }
@@ -958,6 +963,15 @@ impl AsyncRuntimeSessionActor {
                         if matches!(pending, Some(Pending::ReclamationCheck)) {
                             owner.failure = None;
                         }
+                        if capacity_ready
+                            && let Err(error) = self
+                                .service
+                                .message_service_mut()
+                                .note_storage_reclamation(owner.root.storage_scope())
+                        {
+                            capacity_ready = false;
+                            owner.failure = Some(error.into());
+                        }
                     }
                     Err(error) => {
                         // Join any one-shot reopen. A failed inspection stays
@@ -1119,7 +1133,13 @@ impl AsyncRuntimeSessionActor {
                         .refuse_stored_message_action(admission, |messages, requests| {
                             owner.root.release_rejected(messages, requests)
                         })
-                        .and_then(|()| self.service.project_stored_message_action(&source))
+                        .and_then(|settled| {
+                            if settled {
+                                self.service.project_stored_message_action(&source)
+                            } else {
+                                Ok(false)
+                            }
+                        })
                         .map(|_| {
                             owner.pending.take();
                             owner.failure = None;

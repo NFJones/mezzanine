@@ -140,10 +140,15 @@ async fn qualify_held_reader() {
 
 #[tokio::test]
 async fn budget_stored_send_expired_retries_yield_to_later_queued_sources() {
-    Box::pin(qualify_retry_order()).await;
+    Box::pin(qualify_retry_order(false)).await;
 }
 
-async fn qualify_retry_order() {
+#[tokio::test]
+async fn budget_stored_send_backoff_keeps_same_channel_order() {
+    Box::pin(qualify_retry_order(true)).await;
+}
+
+async fn qualify_retry_order(same_channel: bool) {
     let Prepared {
         mut service,
         dispatch,
@@ -152,17 +157,24 @@ async fn qualify_retry_order() {
         ..
     } = prepared_case(BudgetLimits::default()).await;
     service.enable_stored_message_actions().unwrap();
-    let target = service
-        .message_service_mut()
-        .register_agent(None, None, "budget-target", vec![]);
+    let mut targets = (0..6)
+        .map(|_| {
+            service
+                .message_service_mut()
+                .register_agent(None, None, "budget-target", vec![])
+                .agent_id
+        })
+        .collect::<Vec<_>>();
+    targets.sort_by(|a, b| a.as_str().cmp(b.as_str()));
     let surface = mez_agent::AllowedActionSet::from_actions([
         mez_agent::AllowedAction::Say,
         mez_agent::AllowedAction::SendMessage,
     ]);
     let actions = (0..6)
         .map(|index| {
+            let target = &targets[if same_channel { 0 } else { index }];
             serde_json::json!({
-                "type":"send_message", "recipient":format!("agent:{}", target.agent_id),
+                "type":"send_message", "recipient":format!("agent:{target}"),
                 "scope":"session", "content_type":"text/plain; charset=utf-8",
                 "payload":format!("original queued send {index}")
             })
@@ -178,13 +190,32 @@ async fn qualify_retry_order() {
         .await
         .unwrap();
         assert_eq!(queued.action_results.len(), 6);
-        assert_eq!(service.pending_stored_message_actions().len(), 6);
+        assert_eq!(service.staged_message_count_for_tests(), 6);
+        assert_eq!(
+            service.pending_stored_message_actions().len(),
+            if same_channel { 1 } else { 6 }
+        );
         let expected = queued
             .action_results
             .into_iter()
             .map(|r| r.action_id)
             .collect::<Vec<_>>();
         let start = std::time::Instant::now();
+        if same_channel {
+            assert_eq!(
+                service.stored_send_retry_cycle_for_tests(start),
+                Some(expected[0].clone())
+            );
+            assert!(
+                service.stored_send_retry_cycle_for_tests(start).is_none(),
+                "backoff exposed a later sibling"
+            );
+            assert_eq!(
+                service.stored_send_retry_cycle_for_tests(start + Duration::from_secs(2)),
+                Some(expected[0].clone())
+            );
+            return (Vec::new(), expected);
+        }
         let actual = (0..12)
             .map(|step| {
                 // Each previous retry is already due; backoff alone would choose
@@ -206,6 +237,9 @@ async fn qualify_retry_order() {
     panes.unwrap();
     root.cleanup();
     let (actual, expected) = exercise.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    if same_channel {
+        return;
+    }
     assert_eq!(actual.len(), expected.len() * 2);
     assert_eq!(&actual[..expected.len()], expected.as_slice());
     assert_eq!(&actual[expected.len()..], expected.as_slice());

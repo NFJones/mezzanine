@@ -755,6 +755,17 @@ async fn pressure_recovery_once_then_repark_until_actual_ack() {
 /// provider slot, a sender retaining that slot prevents the next prompt running.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn three_senders_resume_original_turns_after_recipient_pressure() {
+    three_senders(false).await;
+}
+
+/// Each native sender owns an unread input and targets the next full peer.
+/// Only the production receive sweep can break this cycle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn three_native_peers_drain_closed_pressure_cycle_with_one_slot() {
+    three_senders(true).await;
+}
+
+async fn three_senders(ring: bool) {
     let fixture = Fixture::new(true);
     let (handle, mut actor, _, _, target, primary) =
         actor_fixture_mode(&fixture, mez_agent::ApprovalPolicy::AutoAllow, false, false).await;
@@ -774,10 +785,50 @@ async fn three_senders_resume_original_turns_after_recipient_pressure() {
             .execute_agent_shell_command(&primary, "send from another pane")
             .unwrap();
     }
+    let mut peers = Vec::new();
+    let barrier = ring.then(|| {
+        for pane in ["%1", "%2", "%3"] {
+            let peer = actor
+                .service
+                .ensure_runtime_message_identity(
+                    &format!("agent-{pane}"),
+                    None,
+                    "agent",
+                    &["agent-harness"],
+                    crate::runtime::current_unix_millis(),
+                )
+                .unwrap();
+            actor
+                .service
+                .message_service_mut()
+                .subscribe(&peer.agent_id)
+                .unwrap();
+            peers.push(peer);
+        }
+        for i in 0..3 {
+            let mut mail = envelope(&peers[i], &peers[(i + 1) % 3], &format!("ring-holder-{i}"));
+            mail.payload = format!("ring input {i}");
+            mail.ttl_ms = None;
+            mail.content_type = "text/plain; charset=utf-8".into();
+            actor
+                .service
+                .message_service_mut()
+                .accept_at_with_scope(
+                    &peers[i].agent_id,
+                    mail,
+                    MessageScope::Session,
+                    crate::runtime::current_unix_millis(),
+                )
+                .unwrap();
+        }
+        actor.service.defer_receive_until_pressured_for_tests(3)
+    });
     let runner = tokio::spawn(actor.run());
     let work = async {
-        let holder = hold_root(&handle, &target).await.await.unwrap().unwrap();
-        assert_eq!(super::raw_actor::body(&holder.output)["type"], "ack");
+        if !ring {
+            let holder = hold_root(&handle, &target).await.await.unwrap().unwrap();
+            assert_eq!(super::raw_actor::body(&holder.output)["type"], "ack");
+        }
         let mut originals = std::collections::BTreeSet::new();
         let mut providers = std::collections::BTreeMap::new();
         let claim = || async {
@@ -800,46 +851,57 @@ async fn three_senders_resume_original_turns_after_recipient_pressure() {
         };
         for _ in 0..3 {
             let dispatch = claim().await;
-            let (provider, dispatch, execution) = plan(dispatch, &target, false).await;
+            let destination = if ring {
+                let index = peers
+                    .iter()
+                    .position(|p| p.agent_id.as_str() == dispatch.turn.agent_id)
+                    .unwrap();
+                &peers[(index + 1) % 3]
+            } else {
+                &target
+            };
+            let (provider, dispatch, execution) = plan(dispatch, destination, false).await;
             assert!(originals.insert(dispatch.turn.turn_id.clone()));
             providers.insert(dispatch.turn.turn_id.clone(), provider);
             complete(&handle, &dispatch, execution).await;
         }
-        assert!(
-            handle
-                .pending_agent_provider_tasks()
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        let mut sent = std::collections::BTreeSet::new();
-        for sequence in 1..=4 {
-            let batch = loop {
-                if let Some(offer) = handle
-                    .message_fanout_ready_for(target.agent_id.clone(), u64::MAX, 10)
+        if !ring {
+            assert!(
+                handle
+                    .pending_agent_provider_tasks()
                     .await
                     .unwrap()
-                {
-                    break offer.batch;
+                    .is_empty()
+            );
+            let mut sent = std::collections::BTreeSet::new();
+            for sequence in 1..=4 {
+                let batch = loop {
+                    if let Some(offer) = handle
+                        .message_fanout_ready_for(target.agent_id.clone(), u64::MAX, 10)
+                        .await
+                        .unwrap()
+                    {
+                        break offer.batch;
+                    }
+                    tokio::task::yield_now().await;
+                };
+                assert_eq!(batch.batch.messages.len(), 1);
+                let message = &batch.batch.messages[0];
+                assert_eq!(message.sequence, sequence);
+                if sequence > 1 {
+                    assert!(sent.insert(message.envelope.id.clone()));
+                    assert_eq!(message.envelope.payload, "original authorized action body");
                 }
-                tokio::task::yield_now().await;
-            };
-            assert_eq!(batch.batch.messages.len(), 1);
-            let message = &batch.batch.messages[0];
-            assert_eq!(message.sequence, sequence);
-            if sequence > 1 {
-                assert!(sent.insert(message.envelope.id.clone()));
-                assert_eq!(message.envelope.payload, "original authorized action body");
+                handle.acknowledge_message_fanout(batch).await.unwrap();
             }
-            handle.acknowledge_message_fanout(batch).await.unwrap();
+            assert_eq!(
+                sent,
+                originals
+                    .iter()
+                    .map(|turn| format!("{turn}:stored-action"))
+                    .collect()
+            );
         }
-        assert_eq!(
-            sent,
-            originals
-                .iter()
-                .map(|turn| format!("{turn}:stored-action"))
-                .collect()
-        );
         for _ in 0..3 {
             let dispatch = claim().await;
             let mut provider = providers.remove(&dispatch.turn.turn_id).unwrap();
@@ -861,6 +923,24 @@ async fn three_senders_resume_original_turns_after_recipient_pressure() {
     handle.shutdown().await.unwrap();
     let mut exited = runner.await.unwrap();
     exited.service.terminate_all_pane_processes().unwrap();
+    if let Some(barrier) = barrier {
+        assert!(
+            barrier.load(Ordering::SeqCst),
+            "never simultaneously pressured"
+        );
+        assert_eq!(exited.service.message_service().next_message_sequence(), 7);
+        for peer in &peers {
+            assert!(
+                exited
+                    .service
+                    .message_service()
+                    .receive_subscribed(&peer.agent_id, crate::runtime::current_unix_millis(), 10)
+                    .unwrap()
+                    .messages
+                    .is_empty()
+            );
+        }
+    }
     for id in result.unwrap() {
         assert_eq!(
             exited.service.agent_turn_ledger().turn(&id).unwrap().state,
@@ -955,6 +1035,17 @@ async fn native_capacity_ack_control(tracked: bool) {
 /// the actor to reconcile an unwritten original and offer a recovery decision.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn full_store_reconciles_before_offering_native_capacity_decision() {
+    full_store_decision(false).await;
+}
+
+/// A new choice can encounter the same physical limit. The writer must still
+/// reconcile and yield, without another correction or losing the new choice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_store_releases_writer_on_second_choice_without_renewing_feedback() {
+    full_store_decision(true).await;
+}
+
+async fn full_store_decision(replace: bool) {
     let fixture = Fixture::new(true);
     let (handle, mut actor, root, turn, target, _) =
         actor_fixture(&fixture, mez_agent::ApprovalPolicy::AutoAllow).await;
@@ -994,6 +1085,80 @@ async fn full_store_reconciles_before_offering_native_capacity_decision() {
         }
     })
     .await;
+    if replace {
+        let dispatch = handle
+            .claim_configured_agent_provider_task(
+                mez_core::ids::AgentId::opaque(turn.agent_id.clone()).unwrap(),
+                turn.turn_id.clone(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let mut provider = provider;
+        provider.response.action_batch.as_mut().unwrap().actions[0].id = "new-choice".into();
+        let before = fixture.probe.attempts.load(Ordering::SeqCst);
+        let (provider, dispatch, execution) = run_offline(dispatch, provider).await;
+        complete(&handle, &dispatch, execution).await;
+        let free = tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                if fixture.probe.attempts.load(Ordering::SeqCst) >= before + 2
+                    && root.observe().await.unwrap() == CustodyWorkerStatus::Idle
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        let tasks = handle.pending_agent_provider_tasks().await.unwrap();
+        // Restoring quota alone isn't a wake. ACK the real holder on the
+        // released lane and require the same reparked choice to commit.
+        if free.is_ok() {
+            let mut state = root.0.state.lock().unwrap();
+            let State::Idle(opened) = &mut *state else {
+                panic!("writer not idle")
+            };
+            opened.store.set_test_record_limit(7);
+        }
+        let arrived = if free.is_ok() {
+            let holder = handle
+                .message_fanout_ready_for(target.agent_id.clone(), 20, 10)
+                .await
+                .unwrap()
+                .unwrap()
+                .batch;
+            assert_eq!(
+                handle
+                    .acknowledge_message_fanout(holder)
+                    .await
+                    .unwrap()
+                    .last_sequence,
+                1
+            );
+            source_delivery_arrived(&handle, &target).await
+        } else {
+            false
+        };
+        handle.shutdown().await.unwrap();
+        let mut exited = runner.await.unwrap();
+        exited.service.terminate_all_pane_processes().unwrap();
+        free.expect("spent correction pinned the writer");
+        assert!(tasks.is_empty());
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+        assert!(arrived, "verified noncommit lost the reparked choice");
+        assert_eq!(exited.service.tracked_message_request_usage().0.0, 1);
+        let delivered = exited
+            .service
+            .message_service()
+            .receive_subscribed(&target.agent_id, u64::MAX, 10)
+            .unwrap();
+        assert_eq!(delivered.messages.len(), 1);
+        assert_eq!(
+            delivered.messages[0].envelope.id,
+            format!("{}:new-choice", turn.turn_id)
+        );
+        return;
+    }
     handle.shutdown().await.unwrap();
     let mut exited = runner.await.unwrap();
     exited.service.terminate_all_pane_processes().unwrap();

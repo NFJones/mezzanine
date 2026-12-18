@@ -18689,6 +18689,13 @@ waiter per turn may advance; other staged actions remain in their original group
 Pressure waiters share the stricter semantic-source ceiling below and charge at
 most 4 MiB payload and 1 MiB metadata in aggregate. Ordinary waiters leave two
 waiter positions, 32 KiB payload and 8 KiB metadata for dependency replies.
+Ordinary semantic staging, including the optional bridge, MUST leave two of
+the 64 positions and 40 KiB of the shared text allowance for these replies.
+Budget backoff MAY yield to an independent destination but MUST NOT reorder
+overlapping channels from the same sender. A transition to pressure, including
+after an accounting read, MUST allow ordinary canonical receive to drain already
+accepted mail without waiting for a new provider response. It MUST NOT bypass
+the original native storage permit or authorize a concurrent response.
 
 Only a direct untracked reply of at most 16 KiB to a current reverse request
 edge or eligible original joined question MAY use dependency headroom. Text,
@@ -18708,6 +18715,12 @@ backoff uses the original worker lane (1–30 seconds); once due for recovery,
 reconcile on the next retry. A diagnostic or timeout MUST NOT release issued
 ownership. A matching commit wins; only verified absence or complete abort can
 settle noncommit. No timeout grants automatic replay or bypasses a sibling gate.
+An unissued waiter's deadline is independent of another source's writer or
+accounting reader. A subsequent choice under the same quota pressure MUST still
+reconcile its original write. After proven noncommit and paired release, it may
+repark under its original action without retaining a grant, blocking the writer
+or renewing correction. An actual ACK, terminal release or verified physical
+reclamation permits a new capacity check, not unconditional acceptance.
 
 With an explicitly registered internal actor root, runtime-authored initial
 spawn status, later task status and terminal-result references MUST use that

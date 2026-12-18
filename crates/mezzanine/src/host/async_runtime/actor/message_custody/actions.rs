@@ -90,6 +90,13 @@ impl AsyncRuntimeSessionActor {
         }
         self.pump_native_message_continuity();
         if !self.send_admission_ready() {
+            // Recheck one queued original independently of another source's
+            // worker or budget read. A positive check never issues through it.
+            if let Some((at, source)) = self.service.next_pressure_check()
+                && at <= std::time::Instant::now()
+            {
+                self.preflight_or_drain(&source);
+            }
             return;
         }
         let Some(source) = self
@@ -100,17 +107,8 @@ impl AsyncRuntimeSessionActor {
         else {
             return;
         };
-        let now = super::super::coalesce::async_runtime_current_unix_millis();
-        match self.service.preflight_message_source(&source, now) {
-            Ok(true) => {}
-            Ok(false) => {
-                self.notify_event_delivery();
-                return;
-            }
-            Err(error) => {
-                self.message_state.send_failure.get_or_insert(error);
-                return;
-            }
+        if !self.preflight_or_drain(&source) {
+            return;
         }
         match self.service.prepare_budget_stored_message_claim(&source) {
             RuntimeBudgetNativeClaimPreparation::Disabled => {
@@ -172,7 +170,9 @@ impl AsyncRuntimeSessionActor {
         if let Some(permit) = permit
             && self.send_admission_ready()
         {
-            self.issue_stored_message_action(reader.source, Some(permit));
+            if self.preflight_or_drain(&reader.source) {
+                self.issue_stored_message_action(reader.source, Some(permit));
+            }
         } else {
             self.service
                 .defer_stored_message_budget_claim(&reader.source);
@@ -184,6 +184,29 @@ impl AsyncRuntimeSessionActor {
                 let _ = probe.send(denial);
             }
         }
+    }
+
+    /// A transition to pressure can leave every sender holding unread input.
+    /// Use the same receive path before and after an asynchronous budget read.
+    fn preflight_or_drain(&mut self, source: &RuntimeMessageActionSource) -> bool {
+        let now = super::super::coalesce::async_runtime_current_unix_millis();
+        match self.service.preflight_message_source(source, now) {
+            Ok(true) => return true,
+            Ok(false)
+                if !self.service.stored_message_action_outcome_is_owned(source)
+                    && !self.service.native_input_storage_required() =>
+            {
+                self.deliver_stored_message_action_input();
+                if let Err(error) = self.queue_peer_message_delivery_timer_if_needed(now) {
+                    self.message_state.send_failure.get_or_insert(error);
+                }
+            }
+            Ok(false) => self.notify_event_delivery(),
+            Err(error) => {
+                self.message_state.send_failure.get_or_insert(error);
+            }
+        }
+        false
     }
 
     fn issue_stored_message_action(
@@ -289,8 +312,8 @@ impl AsyncRuntimeSessionActor {
         }
     }
 
-    /// Completes only an actually adopted original source's canonical result.
-    /// Receiver recovery errors cannot undo that irreversible acceptance.
+    /// Drain accepted peer input independently of the sending action. A
+    /// receive failure can neither undo acceptance nor release a pending send.
     pub(super) fn deliver_stored_message_action_input(&mut self) {
         if self
             .service
@@ -299,7 +322,7 @@ impl AsyncRuntimeSessionActor {
             )
             .is_err()
         {
-            eprintln!("mez: native MMP delivery deferred after action storage acceptance");
+            eprintln!("mez: native MMP delivery deferred during send admission");
         }
         self.notify_event_delivery();
     }

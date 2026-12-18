@@ -316,7 +316,7 @@ impl RuntimeSessionService {
             content_type,
             payload,
             correlation_id,
-            expect_reply,
+            ..
         } = &action.payload
         else {
             return Err(MezError::invalid_args(
@@ -364,12 +364,8 @@ impl RuntimeSessionService {
                 n.saturating_add(session.len())
             });
         let dependency = self.is_dependency_send(turn, action, &sender_id);
-        if !self.message_source_capacity_available(text_bytes) {
-            let code = if *expect_reply {
-                "request_tracking_capacity"
-            } else {
-                "capacity"
-            };
+        if !self.message_source_capacity_available(text_bytes, dependency) {
+            let code = "capacity";
             let mut failed = ActionResult::failed(
                 turn,
                 action,
@@ -575,9 +571,10 @@ impl RuntimeSessionService {
         source: &RuntimeMessageActionSource,
         now: std::time::Instant,
     ) {
-        if !self
-            .message_source(source)
-            .is_ok_and(|receipt| receipt.phase == Phase::Queued)
+        if self.agent_turn_is_human_paused(&source.turn_id)
+            || !self
+                .message_source(source)
+                .is_ok_and(|receipt| receipt.phase == Phase::Queued)
         {
             return;
         }
@@ -589,6 +586,10 @@ impl RuntimeSessionService {
             // A fresh source keeps FIFO priority; each deferred attempt rejoins
             // behind currently queued native and bridge sources. Backoff alone
             // cannot ensure fairness when earlier accounting reads are slow.
+            state.message_rotation.yield_destination(
+                receipt.dependency,
+                receipt.recipients.first().map(|r| r.agent_id().clone()),
+            );
             receipt.sequence = state.next_message_source;
             state.next_message_source = state.next_message_source.saturating_add(1);
             receipt.budget_retry_at = Some(now + std::time::Duration::from_secs(1));
@@ -597,7 +598,7 @@ impl RuntimeSessionService {
 
     fn stored_message_dispatch_candidate(&self, receipt: &MessageCompletionReceipt) -> bool {
         receipt.phase == Phase::Queued
-            && !self.earlier_pressured_send(receipt)
+            && !self.blocked_by_original_send(receipt)
             && !self.agent_turn_is_human_paused(&receipt.owner.turn_id)
             && !self
                 .agent
@@ -611,13 +612,7 @@ impl RuntimeSessionService {
             .messages
             .values()
             .filter(|receipt| self.stored_message_dispatch_candidate(receipt))
-            .filter_map(|receipt| {
-                receipt
-                    .budget_retry_at
-                    .into_iter()
-                    .chain(receipt.pressure.as_ref().and_then(|p| p.deadline))
-                    .min()
-            })
+            .filter_map(|receipt| receipt.budget_retry_at)
             .min()
     }
 
@@ -642,9 +637,7 @@ impl RuntimeSessionService {
                         p.generation != self.message_service().pending_release_generation()
                             || p.deadline.is_some_and(|at| at <= now)
                             || r.dependency != self.source_unblocks_wait(r)
-                            || r.recipients.iter().any(|token| {
-                                !self.message_service().sender_registration_is_current(token)
-                            })
+                            || self.pressure_binding_changed(r)
                     })
             })
             .map(Box::as_ref)
@@ -755,6 +748,7 @@ impl RuntimeSessionService {
     pub(in crate::runtime::agent) fn message_source_capacity_available(
         &self,
         bytes: usize,
+        dependency: bool,
     ) -> bool {
         let state = &self.agent.completion_settlements;
         let bridge = state.bridge_source.as_ref();
@@ -762,8 +756,11 @@ impl RuntimeSessionService {
             bridge.map_or(0, |source| source.text_bytes),
             usize::saturating_add,
         );
-        state.messages.len() + usize::from(bridge.is_some()) < MAX_SOURCES
-            && bytes <= MAX_SOURCE_TEXT.saturating_sub(used)
+        // Reserve the same two positions before staging: a reply must be
+        // able to reach pressure admission even behind paused bulk work.
+        let reserved = if dependency { 0 } else { 2 };
+        state.messages.len() + usize::from(bridge.is_some()) < MAX_SOURCES - reserved
+            && bytes <= (MAX_SOURCE_TEXT - reserved * 20 * 1024).saturating_sub(used)
     }
 
     /// Keeps original group backing while an action still owns storage/result work.

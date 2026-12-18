@@ -30,6 +30,14 @@ impl MessageService {
         self.pending_release_generation
     }
 
+    /// A settled rewrite can release physical space long after the logical ACK.
+    /// Only the registered root may signal it. This grants no admission rights.
+    pub fn note_storage_reclamation(&mut self, scope: &MessageStorageScope) -> Result<()> {
+        self.require_storage_scope(Some(scope))?;
+        self.pending_release_generation = self.pending_release_generation.saturating_add(1);
+        Ok(())
+    }
+
     /// Capture bounded, opaque selection evidence before parking a native
     /// action. The actual reservation still resolves policy independently.
     pub fn admission_recipients(

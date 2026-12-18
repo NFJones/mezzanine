@@ -167,6 +167,8 @@ pub(super) struct RuntimeCompletionSettlements {
     message_pressure_enabled: bool,
     #[cfg(test)]
     short_pressure_deadline: bool,
+    #[cfg(test)]
+    pressure_barrier: Option<(usize, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
     /// Shutdown fences fresh semantic sources without revoking issued custody.
     message_storage_stopping: bool,
     /// FIFO allocation for bounded native source admission.

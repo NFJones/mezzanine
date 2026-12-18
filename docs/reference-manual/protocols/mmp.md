@@ -1370,7 +1370,11 @@ ID and recipient registrations. An ACK or terminal release can make the original
 eligible again. One waiter per turn shares the 64-source staging bound below;
 waiters additionally fit within 4 MiB of bodies and 1 MiB of metadata. Ordinary
 waiters leave two positions, 32 KiB of bodies and 8 KiB of metadata for replies.
-These are limits, not guaranteed space if other staging resources are exhausted.
+Ordinary staging and bridge reports also leave two positions and 40 KiB of the
+shared text budget for replies. A delayed accounting read can yield to another
+destination, but not to a later send on an overlapping channel from that sender.
+When native senders are all waiting, the receiver can still commit their unread
+input and release capacity without a new prompt or another send.
 
 A direct untracked reply up to 16 KiB can use reserved pending capacity only
 when the runtime verifies a live reverse wait or an eligible joined question.
@@ -1384,6 +1388,9 @@ unaccepted result for same-turn correction. Another parked action on that turn
 does not earn another decision until a real release. For the internal store,
 the next eligible retry reconciles the actual write; an uncertain write remains
 owned, even past the deadline. A missing reply never proves nonacceptance.
+A second choice that encounters the same full store can repark only after the
+store proves noncommit. It releases the writer and needs a fresh grant after
+an ACK, terminal release or verified reclamation makes a retry possible.
 Delivery still depends on the original recipient becoming available and making
 progress. Ordinary sessions have same-runtime custody, not restart survival.
 

@@ -149,7 +149,7 @@ impl RuntimeSessionService {
                     .saturating_mul(4),
             );
         if text_bytes > MAX_BRIDGE_SOURCE_BYTES
-            || !self.message_source_capacity_available(text_bytes)
+            || !self.message_source_capacity_available(text_bytes, false)
         {
             return Err(MezError::conflict(
                 "runtime bridge source capacity; message not accepted",

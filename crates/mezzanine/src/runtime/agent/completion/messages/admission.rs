@@ -466,12 +466,13 @@ impl RuntimeSessionService {
     }
 
     /// Releases only actual root-qualified noncommit and its exact lower pair,
-    /// then records a rejected original result. Generic I/O cannot call this path.
+    /// then records a rejected original result or reparks an unaccepted choice.
+    /// False means the source remains queued and has no result to project.
     pub(crate) fn refuse_stored_message_action(
         &mut self,
         admission: &RuntimeMessageActionAdmission,
         release: impl FnOnce(&mut MessageService, Option<&mut MessageRequests>) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if self.message_action_admission(admission)?.phase != Phase::Issued {
             return Err(MezError::conflict("message refusal has no issued original"));
         }
@@ -485,6 +486,36 @@ impl RuntimeSessionService {
         let source = admission.source();
         let error = if self.message_source(source)?.quota_recovery {
             let generation = self.message_service().pending_release_generation();
+            if self.agent.message_pressure_decisions.get(&source.turn_id) == Some(&generation)
+                && !self.agent.completion_settlements.message_storage_stopping
+                && !self.message_restore_pending()
+                && self.pressure_wait_fits(self.message_source(source)?)
+                && !self.pressure_binding_changed(self.message_source(source)?)
+                && self.completion_settlement_binding_current(&source.turn_id)
+            {
+                // The paired lower owners have been released by exact absence
+                // proof. Keep the original semantic offer and attempt, but no
+                // grant or preparation from the prior physical reservation.
+                let receipt = self
+                    .agent
+                    .completion_settlements
+                    .messages
+                    .get_mut(&(source.turn_id.clone(), source.action_id.clone()))
+                    .ok_or_else(|| MezError::invalid_state("quota source disappeared"))?;
+                receipt.phase = Phase::Queued;
+                receipt.pressure = Some(PendingAdmission {
+                    generation,
+                    deadline: None,
+                });
+                receipt.admission_identity = None;
+                receipt.prepared_lower = None;
+                receipt.budget_offer = Some(Arc::new(()));
+                receipt.budget_claim = RuntimeBudgetEffectClaim::new();
+                receipt.budget_retry_at = None;
+                receipt.reconcile_at = None;
+                receipt.quota_recovery = false;
+                return Ok(false);
+            }
             self.agent
                 .message_pressure_decisions
                 .insert(source.turn_id.clone(), generation);
@@ -495,7 +526,8 @@ impl RuntimeSessionService {
         } else {
             MessageError::invalid_state("message storage original did not commit")
         };
-        self.retain_message_source_outcome(source, Err(error))
+        self.retain_message_source_outcome(source, Err(error))?;
+        Ok(true)
     }
 
     /// Retains a deterministic pre-issuance refusal without reserving a sequence.
@@ -570,20 +602,14 @@ impl RuntimeSessionService {
             return false;
         }
         let source = admission.source();
-        if quota {
-            if self.agent.message_pressure_decisions.get(&source.turn_id)
-                == Some(&self.message_service().pending_release_generation())
-            {
-                return false;
-            }
-            if let Some(receipt) = self
+        if quota
+            && let Some(receipt) = self
                 .agent
                 .completion_settlements
                 .messages
                 .get_mut(&(source.turn_id.clone(), source.action_id.clone()))
-            {
-                receipt.quota_recovery = true;
-            }
+        {
+            receipt.quota_recovery = true;
         }
         true
     }
