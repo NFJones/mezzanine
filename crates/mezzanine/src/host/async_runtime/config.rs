@@ -30,6 +30,7 @@ pub(super) struct AsyncRuntimeMessageState {
     /// Socket-admitted identities not yet proven retired, including failures
     /// retained for critical final shutdown reporting.
     pub(super) raw_identities: HashSet<AgentId>,
+    pub(super) leases: super::actor::delivery_lease::DeliveryLeases,
     /// Shared signal for all message-delivery waiters; never replaced on hello.
     pub(super) delivery_notify: Arc<Notify>,
     /// Final cleanup evidence survives a dropped shutdown reply.

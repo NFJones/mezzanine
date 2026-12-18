@@ -3,6 +3,7 @@
 use super::super::*;
 use tokio::net::{UnixListener, UnixStream};
 
+mod delivery_lease;
 mod native_recipients;
 
 /// Verifies async message connection dispatches hello.

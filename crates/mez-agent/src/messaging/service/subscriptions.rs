@@ -9,6 +9,80 @@
 use super::*;
 
 impl MessageService {
+    /// Bind a fresh receive-only transport to an independently allocated
+    /// delivery address. The socket itself cannot accumulate broadcast mail.
+    /// Only the delivery address owns a cursor; it uses ordinary pending slots,
+    /// offers, storage ACKs, TTL and retirement. Neither address can send.
+    pub fn attach_delivery_transport(
+        &mut self,
+        socket: &AgentId,
+        endpoint: Option<&MessageSenderRegistration>,
+        now_ms: u64,
+    ) -> Result<(MessageSenderRegistration, DeliveryCursor)> {
+        let identity = self
+            .registered
+            .get(socket)
+            .ok_or_else(|| MessageError::forbidden("missing socket registration"))?;
+        if identity.pane_id.is_some()
+            || identity.window_id.is_some()
+            || identity.project_scope.is_some()
+            || self.lease_registrations.contains(socket)
+            || !self.subscriptions.contains_key(socket)
+            || self.registration_floors.get(socket) != Some(&self.next_sequence.saturating_sub(1))
+        {
+            return Err(MessageError::forbidden(
+                "expected fresh unscoped socket registration",
+            ));
+        }
+        let endpoint = if let Some(original) = endpoint {
+            if !self.sender_registration_is_current(original)
+                || !self.lease_registrations.contains(original.agent_id())
+                || self.recipient_is_available(original.agent_id())
+                || self.delivery_ack_pending(original.agent_id())
+            {
+                return Err(MessageError::forbidden("delivery lease unavailable"));
+            }
+            original.clone()
+        } else {
+            let address = self.register_agent(
+                None,
+                None,
+                identity.role.clone().unwrap_or_default(),
+                identity.capabilities.clone(),
+            );
+            self.subscribe(&address.agent_id)?;
+            self.lease_registrations.insert(address.agent_id.clone());
+            self.capture_sender_registration(&address.agent_id)
+                .ok_or_else(|| MessageError::invalid_state("missing delivery registration"))?
+        };
+        let cursor = self
+            .subscription(endpoint.agent_id())
+            .cloned()
+            .ok_or_else(|| MessageError::invalid_state("missing delivery cursor"))?;
+        self.update_presence(socket, AgentPresenceStatus::Offline, now_ms)?;
+        self.subscriptions.remove(socket);
+        self.subscription_order.remove(socket.as_str());
+        // Automatic native scans must never manufacture an offer for a
+        // detached endpoint. The listener selects this cursor explicitly.
+        self.subscription_order.remove(endpoint.agent_id().as_str());
+        self.lease_registrations.insert(socket.clone());
+        self.update_presence(endpoint.agent_id(), AgentPresenceStatus::Available, now_ms)?;
+        Ok((endpoint, cursor))
+    }
+
+    /// An already issued ACK must settle before an endpoint can be reassigned
+    /// or its durable registration end can be published.
+    pub fn delivery_ack_pending(&self, recipient: &AgentId) -> bool {
+        self.acknowledgement
+            .as_ref()
+            .is_some_and(|pending| pending.recipient() == recipient)
+    }
+
+    /// Live layout imports cannot replace the ledger underlying an attachment.
+    pub fn has_delivery_leases(&self) -> bool {
+        !self.lease_registrations.is_empty()
+    }
+
     /// Projects previously offered, uncommitted occurrences for exact-owner
     /// context reconciliation, independent of current TTL and presence. This
     /// neither creates offers nor acknowledges delivery; callers must prove

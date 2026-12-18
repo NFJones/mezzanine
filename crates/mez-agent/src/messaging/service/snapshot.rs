@@ -45,17 +45,20 @@ impl MessageService {
         let mut registered_agents = self
             .registered
             .values()
+            .filter(|identity| !self.lease_registrations.contains(&identity.agent_id))
             .map(identity_snapshot)
             .collect::<Vec<_>>();
         registered_agents.sort_by(|left, right| left.agent_id.cmp(&right.agent_id));
         let presence = self
             .presence()
             .iter()
+            .filter(|p| !self.lease_registrations.contains(&p.identity.agent_id))
             .map(presence_snapshot)
             .collect::<Vec<_>>();
         let mut subscriptions = self
             .subscriptions
             .values()
+            .filter(|cursor| !self.lease_registrations.contains(&cursor.recipient))
             .map(cursor_snapshot)
             .collect::<Vec<_>>();
         subscriptions.sort_by(|left, right| left.recipient.cmp(&right.recipient));
@@ -99,6 +102,7 @@ impl MessageService {
                 let mut floors = self
                     .registration_floors
                     .iter()
+                    .filter(|(id, _)| !self.lease_registrations.contains(*id))
                     .map(|(id, floor)| MessageRecipientBindingSnapshot {
                         recipient: id.to_string(),
                         registered_after_sequence: *floor,
@@ -419,6 +423,7 @@ impl MessageService {
             fanout_diagnostics: MessageFanoutDiagnostics::default(),
             acceptance_runtime: Arc::new(()),
             registration_tokens,
+            lease_registrations: HashSet::new(),
             native_bindings: Default::default(),
             acceptance_history_through: snapshot.next_sequence - 1,
             native_recovery_available: false,

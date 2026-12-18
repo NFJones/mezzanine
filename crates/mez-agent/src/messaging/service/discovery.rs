@@ -60,6 +60,10 @@ impl MessageService {
             self.registered
                 .values()
                 .filter(|identity| {
+                    !self.lease_registrations.contains(&identity.agent_id)
+                        || self.recipient_is_available(&identity.agent_id)
+                })
+                .filter(|identity| {
                     agent_id.is_none_or(|agent_id| identity.agent_id.as_str() == agent_id)
                         && pane_id.is_none_or(|pane_id| {
                             identity.pane_id.as_ref().is_some_and(|identity_pane_id| {

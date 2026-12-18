@@ -70,6 +70,7 @@ pub(super) mod audit_restore;
 mod claim_admission;
 mod coalesce;
 mod construction;
+pub(super) mod delivery_lease;
 mod drain;
 mod enrollment;
 mod events;

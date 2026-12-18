@@ -1103,10 +1103,46 @@ recorded terminal outcome. Explicit receive can offer the same pending input
 again, so clients must deduplicate by message ID. A write that stalls for five
 seconds closes that connection rather than retrying a possibly partial frame.
 
-Raw socket disconnect still retires the registration; a fresh `hello` cannot
-resume it or inherit its unacknowledged mail. These application acknowledgements
-do not provide reconnect or restart delivery, or prove that the recipient
-completed the requested work.
+Ordinary socket disconnect retires the registration. A new `hello` cannot
+inherit its mail. For same-daemon recovery, open a fresh Unix socket as the
+daemon user and send this framed JSON body instead:
+
+```json
+{"protocol":"mmp/1","type":"hello","delivery_lease":{"version":1}}
+```
+
+Version 1 is an unscoped, receive-only connection. Do not add role, scope,
+sender or other options. Check for `welcome.delivery_lease.version` equal to
+`1` before relying on recovery. Address mail to `delivery_lease.recipient`,
+not `identity.agent_id` (a disposable socket identity). Keep the returned
+`capability` private. Save it with `generation`, `recipient` and `last_sequence`.
+On EOF or write failure the recipient goes offline immediately: it cannot
+receive new mail. The daemon holds at most 128 active or detached leases.
+Accepted mail remains charged to the same queue, with its original TTL.
+
+Within `timeout_ms` (30000 ms from detach), reconnect to the same daemon:
+
+```json
+{"protocol":"mmp/1","type":"hello","delivery_lease":{"version":1,"resume":"<saved capability>"}}
+```
+
+Check the recipient, replace the saved capability with the new one, then
+send `{"protocol":"mmp/1","type":"delivery/confirm","generation":2}` using
+the actual new generation. Expect `confirmed`. If the welcome was lost, the
+credential you used still works after disconnect until its original deadline
+or confirmation. Only one socket can own a lease. Resume may be refused
+while cleanup or a stored ACK settles. Back off between attempts, stop at
+the deadline and never log credentials. Expiry, release and daemon restart
+end recovery. To release explicitly send
+`{"protocol":"mmp/1","type":"delivery/release"}` and expect `released` and EOF.
+
+Automatic deliveries may arrive immediately after welcome, even before the
+confirmation reply. Commit the input and its ID together. On replay of the
+same recipient occurrence, skip repeated effects and ACK the original sequence
+again. Wait for each ACK reply before sending another frame; pipelining during
+a pending ACK can close the stream. `transport/receive` is also available.
+Neither a sender acceptance nor an ACK proves that the work was completed.
+Do not retry a task or send a new message ID to compensate for a lost ACK.
 
 The sender receives an `ack` with `message_id`, `queued_recipients`, and
 `status` when a message is accepted for delivery. A recipient's cursor-advance

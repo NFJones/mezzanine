@@ -20,6 +20,7 @@ use crate::protocol::message::encode_mmp_body;
 /// Payload-free original requester, fenced against retirement/rebinding/restore.
 pub(super) struct PayloadRead {
     registration: MessageSenderRegistration,
+    generation: Option<u64>,
     now_ms: u64,
     queued_at: Option<Instant>,
     limit: usize,
@@ -75,6 +76,7 @@ impl AsyncRuntimeSessionActor {
         };
         let mut read = PayloadRead {
             registration,
+            generation: self.message_state.leases.generation(&recipient),
             now_ms,
             queued_at: None,
             limit,
@@ -113,7 +115,13 @@ impl AsyncRuntimeSessionActor {
             return;
         }
         let service = self.service.message_service();
-        if !service.sender_registration_is_current(&read.registration) {
+        if !service.sender_registration_is_current(&read.registration)
+            || read.generation
+                != self
+                    .message_state
+                    .leases
+                    .generation(read.registration.agent_id())
+        {
             let _ = read.reply.send(Ok(None));
             return;
         }
@@ -175,7 +183,13 @@ impl AsyncRuntimeSessionActor {
             if read.reply.is_closed() {
                 continue;
             }
-            if !service.sender_registration_is_current(&read.registration) {
+            if !service.sender_registration_is_current(&read.registration)
+                || read.generation
+                    != self
+                        .message_state
+                        .leases
+                        .generation(read.registration.agent_id())
+            {
                 let _ = read.reply.send(Ok(None));
             } else {
                 owner.payload_reads.push_back(read);

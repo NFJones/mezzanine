@@ -378,6 +378,7 @@ impl MessageService {
         let identity = self
             .registered
             .get(sender)
+            .filter(|_| !self.lease_registrations.contains(sender))
             .ok_or_else(|| MessageError::forbidden("unregistered agent connection"))?;
         if &envelope.sender != identity {
             return Err(MessageError::forbidden(
@@ -443,6 +444,7 @@ impl MessageService {
         let identity = self
             .registered
             .get(sender)
+            .filter(|_| !self.lease_registrations.contains(sender))
             .ok_or_else(|| MessageError::forbidden("unregistered agent connection"))?;
         if &envelope.sender != identity {
             return Err(MessageError::forbidden(

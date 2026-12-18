@@ -312,6 +312,7 @@ impl AsyncRuntimeSessionActor {
             message_state: Box::new(
                 crate::host::async_runtime::config::AsyncRuntimeMessageState {
                     raw_identities: Default::default(),
+                    leases: Default::default(),
                     delivery_notify: message_delivery_notify,
                     shutdown_result: None,
                     #[cfg(test)]
@@ -569,6 +570,7 @@ impl AsyncRuntimeSessionActor {
             if self.poll_message_custody() {
                 break;
             }
+            let lease_deadline = self.poll_delivery_leases();
             if let Some(request) = self.poll_snapshot_resume() {
                 let _ = Box::pin(self.handle_request(request)).await;
                 continue;
@@ -618,6 +620,7 @@ impl AsyncRuntimeSessionActor {
                 let hook_receipt = self.service.hook_audit_receipt();
                 tokio::select! {
                     biased;
+                    () = async { if let Some(at) = lease_deadline { tokio::time::sleep_until(at).await; } }, if lease_deadline.is_some() => continue,
                     event = custody_wakeup => {
                         self.apply_message_custody_event(event);
                         continue;

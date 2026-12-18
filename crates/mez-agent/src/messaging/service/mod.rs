@@ -187,6 +187,7 @@ impl MessageService {
             terminal_commit: None,
             acceptance_runtime: Arc::new(()),
             registration_tokens: HashMap::new(),
+            lease_registrations: HashSet::new(),
             native_bindings: HashMap::new(),
             acceptance_history_through: 0,
             native_recovery_available: false,
@@ -285,6 +286,7 @@ impl MessageService {
         let registered = self
             .registered
             .get(connection_agent)
+            .filter(|_| !self.lease_registrations.contains(connection_agent))
             .ok_or_else(|| MessageError::forbidden("unregistered agent connection"))?;
 
         if &envelope.sender != registered {
@@ -438,6 +440,7 @@ impl MessageService {
         let original_floor = self.registration_floors.get(agent_id).copied();
         self.mark_admission_sender_retired(agent_id, false, original_floor);
         let identity = self.registered.remove(agent_id);
+        self.lease_registrations.remove(agent_id);
         if let Some(registration) = self.registration_tokens.remove(agent_id) {
             registration.end_at(self.next_sequence.saturating_sub(1));
         }
@@ -770,6 +773,7 @@ mod tests {
     mod acceptance_proof;
     mod acknowledgements;
     mod auxiliary;
+    mod delivery_lease;
     mod fresh_retirement;
     mod objectives;
     mod payload_residency;

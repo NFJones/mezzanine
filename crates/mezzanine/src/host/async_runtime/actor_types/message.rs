@@ -240,13 +240,17 @@ where
     let mut offered_through = None;
     let mut framed = Framed::new(stream, ProtocolFrameCodec::new(config.max_content_length)?);
     let mut lifecycle = handle.lifecycle_state_watcher();
+    let mut leased = false;
+    let mut select_lease = true;
+    // Keep the notification registered across selection and the frame write.
+    // A concurrent arrival must survive even if the selection branch wins.
+    let mut delivery_wake = std::pin::pin!(handle.wait_for_message_delivery());
     loop {
         let state = *lifecycle.borrow();
         if should_stop(served, state) {
             return Ok(served);
         }
-        let delivery_wake = handle.wait_for_message_delivery();
-        if connection.agent_id.is_some() {
+        if !leased && connection.agent_id.is_some() {
             flush_async_message_fanout_for_connection(
                 &mut framed,
                 handle,
@@ -258,12 +262,33 @@ where
             .await?;
         }
         tokio::select! {
+            // Race selection only, never a partial frame write. Dropping a
+            // cold read's observer cannot transfer its offer to a new owner.
+            result = async {
+                let Some(socket) = connection.agent_id.clone() else { return Ok(None); };
+                handle.message_fanout_after_written_prefix(socket, offered_through, now_ms(served), config.fanout_limit).await
+            }, if leased && select_lease => {
+                select_lease = false;
+                if let Some(fanout) = result? {
+                    let last = fanout.batch.batch.messages.last().ok_or_else(|| MezError::invalid_state("empty lease fanout"))?;
+                    write_message_frame(framed.get_mut(), &fanout.frame).await?;
+                    offered_through = Some(last.sequence);
+                }
+            }
             frame = framed.next() => {
+                select_lease = true;
                 let Some(frame) = frame else {
                     return Ok(served);
                 };
                 let frame = frame.map_err(|error| MessageConnectionFailure::peer("framing/read", error))?;
                 let (input, body) = validated_message_frame(frame, config.max_content_length)?;
+                let negotiating = owner.is_some() && connection.agent_id.is_none()
+                    && crate::host::async_runtime::actor::delivery_lease::negotiating(&body);
+                if negotiating {
+                    use std::os::fd::AsRawFd;
+                    crate::runtime::authenticated_unix_peer_uid(framed.get_ref().as_raw_fd(), crate::runtime::current_effective_uid())
+                        .map_err(|error| MessageConnectionFailure::peer("peer credentials", error))?;
+                }
                 let acknowledged = connection.delivery_cursor.as_ref().map_or(0, |cursor| cursor.last_sequence);
                 if let Ok(Some(sequence)) = mmp_acknowledgement_request_sequence(&body)
                     && connection.agent_id.is_some()
@@ -277,23 +302,45 @@ where
                     continue;
                 }
                 let now = now_ms(served);
-                let result = handle
-                    .handle_message_input_with_owner(input, config.max_content_length, connection.clone(), now, owner.cloned())
-                    .await?;
+                let request = handle.handle_message_input_with_owner(input, config.max_content_length, connection.clone(), now, owner.cloned());
+                let result = if leased && matches!(mmp_acknowledgement_request_sequence(&body), Ok(Some(_))) {
+                    // Leased ACKs are stop-and-wait. Do not hold the socket slot
+                    // or keep routing to a closed transport during storage I/O.
+                    // Cancellation drops only the observer, not an issued write.
+                    tokio::select! {
+                        biased;
+                        result = request => result?,
+                        frame = framed.next() => {
+                            if frame.is_none() { return Ok(served); }
+                            return Err(MessageConnectionFailure::peer("leased ACK pipelining", MezError::invalid_args("wait for delivery ACK reply")));
+                        }
+                    }
+                } else { request.await? };
                 if connection.agent_id != result.connection.agent_id {
                     offered_through = None;
                 }
                 *connection = result.connection;
+                if negotiating && connection.agent_id.is_some() {
+                    leased = true;
+                }
                 write_message_frame(framed.get_mut(), &result.output).await?;
+                if leased && connection.agent_id.is_none() {
+                    return Ok(served.saturating_add(1));
+                }
                 if let Some(sequence) = result.last_delivery_sequence {
                     offered_through = Some(offered_through.unwrap_or(0).max(sequence));
                 }
-                flush_async_message_fanout_for_connection(
-                    &mut framed, handle, connection, &mut offered_through, now_ms(served), config.fanout_limit,
-                ).await?;
+                if !leased {
+                    flush_async_message_fanout_for_connection(
+                        &mut framed, handle, connection, &mut offered_through, now_ms(served), config.fanout_limit,
+                    ).await?;
+                }
                 served = served.saturating_add(1);
             }
-            _ = delivery_wake, if connection.agent_id.is_some() => {}
+            _ = &mut delivery_wake, if connection.agent_id.is_some() => {
+                delivery_wake.set(handle.wait_for_message_delivery());
+                select_lease = true;
+            }
             changed = lifecycle.changed() => {
                 if changed.is_err() {
                     return Err(MezError::invalid_state("async message actor lifecycle unavailable").into());
@@ -431,7 +478,7 @@ where
                 identity,
                 retired: false,
             };
-            let result = run_message_connection_loop(
+            let result = Box::pin(run_message_connection_loop(
                 &mut stream,
                 &connection_handle,
                 (&mut connection, Some(&owner)),
@@ -449,7 +496,7 @@ where
                             | RuntimeLifecycleState::Failed
                     )
                 },
-            )
+            ))
             .await;
             drop(stream);
             // Cleanup ingress failure cannot be hidden by a peer error.

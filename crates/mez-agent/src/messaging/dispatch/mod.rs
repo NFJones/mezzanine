@@ -108,6 +108,16 @@ fn dispatch_mmp_body_result(
 
     match message_type.as_str() {
         "hello" => {
+            // A negotiated hello is consumed only by an authenticated listener.
+            // Ordinary dispatch must not downgrade ambiguous or malformed input
+            // (including duplicate type fields) to a send-capable registration.
+            if serde_json::from_str::<serde_json::Value>(body)
+                .map_or(true, |value| value.get("delivery_lease").is_some())
+            {
+                return Err(MessageError::invalid_args(
+                    "invalid or unsupported MMP hello",
+                ));
+            }
             let role = optional_message_label_field(body, "role")?
                 .unwrap_or_else(|| "default".to_string());
             let capabilities = optional_message_string_array_field(body, "capabilities")?;

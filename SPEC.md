@@ -18057,6 +18057,30 @@ remaining exact raw owner without sweeping independently owned pane-less agents.
 Ownership-integrity failures MUST reach runtime completion after owned pane
 termination, preserving any earlier initiating supervision failure.
 
+The Unix listener supports opt-in `hello.delivery_lease` version 1. A fresh
+socket MUST authenticate as the daemon's effective user. This mode is receive-only
+and unscoped: the hello contains only `protocol`, `type` and `delivery_lease`
+(`version: 1` and optionally `resume`). The welcome MUST identify a fresh
+observational socket and a separate stable delivery recipient, cursor
+(`last_sequence`), generation, opaque capability and `timeout_ms`. An ordinary
+hello MUST NOT attach to a lease. No socket identity survives disconnect.
+
+EOF, cancellation or transport failure MUST detach the endpoint from routing
+and discovery while keeping its accepted obligations in the original ledger
+for at most 30000 ms of monotonic detached time, subject to original expiry.
+The actor admits at most 128 leases, including detached ones. Only a valid
+capability for this daemon, principal, scope and detached endpoint can attach
+it atomically to a fresh socket. Each attachment MUST advance the generation,
+rotate the capability and fence obsolete reads, ACKs and cleanup. To tolerate
+a lost resume welcome, the credential used for that handoff remains usable on
+subsequent disconnect only until its original deadline or `delivery/confirm`
+with the current generation, whichever comes first. `delivery/release` ends
+the lease and closes the connection. Already issued ACKs MUST settle before
+reattachment or final retirement; waiting MUST NOT renew the resume deadline.
+Generic layout restore MUST preserve the live ledger while leases exist, but
+snapshots, logs and discovery MUST NOT convey resume authority. No lease
+survives daemon restart.
+
 Retirement of fresh raw identities MUST retain only provenance referenced by
 their actual retained authored envelopes, not every disconnected hello. MMP
 snapshot schema4 MUST record those exact unique sender versions explicitly:
@@ -18216,6 +18240,17 @@ commit. A fresh registration MUST NOT inherit another registration's pending
 deliveries.
 
 Recipients MUST treat message `id` values as idempotency keys.
+
+For negotiated delivery, the recipient is the original lease endpoint, not
+the socket identity. Pending, unexpired mail MUST be offered again on resume
+with the original sequence and envelope ID, without another send. Commit
+application input and its deduplication record together; after a lost ACK,
+acknowledge a duplicate without repeating its effects. ACKs are cumulative
+and stop-and-wait in v1. Only the current attachment's written prefix or its
+already committed frontier can be acknowledged. Sender acceptance, offer,
+application commit and a substantive answer are distinct. None authorizes
+approval, provider or task replay. Expiry and final retirement use the same
+bounded terminal-outcome and sender handoff rules as other recipients.
 
 Runtime-authored subagent `task_status` and `task_result` messages MUST include
 the durable MMP acceptance sequence in their message identity. The sequence is
@@ -19865,6 +19900,12 @@ For messages sent from one sender to one recipient over one logical channel,
 delivery order MUST match acceptance order.
 
 ### 12.7 Errors
+
+Lease negotiation MUST reject unsupported versions and scope changes without
+falling back to ordinary registration. Unknown, stale, busy, released, expired
+and prior-daemon resume credentials MUST NOT reveal the endpoint or secret.
+Clients SHOULD back off within the original deadline on ambiguous disconnect;
+they MUST NOT substitute a fresh send for an uncertain ACK.
 
 `error` payloads MUST include `code`, `message`, and `retryable`.
 

@@ -820,7 +820,9 @@ impl RuntimeSessionService {
         // ledger or recreate its opaque storage scope and live capabilities.
         // Cold factory reconstruction has its own sealed root-bound path.
         let restored = mez_agent::messaging::MessageService::from_snapshot_state(snapshot)?;
-        if self.message_service().payload_observer().is_some() {
+        if self.message_service().payload_observer().is_some()
+            || self.message_service().has_delivery_leases()
+        {
             return Ok(());
         }
         self.retire_runtime_message_transfers_for_restore()?;

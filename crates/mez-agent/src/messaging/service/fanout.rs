@@ -169,7 +169,13 @@ impl MessageService {
         now_ms: u64,
         limit: usize,
     ) -> Result<Option<FanoutBatch>> {
-        let batch = self.receive_subscribed(recipient, now_ms, limit)?;
+        // A replacement transport has no written prefix from its predecessor.
+        // Never let a later cumulative ACK absorb an unsettled expired offer.
+        let batch = if self.lease_registrations.contains(recipient) {
+            self.receive_transport_subscribed(recipient, now_ms, limit)?
+        } else {
+            self.receive_subscribed(recipient, now_ms, limit)?
+        };
         if batch.messages.is_empty() {
             Ok(None)
         } else {

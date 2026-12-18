@@ -84,6 +84,7 @@ impl AsyncRuntimeSessionActor {
         agent_id: &mez_core::ids::AgentId,
     ) -> crate::Result<()> {
         if self.message_state.raw_identities.contains(agent_id) {
+            self.detach_delivery_lease(agent_id)?;
             self.service
                 .message_service_mut()
                 .retire_fresh_observational_identity(agent_id)?;
@@ -120,6 +121,9 @@ impl AsyncRuntimeSessionActor {
                 first_error.get_or_insert(error);
             }
         }
+        if let Err(error) = self.end_delivery_leases() {
+            first_error.get_or_insert(error);
+        }
         first_error.map_or(Ok(()), Err)
     }
 
@@ -143,6 +147,18 @@ impl AsyncRuntimeSessionActor {
             reply,
             self.service.lifecycle_state(),
         );
+        let input = match self.route_delivery_lease(&input, max_content_length, &mut continuation) {
+            Ok(super::delivery_lease::Route::Ordinary) => input,
+            Ok(super::delivery_lease::Route::Ledger(frame)) => frame,
+            Ok(super::delivery_lease::Route::Reply(output)) => {
+                self.finish_raw_message_input(continuation, Ok((output, input.len(), None)));
+                return;
+            }
+            Err(error) => {
+                self.finish_raw_message_input(continuation, Err(error));
+                return;
+            }
+        };
         if self.message_custody.is_some() {
             match self.prepare_stored_raw_message(
                 &input,
@@ -182,6 +198,12 @@ impl AsyncRuntimeSessionActor {
             Option<mez_agent::messaging::MessageSequence>,
         )>,
     ) {
+        let mut continuation = continuation;
+        if let Some(socket) = continuation.delivery_socket.take() {
+            // An issued ACK belongs to the original ledger, not a later
+            // socket. Return or clean up only the initiating attachment.
+            continuation.connection.agent_id = Some(socket);
+        }
         let now_ms = continuation.observation_now_ms();
         let super::message_custody::RawMessageContinuation {
             connection,
@@ -1567,6 +1589,7 @@ impl AsyncRuntimeSessionActor {
                 limit,
                 reply,
             } => {
+                let recipient = self.message_state.leases.recipient(&recipient);
                 if let Some(sequence) = written_through {
                     match self
                         .service

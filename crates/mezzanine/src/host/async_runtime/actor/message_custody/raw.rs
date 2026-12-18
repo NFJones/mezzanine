@@ -35,6 +35,8 @@ pub(in crate::host::async_runtime::actor) struct RawMessageContinuation {
         oneshot::Sender<Result<AsyncMessageInputResult>>,
     /// Prior identity for the shared hello/replacement cleanup boundary.
     pub(in crate::host::async_runtime::actor) previous_agent_id: Option<AgentId>,
+    /// Fresh socket owner retained while the ledger operation addresses a lease.
+    pub(in crate::host::async_runtime::actor) delivery_socket: Option<AgentId>,
     /// Prior lifecycle for the ordinary shared notification boundary.
     pub(in crate::host::async_runtime::actor) previous_lifecycle_state: RuntimeLifecycleState,
 }
@@ -59,6 +61,7 @@ impl RawMessageContinuation {
     ) -> Self {
         Self {
             previous_agent_id: connection.agent_id.clone(),
+            delivery_socket: None,
             connection,
             now_ms,
             selected_at: Instant::now(),
@@ -192,6 +195,12 @@ impl AsyncRuntimeSessionActor {
         }
         let service = self.service.message_service_mut();
         let mut completion = None;
+        // Synchronous actor turn: the validated attachment cannot change
+        // before issue, but its reply observer may already have gone away.
+        if raw.delivery_socket.is_some() && raw.reply.is_closed() {
+            self.finish_raw_message_input(raw, Ok((Vec::new(), 0, None)));
+            return;
+        }
         match request.prepare(
             service,
             owner.root.storage_scope(),

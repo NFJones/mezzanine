@@ -166,6 +166,157 @@ fn envelope(sender: &SenderIdentity, target: &SenderIdentity, id: &str) -> Envel
     }
 }
 
+/// A dropped ACK observer must free the only socket slot while the original
+/// physical write remains held. Its eventual adoption, not a second ACK write,
+/// supplies the cursor on the replacement attachment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delivery_lease_disconnect_during_stored_ack_preserves_original_commit() {
+    stored_lease_ack(false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn delivery_lease_expiry_waits_for_issued_ack_before_retirement() {
+    stored_lease_ack(true).await;
+}
+
+async fn stored_lease_ack(expire: bool) {
+    use crate::host::async_runtime::{
+        AsyncRuntimeActorConfig, AsyncRuntimeMessageConnectionConfig, AsyncRuntimeSessionActor,
+        serve_async_runtime_message_listener_concurrent,
+    };
+    use crate::protocol::message::{decode_mmp_frame, encode_mmp_body};
+    use mez_agent::messaging::MessageConnection;
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{UnixListener, UnixStream};
+
+    async fn read(stream: &mut UnixStream) -> Value {
+        let mut bytes = Vec::new();
+        while bytes.len() < 4096 {
+            bytes.push(stream.read_u8().await.unwrap());
+            if let Ok((body, _)) = decode_mmp_frame(&bytes, 4096) {
+                return serde_json::from_str(&body).unwrap();
+            }
+        }
+        panic!("oversized fixture response")
+    }
+    let fixture = Fixture::new(false);
+    let root = fixture.root();
+    assert_eq!(root.observe().await.unwrap(), CustodyWorkerStatus::Idle);
+    let path = fixture.path.join("listener");
+    let listener = UnixListener::bind(&path).unwrap();
+    let mut service = crate::test_support::runtime::RuntimeServiceFixture::new().build();
+    let sender = service
+        .message_service_mut()
+        .register_agent(None, None, "sender", vec![]);
+    let (handle, mut actor) =
+        AsyncRuntimeSessionActor::new(service, AsyncRuntimeActorConfig::default()).unwrap();
+    actor.register_message_custody(root.clone()).unwrap();
+    let runner = tokio::spawn(actor.run());
+    let server = serve_async_runtime_message_listener_concurrent(
+        &listener,
+        &handle,
+        AsyncRuntimeMessageConnectionConfig::new(4096, 4).unwrap(),
+        10,
+        1,
+        |n, _| n >= 2,
+    );
+    let clients = async {
+        let mut first = UnixStream::connect(&path).await.unwrap();
+        first
+            .write_all(&encode_mmp_body(
+                r#"{"protocol":"mmp/1","type":"hello","delivery_lease":{"version":1}}"#,
+            ))
+            .await
+            .unwrap();
+        let welcome = read(&mut first).await;
+        let recipient = &welcome["delivery_lease"]["recipient"];
+        let input = encode_mmp_body(&json!({"protocol":"mmp/1","type":"send","id":"delivery-original","time":"original","scope":"session","sender":{"agent_id":sender.agent_id.to_string()},"recipient":{"agent_id":recipient},"ttl_ms":null,"correlation_id":null,"content_type":"text/plain; charset=utf-8","payload":"original"}).to_string());
+        let result = handle
+            .handle_message_input(
+                input,
+                4096,
+                MessageConnection {
+                    agent_id: Some(sender.agent_id),
+                    delivery_cursor: None,
+                },
+                20,
+            )
+            .await
+            .unwrap();
+        assert!(
+            decode_mmp_frame(&result.output, 4096)
+                .unwrap()
+                .0
+                .contains("accepted")
+        );
+        let delivery = read(&mut first).await;
+        let seq = delivery["messages"][0]["sequence"].as_u64().unwrap();
+        first
+            .write_all(&encode_mmp_body(
+                &json!({"protocol":"mmp/1","type":"ack","sequence":seq}).to_string(),
+            ))
+            .await
+            .unwrap();
+        fixture.probe.started.notified().await;
+        drop(first);
+        let mut next = UnixStream::connect(&path).await.unwrap();
+        let resume = encode_mmp_body(&json!({"protocol":"mmp/1","type":"hello","delivery_lease":{"version":1,"resume":welcome["delivery_lease"]["capability"]}}).to_string());
+        next.write_all(&resume).await.unwrap();
+        assert_eq!(read(&mut next).await["type"], "error");
+        assert!(handle.metrics().await.is_ok());
+        if expire {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(31)).await;
+            tokio::task::yield_now().await;
+            tokio::time::resume();
+            next.write_all(&resume).await.unwrap();
+            assert_eq!(read(&mut next).await["type"], "error");
+            fixture.probe.release();
+            return;
+        }
+        fixture.probe.release();
+        loop {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            next.write_all(&resume).await.unwrap();
+            let reply = read(&mut next).await;
+            if reply["type"] == "welcome" {
+                assert_eq!(reply["delivery_lease"]["last_sequence"], seq);
+                assert_eq!(reply["delivery_lease"]["recipient"], *recipient);
+                break;
+            }
+        }
+        next.write_all(&encode_mmp_body(
+            r#"{"protocol":"mmp/1","type":"transport/receive","limit":1}"#,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(read(&mut next).await["messages"], json!([]));
+        assert_eq!(fixture.probe.physical_attempts(), 1);
+    };
+    let ((), result) = tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(Box::pin(clients), Box::pin(server))
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap(), 2);
+    handle.shutdown().await.unwrap();
+    let exit = runner.await.unwrap();
+    assert!(!exit.service.message_service().has_delivery_leases());
+    assert_eq!(fixture.probe.physical_attempts(), 1);
+    // This root has no spill-policy observer. Inspect the actual committed
+    // cursor record independently after the actor's final drain instead.
+    let commits: i64 = fixture
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM records WHERE key LIKE 'k1:%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(commits, 1);
+}
+
 /// Persists/adopts a source through the same root, then genuinely offers it. This
 /// setup uses no memory-only acceptance or second independent store connection.
 async fn prepared(

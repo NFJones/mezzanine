@@ -726,6 +726,9 @@ pub struct MessageService {
     pub(super) acceptance_runtime: Arc<()>,
     /// One nonserializable identity per currently live registration allocation.
     pub(super) registration_tokens: HashMap<AgentId, Arc<super::service::RegistrationIdentity>>,
+    /// Receive-only transport endpoints and their non-routable socket owners.
+    /// Neither registration is restorable from a generic layout snapshot.
+    pub(super) lease_registrations: std::collections::HashSet<AgentId>,
     /// Trusted live native application owner, never restored from source labels.
     pub(super) native_bindings: HashMap<AgentId, super::service::native_binding::LiveNativeBinding>,
     /// Restored history is not a live acceptance event in this runtime.
