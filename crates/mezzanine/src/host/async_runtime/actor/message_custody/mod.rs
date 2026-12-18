@@ -148,6 +148,8 @@ enum AcknowledgementReply {
 pub(in crate::host::async_runtime) struct ActorMessageCustody {
     /// Root owns actual blocking handles and immutable original storage plans.
     root: MmpCustodyRoot,
+    /// Present only for an assigned private hosted session.
+    hosted_layout: Option<crate::host::async_runtime::mmp_custody::HostedLayout>,
     /// None disables polling an idle/failed root and prevents a busy loop.
     wake: Option<Wake>,
     #[cfg(test)]
@@ -409,6 +411,7 @@ impl AsyncRuntimeSessionActor {
         self.service.enable_terminal_layout_sequences();
         self.message_custody = Some(Box::new(ActorMessageCustody {
             root,
+            hosted_layout: None,
             wake: Some(Wake::Observe),
             #[cfg(test)]
             stored_send_denial_probe: None,
@@ -1478,11 +1481,17 @@ impl AsyncRuntimeSessionActor {
                 owner
                     .root
                     .adopt_native_continuity(self.service.message_service_mut())
-                    .map(|_| {
+                    .map(|current| {
                         owner.pending.take();
-                        owner.wake = None;
+                        owner.wake =
+                            (!current && owner.hosted_layout.is_some() && owner.shutdown.is_none())
+                                .then(|| {
+                                    Wake::MetadataCaptureRetry(
+                                        Instant::now() + std::time::Duration::from_secs(1),
+                                    )
+                                });
                         owner.failure = None;
-                        capacity_ready = true;
+                        capacity_ready = current;
                     })
             }
             CustodyEvent::Observed(Ok(CustodyWorkerStatus::NativeContinuityRetryAt(at)))

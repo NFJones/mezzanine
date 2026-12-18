@@ -18642,6 +18642,15 @@ manifests left by earlier attempts at the same assignment generation. Observer
 cancellation MUST NOT release refresh serialization before assignment settlement.
 The prior checkpoint MUST remain intact until the assignment advances. An
 assignment write error alone MUST NOT authorize deleting the candidate.
+For a private hosted session, new guarded native registration MUST also capture
+the current layout and message metadata at one actor point. Before issuing the
+registration journal, the original worker MUST verify the stored sources, exact
+native interval and pane/window membership and commit the private checkpoint
+to the active assignment under the original boot and current generation fence.
+Refusal before journal issuance MUST leave the interval unconfirmed and permit
+fresh capture after backoff. Lost journal results MUST reconcile the original
+plan without republishing its layout. A layout pointer alone MUST NOT confer
+native recovery authority or replace private transcript verification.
 
 Before accepting a raw MMP socket the concurrent listener MUST reserve one
 slot and the configured maximum body length. Each listener admits at most

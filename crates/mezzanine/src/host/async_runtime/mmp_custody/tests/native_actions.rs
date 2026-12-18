@@ -526,6 +526,179 @@ async fn authorized_native_actions_wait_for_registration_before_source_reservati
     action_control_with_barrier(false, true).await;
 }
 
+/// A new native window can be registered between scheduled host captures.
+/// Its first usable registration must already have a recoverable layout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_local_native_registration_requires_assigned_window() {
+    hosted_window_registration(false).await;
+}
+
+/// Publication refusal is not registration. After recovery the actual journal
+/// reply can still be lost; that retry must not publish another checkpoint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_local_native_window_survives_refusal_and_lost_journal_reply() {
+    hosted_window_registration(true).await;
+}
+
+async fn hosted_window_registration(inject: bool) {
+    use crate::storage::local_assignment::{
+        LocalAssignmentCheckpoint, LocalAssignmentReservationRequest,
+        LocalSessionAssignmentRepository,
+    };
+    use crate::storage::snapshot::SnapshotRepository;
+    let fixture = Fixture::new(true);
+    let (_handle, mut actor, _, _, _, primary) =
+        actor_fixture_with_transcript(&fixture, mez_agent::ApprovalPolicy::AutoAllow, true).await;
+    actor
+        .enable_message_payload_spill(Default::default())
+        .unwrap();
+    let sessions = LocalSessionAssignmentRepository::new(fixture.path.join("assignments"));
+    let snapshots = SnapshotRepository::new(fixture.path.join("host-checkpoints"));
+    let id = actor.service.session().id.to_string();
+    let pending = sessions
+        .reserve_pending(LocalAssignmentReservationRequest {
+            session_id: id.clone(),
+            name: "fixture".into(),
+            default_for_host: true,
+            now_unix_seconds: 100,
+        })
+        .unwrap();
+    let first = actor
+        .initial_host_checkpoint(snapshots.clone(), "host-mmp-initial".into())
+        .await
+        .unwrap();
+    let active = sessions
+        .activate_with_checkpoint(
+            &pending,
+            LocalAssignmentCheckpoint {
+                session_id: id.clone(),
+                snapshot_id: first.id,
+                snapshot_version: first.version,
+                recorded_at_unix_seconds: 100,
+            },
+        )
+        .unwrap();
+    actor
+        .bind_hosted_layout(sessions.clone(), snapshots.clone(), active.boot_generation)
+        .unwrap();
+    actor
+        .service
+        .session_mut_for_tests()
+        .new_window(&primary, "new native", true)
+        .unwrap();
+    let pane = actor.service.session().active_window().unwrap().panes()[0]
+        .id
+        .clone();
+    actor
+        .service
+        .agent_shell_store_mut()
+        .enter_or_resume(pane.as_str())
+        .unwrap();
+    let peer = actor
+        .service
+        .ensure_runtime_message_identity(
+            &format!("agent-{pane}"),
+            Some(pane.clone()),
+            "agent",
+            &["agent-harness"],
+            101,
+        )
+        .unwrap();
+    if inject {
+        let path = fixture.path.join("host-checkpoints");
+        let retained = fixture.path.join("retained-layout");
+        std::fs::rename(&path, &retained).unwrap();
+        std::fs::File::create_new(&path).unwrap();
+        let before = fixture.disk();
+        actor.poll_message_custody_for_tests();
+        assert_eq!(
+            actor.observe_message_custody_for_tests().await.unwrap(),
+            CustodyWorkerStatus::NativeContinuityAwaitingAdoption
+        );
+        assert_eq!(fixture.disk(), before);
+        assert_eq!(sessions.get(&id).unwrap().unwrap(), active);
+        assert!(
+            actor
+                .service
+                .message_service()
+                .pending_native_continuity()
+                .is_some()
+        );
+        assert!(!actor.message_custody_wake_is_ready_for_tests());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::rename(&retained, &path).unwrap();
+        assert!(snapshots.inspect_payload("host-mmp-initial").is_ok());
+        fixture
+            .probe
+            .panic_after_commit
+            .store(true, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(1050)).await;
+        actor.poll_message_custody_for_tests();
+        let CustodyWorkerStatus::NativeContinuityRetryAt(due) =
+            actor.observe_message_custody_for_tests().await.unwrap()
+        else {
+            panic!("lost journal result must remain owned");
+        };
+        let published = sessions.get(&id).unwrap().unwrap();
+        assert_eq!(
+            published.assignment_generation,
+            active.assignment_generation + 1
+        );
+        let committed = fixture.disk();
+        assert!(committed.0 > before.0);
+        tokio::time::sleep_until(due).await;
+        actor.poll_message_custody_for_tests();
+        assert_eq!(
+            actor.observe_message_custody_for_tests().await.unwrap(),
+            CustodyWorkerStatus::NativeContinuityAwaitingAdoption
+        );
+        assert_eq!(sessions.get(&id).unwrap().unwrap(), published);
+        assert_eq!(fixture.disk(), committed);
+    }
+    for _ in 0..12 {
+        actor.poll_message_custody_for_tests();
+        actor.observe_message_custody_for_tests().await.unwrap();
+        if actor
+            .service
+            .message_service()
+            .native_continuity_is_recorded(&peer.agent_id)
+        {
+            break;
+        }
+    }
+    let recorded = actor
+        .service
+        .message_service()
+        .native_continuity_is_recorded(&peer.agent_id);
+    let current = sessions.get(&id).unwrap().unwrap();
+    let saved = snapshots
+        .inspect_payload(&current.checkpoint.unwrap().snapshot_id)
+        .unwrap();
+    actor.service.terminate_all_pane_processes().unwrap();
+    assert!(recorded);
+    assert!(
+        current.assignment_generation > active.assignment_generation,
+        "registration published under the old layout"
+    );
+    assert!(
+        saved
+            .windows
+            .iter()
+            .flat_map(|window| &window.panes)
+            .any(|p| p.pane_id == pane.as_str())
+    );
+    assert!(
+        saved
+            .message_state
+            .unwrap()
+            .storage_snapshot
+            .unwrap()
+            .native
+            .iter()
+            .any(|n| n.agent_id == peer.agent_id.as_str())
+    );
+}
+
 /// Tracked normal policy-planned sends install their exact request receipt before
 /// the action's accepted result. No wait authority exists while storage is gated.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -15,23 +15,39 @@ use mez_core::ids::AgentId;
 use super::*;
 use crate::storage::mmp_custody::native_continuity::NativeContinuityPlan;
 
+mod layout;
+pub(in crate::host::async_runtime) use layout::HostedLayout;
+
 /// Original metadata input and row plan retained until actual join/adoption.
 pub(super) struct Admission {
     request: MessageNativeContinuityRequest,
     anchor: AcceptancePlan,
     plan: Arc<OnceLock<NativeContinuityPlan>>,
+    /// A lost worker before layout publication cannot authorize a journal retry.
+    layout_ready: Arc<AtomicBool>,
     failures: u32,
 }
-/// Actual positive commit and updated store position held for exact adoption.
+/// None is a joined pre-journal refusal, not a positive registration.
 pub(super) struct Written {
     opened: Opened,
-    verified: MessageNativeContinuityVerified,
+    verified: Option<MessageNativeContinuityVerified>,
 }
 
 impl MmpCustodyRoot {
     /// Captures one actual native interval while the root is idle and all lower
     /// admission/ACK reservations are settled. This is not a wire operation.
     pub fn start_native_continuity(&self, service: &MessageService, id: &AgentId) -> Result<()> {
+        self.start_native_with_layout(service, id, None)
+    }
+
+    /// Hosted registration captures the layout and lower metadata in the same
+    /// actor turn. No other writer can enter this store until actual adoption.
+    pub(in crate::host::async_runtime) fn start_native_with_layout(
+        &self,
+        service: &MessageService,
+        id: &AgentId,
+        layout: Option<layout::Capture>,
+    ) -> Result<()> {
         let mut state = self.0.state.lock().map_err(|_| ownership_error())?;
         let State::Idle(opened) = &*state else {
             return Err(MezError::conflict(
@@ -48,11 +64,12 @@ impl MmpCustodyRoot {
             request,
             anchor: opened.anchor.clone(),
             plan: Arc::new(OnceLock::new()),
+            layout_ready: Arc::new(AtomicBool::new(layout.is_none())),
             failures: 0,
         };
         let previous = std::mem::replace(&mut *state, State::Unavailable(ownership_error()));
         if let State::Idle(opened) = previous {
-            let worker = self.spawn_native_continuity(Some(opened.store), &admission);
+            let worker = self.spawn_native_continuity(Some(opened.store), &admission, layout);
             *state = State::RecordingNative { admission, worker };
         }
         Ok(())
@@ -77,7 +94,7 @@ impl MmpCustodyRoot {
         }
         let previous = std::mem::replace(&mut *state, State::Unavailable(ownership_error()));
         if let State::RecordedNative { admission, .. } = previous {
-            let worker = self.spawn_native_continuity(None, &admission);
+            let worker = self.spawn_native_continuity(None, &admission, None);
             *state = State::RecordingNative { admission, worker };
         }
         Ok(true)
@@ -109,10 +126,13 @@ impl MmpCustodyRoot {
             return Err(ownership_error());
         };
         let Written { opened, verified } = *written;
-        let current = admission
-            .request
-            .finish(service, verified)
-            .map_err(lower_error);
+        let current = match verified {
+            Some(verified) => admission
+                .request
+                .finish(service, verified)
+                .map_err(lower_error),
+            None => Ok(false),
+        };
         *state = State::Idle(opened);
         current
     }
@@ -122,7 +142,9 @@ impl MmpCustodyRoot {
         &self,
         store: Option<MmpCustodyStore>,
         admission: &Admission,
+        layout: Option<layout::Capture>,
     ) -> JoinHandle<Result<Written>> {
+        let layout_ready = admission.layout_ready.clone();
         let destination = self.0.destination.clone();
         let ownership = self.0.ownership.clone();
         let scope = self.0.storage_scope.clone();
@@ -157,6 +179,22 @@ impl MmpCustodyRoot {
                     if !owned.store_mut().acceptance_plan(0)?.same_position(&anchor) {
                         return Err(ownership_error());
                     }
+                    if let Some(layout) = layout {
+                        match layout.publish(&mut owned, write.snapshot()) {
+                            Ok(()) => layout_ready.store(true, Ordering::Release),
+                            Err(error) => eprintln!(
+                                "mez: native registration waiting for hosted checkpoint: {:?}",
+                                error.kind()
+                            ),
+                        }
+                    }
+                    if !layout_ready.load(Ordering::Acquire) {
+                        owned.revalidate()?;
+                        return Ok(Written {
+                            opened: Opened { store, anchor },
+                            verified: None,
+                        });
+                    }
                     let captured = owned
                         .store_mut()
                         .native_continuity_plan(&write.snapshot().native.agent_id)?;
@@ -186,7 +224,7 @@ impl MmpCustodyRoot {
             let anchor = store.acceptance_plan(0)?;
             Ok(Written {
                 opened: Opened { store, anchor },
-                verified,
+                verified: Some(verified),
             })
         })
     }

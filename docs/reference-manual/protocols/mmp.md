@@ -1376,6 +1376,11 @@ Private refreshes use a fresh capture ID, so an interrupted attempt cannot
 block a later refresh or supply its contents. Once issued, a refresh continues
 through the assignment update even if its caller disconnects. Recovery uses the
 assigned checkpoint, not the latest file in the directory.
+When a native pane registers between scheduled captures, the registration worker
+first saves its window, pane and message binding to the active assignment. If
+that fails, admission waits for a new capture; a later journal retry does not
+repeat a successful layout update. Recovery still checks the original private
+conversation and incarnation independently.
 If the layout lacks a still-current registered native recipient, recovery stops
 before replacing the private session metadata. A corrected layout can then
 recover the original mail without resending it.

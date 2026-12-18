@@ -502,6 +502,17 @@ impl SessionSupervisor {
                 )
                 .await?
             };
+            if durable && let Some((repository, assignment)) = local {
+                runtime
+                    .actor
+                    .as_mut()
+                    .ok_or_else(|| MezError::invalid_state("hosted session actor missing"))?
+                    .bind_hosted_layout(
+                        repository.clone(),
+                        snapshots.clone(),
+                        assignment.boot_generation,
+                    )?;
+            }
             let checkpoint = if durable
                 && let Some((_, assignment)) = local
                 && assignment.state == LocalSessionAssignmentState::Pending

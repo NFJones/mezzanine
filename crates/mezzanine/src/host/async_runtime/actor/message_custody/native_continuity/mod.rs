@@ -11,6 +11,28 @@
 use super::*;
 
 impl AsyncRuntimeSessionActor {
+    /// Bind the original assignment before the supervisor publishes discovery.
+    pub(in crate::host) fn bind_hosted_layout(
+        &mut self,
+        assignments: crate::storage::local_assignment::LocalSessionAssignmentRepository,
+        snapshots: crate::storage::snapshot::SnapshotRepository,
+        boot: u64,
+    ) -> Result<()> {
+        let owner = self
+            .message_custody
+            .as_mut()
+            .ok_or_else(|| MezError::invalid_state("hosted layout requires message custody"))?;
+        if owner.hosted_layout.is_some() || owner.pending.is_some() {
+            return Err(MezError::conflict("hosted layout already bound or busy"));
+        }
+        owner.hosted_layout = Some(crate::host::async_runtime::mmp_custody::HostedLayout {
+            assignments,
+            snapshots,
+            boot,
+        });
+        Ok(())
+    }
+
     /// Starts at most one journal write while the actual root lane is idle.
     /// Metadata capture precedes every lower source reservation; failure before
     /// issuance retains no payload and allows ACKs to release existing capacity.
@@ -48,11 +70,21 @@ impl AsyncRuntimeSessionActor {
         // synchronous start is a qualified pre-issuance refusal, not lost I/O.
         owner.pending = Some(Pending::NativeContinuity);
         owner.wake = Some(Wake::Observe);
-        if owner
-            .root
-            .start_native_continuity(self.service.message_service(), &id)
-            .is_err()
-        {
+        let started = match &owner.hosted_layout {
+            Some(layout) => layout
+                .capture(&self.service, owner.root.storage_scope())
+                .and_then(|capture| {
+                    owner.root.start_native_with_layout(
+                        self.service.message_service(),
+                        &id,
+                        Some(capture),
+                    )
+                }),
+            None => owner
+                .root
+                .start_native_continuity(self.service.message_service(), &id),
+        };
+        if started.is_err() {
             owner.pending.take();
             owner.wake = Some(Wake::MetadataCaptureRetry(
                 Instant::now() + std::time::Duration::from_secs(1),

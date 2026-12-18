@@ -41,6 +41,7 @@ use crate::storage::mmp_custody::{CustodyStoreLimits, MmpCustodyStore};
 mod acknowledgement;
 mod checkpoint;
 mod native_continuity;
+pub(super) use native_continuity::HostedLayout;
 mod native_input;
 mod payload_load;
 mod recovery;
