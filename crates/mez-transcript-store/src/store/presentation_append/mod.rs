@@ -24,6 +24,7 @@ mod tests;
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RecordSyncFault {
+    BeforeRename,
     Session,
     Root,
     Retirement,
@@ -148,8 +149,8 @@ pub(super) struct PublishedRecord {
 #[derive(Clone)]
 pub struct PendingRecordedPresentation(Arc<PendingRecordedPresentationInner>);
 
-/// Shared with the physical owner before dispatch. The writer installs a
-/// descriptor-bound receipt before publication, independently of its return.
+/// Shared with the physical owner before dispatch. The writer captures a
+/// descriptor-bound receipt on successful rename, before sync or row issuance.
 #[derive(Clone, Debug, Default)]
 pub struct PresentationAttempt(
     Arc<std::sync::OnceLock<PendingRecordedPresentation>>,
@@ -374,7 +375,10 @@ impl PublishedRecord {
         stage.file.sync_all()?;
         check_directory_selection(directory, &selected)?;
         AgentTranscriptStore::check_selected_presentation_tail(&stage.path, &stage.file)?;
-        if let Some((capture, tail)) = capture {
+        let prepared = if let Some((capture, tail)) = capture {
+            if capture.pending().is_some() {
+                return Err(head::changed());
+            }
             let file = AgentTranscriptStore::open_checked_presentation_tail(
                 &stage.path,
                 OpenOptions::new().read(true),
@@ -386,17 +390,19 @@ impl PublishedRecord {
                 path: path.clone(),
                 header: header.clone(),
             };
-            capture
-                .0
-                .set(PendingRecordedPresentation(Arc::new(
-                    PendingRecordedPresentationInner {
-                        record,
-                        tail: tail.try_clone()?,
-                        captured: true,
-                    },
-                )))
-                .map_err(|_| head::changed())?;
-        }
+            Some((
+                capture,
+                PendingRecordedPresentation(Arc::new(PendingRecordedPresentationInner {
+                    record,
+                    tail: tail.try_clone()?,
+                    captured: true,
+                })),
+            ))
+        } else {
+            None
+        };
+        #[cfg(test)]
+        fail_record_sync_at(RecordSyncFault::BeforeRename)?;
         rustix::fs::renameat_with(
             &selected,
             stage.path.file_name().ok_or_else(|| {
@@ -413,6 +419,11 @@ impl PublishedRecord {
                 std::io::Error::from(error).into()
             }
         })?;
+        // No fallible work between successful rename and capture. A failed
+        // rename leaves the original first-issue slot available under lease.
+        if let Some((capture, receipt)) = prepared {
+            capture.0.set(receipt).map_err(|_| head::changed())?;
+        }
         sync_record_publication(root, &selected)?;
         check_directory_selection(directory, &selected)?;
         AgentTranscriptStore::check_selected_presentation_tail(&path, &stage.file)?;

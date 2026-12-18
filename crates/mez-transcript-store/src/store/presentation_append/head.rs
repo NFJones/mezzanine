@@ -723,11 +723,20 @@ impl AgentTranscriptStore {
         }
         self.check_presentation_root()?;
         let directory = self.session_dir_for(cid)?;
-        if Head::read(&directory, cid)?.is_some() || !path_present(&directory.join(ARCHIVE))? {
+        if Head::read(&directory, cid)?.is_some() {
             return Ok(());
         }
         self.require_no_pending_presentation_append_locked(cid)?;
-        self.recover_presentation_compaction(cid)?;
+        // The first legacy witness can predate the archive name itself.
+        if path_present(&self.presentation_compaction_witness_path_for(cid)?)? {
+            if self.read_presentation_compaction_witness(cid)?.is_none() {
+                return Err(changed());
+            }
+            self.recover_presentation_compaction(cid)?;
+        }
+        if !path_present(&directory.join(ARCHIVE))? {
+            return Ok(());
+        }
         let path = directory.join(TAIL);
         let prefix =
             Self::observe_recorded_presentation_prefix(&path, cid, MAX_BATCH_BYTES as u64)?;

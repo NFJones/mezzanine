@@ -197,6 +197,51 @@ fn recorded_publication_sync_failure_and_replaced_root_never_redirect() {
     fs::remove_dir_all(other).unwrap();
 }
 
+#[test]
+fn first_legacy_witness_and_failed_rename_preserve_first_issuance() {
+    use super::super::{PresentationCompactionWitness, presentation_compaction_digest};
+    let root = crate::tests::temp_root("legacy-before-segment");
+    let cid = "history";
+    let store = AgentTranscriptStore::new(&root);
+    let rows = [1, 2].map(|n| crate::tests::presentation(cid, n));
+    store.append_presentation(&rows[0]).unwrap();
+    let path = store.presentation_path(cid).unwrap();
+    let data = fs::read(&path).unwrap();
+    let witness = PresentationCompactionWitness {
+        frame_offset: 0,
+        frame_length: 100,
+        source_bytes: data.len() as u64,
+        source_digest: presentation_compaction_digest(&data),
+    };
+    store
+        .write_presentation_compaction_witness(cid, &witness)
+        .unwrap();
+    let store = store.with_recorded_presentation().unwrap();
+    assert!(
+        store
+            .recover_pending_presentation_append_for_startup(cid)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !store
+            .presentation_compaction_witness_path_for(cid)
+            .unwrap()
+            .exists()
+    );
+    RECORD_SYNC_FAULT.with(|fault| fault.set(Some(RecordSyncFault::BeforeRename)));
+    let error = store
+        .append_presentation_many_observed(&rows[1..])
+        .unwrap_err();
+    assert_eq!(fs::read(&path).unwrap(), data);
+    assert!(!path.with_file_name("presentation-append.pending").exists());
+    let evidence = error.recovery_evidence().unwrap();
+    assert!(evidence.settle(&store, &rows[1..]).unwrap());
+    assert!(evidence.settle(&store, &rows[1..]).unwrap());
+    assert_eq!(store.inspect_presentation(cid).unwrap(), rows);
+    fs::remove_dir_all(root).unwrap();
+}
+
 fn record_bytes() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     let mut batch = Vec::new();
     for sequence in [8, 9] {

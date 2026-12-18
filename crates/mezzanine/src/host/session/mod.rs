@@ -836,7 +836,9 @@ async fn initialize_session_dependencies(
         transcript_store.initialize(created_at_unix_seconds)?;
         None
     };
-    service.set_agent_transcript_store(transcript_store);
+    // Select once before restoration and visibility. Both direct reservations
+    // and ordered effects retain this same destination and writer protocol.
+    service.set_agent_transcript_store(transcript_store.with_recorded_presentation()?);
     service.set_auth_store(AuthStore::new(AuthPaths::under_config_root(&config.root)));
     let trust_path = default_trust_database_path(&config.root);
     service.set_project_trust_store(

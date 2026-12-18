@@ -43,6 +43,17 @@ fn steering_persistence_retry_is_exact_bounded_and_lost_reply_safe() {
         source_content_type: Some(CONTENT_TYPE.into()),
     };
     let mut owner = RuntimePersistenceComponent::default();
+    // A later steering owner must still fence replay, but cannot prevent the
+    // earlier physical append from repairing its own torn record.
+    let recorded = store.clone().with_recorded_presentation().unwrap();
+    let mut ordinary = entry.clone();
+    ordinary.source_text = None;
+    ordinary.source_content_type = None;
+    let attempt = owner
+        .reserve_static_presentation(recorded.clone(), 1, ordinary)
+        .unwrap();
+    recorded.tear_next_presentation_batch_for_tests();
+    assert!(owner.publish_static_presentation(attempt).is_err());
     owner
         .queue_steering_presentation(store.clone(), entry.clone())
         .unwrap();
@@ -62,6 +73,22 @@ fn steering_persistence_retry_is_exact_bounded_and_lost_reply_safe() {
     else {
         panic!("expected exact occurrence write");
     };
+    assert!(
+        store
+            .append_presentation_many(std::slice::from_ref(entry))
+            .is_err()
+    );
+    let Some(crate::runtime::PresentationIndexRecoveryClaim::Ready(work)) =
+        owner.claim_presentation_index_recovery("conversation", path)
+    else {
+        panic!("steering must not strand the ordinary owner")
+    };
+    assert!(
+        owner
+            .adopt_presentation_index_recovery(work.execute().unwrap())
+            .is_some()
+    );
+    assert!(owner.presentation_reconstruction_pending("conversation"));
     assert!(
         store
             .append_presentation_many(std::slice::from_ref(entry))
@@ -114,6 +141,9 @@ fn steering_persistence_retry_is_exact_bounded_and_lost_reply_safe() {
     assert!(owner.take_transcript_effects().is_empty());
     assert!(owner.presentation_reconstruction_pending("conversation"));
     assert!(!owner.presentation_write_pending("conversation"));
-    assert_eq!(store.inspect_presentation("conversation").unwrap().len(), 1);
+    let rows = store.inspect_presentation("conversation").unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].source_text, None);
+    assert_eq!(rows[1].source_text, entry.source_text);
     std::fs::remove_dir_all(root).unwrap();
 }

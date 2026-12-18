@@ -187,7 +187,7 @@ impl RuntimePersistenceComponent {
                     == Some(attempt)
                 && write.recovery_count < 6
                 && write.next_recovery.is_some_and(|due| due <= now)
-                && !self.presentation_reconstruction_pending(&write.row.conversation_id)
+                && !self.presentation_write_pending(&write.row.conversation_id)
         })?;
         let cid = write.row.conversation_id.clone();
         let path = write.destination.path().to_owned();
@@ -242,7 +242,7 @@ impl RuntimePersistenceComponent {
         let write = self.static_presentation_writes.rows.get(&attempt)?;
         if write.index_recovery_issued
             || write.failed_batch.as_deref() != Some(&[attempt])
-            || self.presentation_reconstruction_pending(&write.row.conversation_id)
+            || self.presentation_write_pending(&write.row.conversation_id)
         {
             return None;
         }
@@ -257,7 +257,9 @@ impl RuntimePersistenceComponent {
         conversation_id: &str,
         path: &std::path::Path,
     ) -> Option<PresentationIndexRecoveryClaim> {
-        if self.presentation_reconstruction_pending(conversation_id) {
+        // A later steering receipt may itself be waiting for this record.
+        // Keep its reconstruction fence, but do not block the physical owner.
+        if self.presentation_write_pending(conversation_id) {
             return None;
         }
         let leader = self.presentation_index_recovery_leader(conversation_id, path)?;
