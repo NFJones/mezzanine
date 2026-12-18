@@ -133,8 +133,20 @@ impl MessageService {
             .values()
             .map(|queued| queued.envelope.id.clone())
             .collect::<HashSet<_>>();
-        self.accepted_messages
-            .retain(|message_id, _| retained_ids.contains(message_id));
+        self.accepted_messages.retain(|message_id, accepted| {
+            if retained_ids.contains(message_id) {
+                return true;
+            }
+            if accepted.delivery.status == DeliveryStatus::Expired
+                && let Some(Some(receipt)) = self
+                    .storage_custody
+                    .as_mut()
+                    .and_then(|p| p.receipts.get_mut(&admission::receipt_key(message_id)))
+            {
+                receipt.expired = true;
+            }
+            false
+        });
     }
 
     /// Retains reusable floors for their original delivery interval. Fresh

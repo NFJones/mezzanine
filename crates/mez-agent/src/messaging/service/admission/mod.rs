@@ -38,6 +38,25 @@ pub(super) fn acknowledgement_source_digest(
 /// Conservative logical headroom for actor attempt escrow and shared controls.
 const RECEIPT_TRACKING_BYTES: usize = 256;
 
+/// Conservative logical charge for the compact key, receipt and tree overhead.
+pub(super) const RECEIPT_BYTES: usize = 384;
+
+pub(super) fn receipt_key(id: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(id.as_bytes()).into()
+}
+
+/// Live, root-local evidence with no source pin or delivery authority.
+#[derive(Debug)]
+pub(super) struct Receipt {
+    registration: uuid::Uuid,
+    request: [u8; 32],
+    sequence: u64,
+    recipients: usize,
+    expires: Option<u64>,
+    pub(super) expired: bool,
+}
+
 /// Live identity of one trusted storage root, never serialized or wire-owned.
 /// Each default creates a new allocation; clones name the same original root.
 /// Equality compares allocations, so matching labels or reopened stores cannot
@@ -90,6 +109,7 @@ pub(in crate::messaging) struct PendingMessageAdmission {
     storage_scope: Option<MessageStorageScope>,
     /// Original sender retirement observed during the pending write, if any.
     sender_retired_fresh: Option<bool>,
+    receipt: Option<Receipt>,
 }
 
 impl PendingMessageAdmission {
@@ -363,7 +383,7 @@ impl MessageService {
     /// Returns only an exact live storage-qualified duplicate under the current
     /// authenticated sender/audience. Memory-only or snapshot-restored receipts
     /// cannot qualify durable success. This does no I/O, offers or fresh admission;
-    /// retained replay eviction still requires the product's future disk lookup.
+    /// a live compact receipt outlasts replay and body retirement.
     pub fn storage_qualified_duplicate(
         &mut self,
         sender: &AgentId,
@@ -396,8 +416,64 @@ impl MessageService {
                 "MMP receipt native sender binding changed",
             ));
         }
+        let key = receipt_key(&envelope.id);
+        if let Some(policy) = &self.storage_custody {
+            if policy.recovered_ids.binary_search(&key).is_ok() {
+                return Err(MessageError::conflict(MMP_DUPLICATE_MESSAGE_ID_MESSAGE));
+            }
+            if let Some(Some(receipt)) = policy.receipts.get(&key)
+                && !self
+                    .registration_tokens
+                    .get(sender)
+                    .is_some_and(|live| live.native_namespace == receipt.registration)
+            {
+                return Err(MessageError::conflict(MMP_DUPLICATE_MESSAGE_ID_MESSAGE));
+            }
+        }
         let Some(accepted) = self.accepted_messages.get_mut(&envelope.id) else {
-            return Ok(None);
+            let Some(policy) = &self.storage_custody else {
+                return Ok(None);
+            };
+            let Some(entry) = policy.receipts.get(&key) else {
+                return Ok(None);
+            };
+            let Some(receipt) = entry else {
+                return Err(MessageError::conflict(MMP_DUPLICATE_MESSAGE_ID_MESSAGE));
+            };
+            if &policy.scope != storage_scope
+                || receipt.request
+                    != record::request_digest(
+                        envelope,
+                        &audience,
+                        self.registration_tokens
+                            .get(sender)
+                            .ok_or_else(admission_changed)?,
+                        self.current_native_owner(sender),
+                    )?
+            {
+                return Err(MessageError::conflict(MMP_DUPLICATE_MESSAGE_ID_MESSAGE));
+            }
+            let expired = receipt.expired || receipt.expires.is_some_and(|end| end < now_ms);
+            let delivery = Delivery {
+                accepted: true,
+                message_id: envelope.id.clone(),
+                sequence: receipt.sequence,
+                queued_recipients: receipt.recipients,
+                status: if expired {
+                    DeliveryStatus::Expired
+                } else {
+                    DeliveryStatus::Accepted
+                },
+            };
+            if expired
+                && let Some(Some(receipt)) = self
+                    .storage_custody
+                    .as_mut()
+                    .and_then(|p| p.receipts.get_mut(&key))
+            {
+                receipt.expired = true;
+            }
+            return Ok(Some(delivery));
         };
         if accepted.source.audience != audience {
             return Err(MessageError::conflict(MMP_DUPLICATE_MESSAGE_ID_MESSAGE));
@@ -528,7 +604,13 @@ impl MessageService {
         if self.admission.is_some() {
             return Err(admission_capacity());
         }
-        if self.accepted_messages.contains_key(&envelope.id) {
+        if self.accepted_messages.contains_key(&envelope.id)
+            || self.storage_custody.as_ref().is_some_and(|policy| {
+                let key = receipt_key(&envelope.id);
+                policy.receipts.contains_key(&key)
+                    || policy.recovered_ids.binary_search(&key).is_ok()
+            })
+        {
             return Err(MessageError::conflict(
                 "prepared acceptance requires a fresh occurrence",
             ));
@@ -634,6 +716,29 @@ impl MessageService {
             proof,
             published: AtomicBool::new(false),
         });
+        let receipt = if self.storage_custody.is_some() {
+            Some(Receipt {
+                registration: self
+                    .registration_tokens
+                    .get(sender)
+                    .ok_or_else(admission_changed)?
+                    .native_namespace,
+                request: record::request_digest(
+                    &envelope,
+                    &audience,
+                    self.registration_tokens
+                        .get(sender)
+                        .ok_or_else(admission_changed)?,
+                    self.current_native_owner(sender),
+                )?,
+                sequence: self.next_sequence,
+                recipients: bindings.len(),
+                expires: envelope.ttl_ms.map(|ttl| now_ms.saturating_add(ttl)),
+                expired: false,
+            })
+        } else {
+            None
+        };
         let reservation = self.reserve_storage_payload(
             self.next_sequence,
             envelope.payload.len(),
@@ -670,6 +775,7 @@ impl MessageService {
         self.next_sequence = next;
         self.admission = Some(PendingMessageAdmission {
             row,
+            receipt,
             identity: allocation.clone(),
             attempt: None,
             storage_scope: None,
@@ -824,6 +930,14 @@ impl MessageService {
         }
         let pending = self.admission.take().ok_or_else(admission_changed)?;
         let row = pending.row;
+        if let Some(policy) = &mut self.storage_custody {
+            let receipt = pending
+                .receipt
+                .filter(|_| pending.storage_scope.as_ref() == Some(&policy.scope));
+            policy
+                .receipts
+                .insert(receipt_key(&row.envelope.id), receipt);
+        }
         self.install_accepted_row(row.clone());
         self.retain_admission_sender(&row, pending.sender_retired_fresh);
         self.accepted_messages.insert(

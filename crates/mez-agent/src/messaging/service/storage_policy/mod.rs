@@ -140,6 +140,10 @@ pub(in crate::messaging) struct StorageCustody {
     pub(super) source_lifetimes: super::source_lifetimes::SourceLifetimes,
     /// Best-effort, payload-free maintenance hints, not settlement authority.
     pub(super) retirement_hints: std::collections::VecDeque<u64>,
+    /// Only a qualified live commit can supply a reply to its original sender.
+    pub(super) receipts: std::collections::BTreeMap<[u8; 32], Option<admission::Receipt>>,
+    /// Sorted verified history, without payloads or authority to return an ACK.
+    pub(super) recovered_ids: Vec<[u8; 32]>,
     /// Trusted product admission barrier; never selected by saved/wire data.
     pub(super) native_continuity_required: bool,
     /// Actual original-root elapsed clock, never installed by saved bytes.
@@ -252,6 +256,8 @@ impl MessageService {
             source_retirement_metadata_loan: Arc::default(),
             source_lifetimes: Default::default(),
             retirement_hints: Default::default(),
+            receipts: Default::default(),
+            recovered_ids: Vec::new(),
             native_continuity_required: false,
             elapsed_clock: None,
             decoded_clock: None,
@@ -303,7 +309,12 @@ impl MessageService {
                     .cache_messages
                     .saturating_mul(CACHE_SLOT_METADATA),
             )
-            .saturating_add(policy.source_lifetimes.metadata_bytes()?);
+            .saturating_add(policy.source_lifetimes.metadata_bytes()?)
+            .saturating_add(policy.recovered_ids.capacity().saturating_mul(32))
+            .saturating_add(
+                (policy.receipts.len() + usize::from(self.admission.is_some()))
+                    .saturating_mul(admission::RECEIPT_BYTES),
+            );
         for row in self
             .queued_by_sequence
             .values()
@@ -425,6 +436,8 @@ impl MessageService {
                     .saturating_mul(CACHE_SLOT_METADATA),
             )
             .saturating_add(auxiliary::envelope_bytes(envelope))
+            .saturating_add(policy.recovered_ids.capacity().saturating_mul(32))
+            .saturating_add((policy.receipts.len() + 1).saturating_mul(admission::RECEIPT_BYTES))
             .saturating_add(policy.source_lifetimes.preflight()?);
         bytes = message_metadata_bytes(bytes, incoming).saturating_add(native_bytes);
         for row in self.pending.values() {

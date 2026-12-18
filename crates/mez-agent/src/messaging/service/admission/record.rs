@@ -135,30 +135,78 @@ struct FrozenRecord<'a> {
     row: &'a QueuedEnvelope,
     envelope: &'a Envelope,
 }
+/// The request fingerprint and the durable record use identical wire fields.
+fn input(envelope: &Envelope) -> Input<'_> {
+    let sender = &envelope.sender;
+    let (kind, value) = match &envelope.recipient {
+        Recipient::Agent(id) => ("agent", Some(id.as_str())),
+        Recipient::Pane(id) => ("pane", Some(id.as_str())),
+        Recipient::Window(id) => ("window", Some(id.as_str())),
+        Recipient::Session => ("session", None),
+        Recipient::Role(value) => ("role", Some(value.as_str())),
+        Recipient::Capability(value) => ("capability", Some(value.as_str())),
+        Recipient::Group(value) => ("group", Some(value.as_str())),
+    };
+    Input {
+        protocol: envelope.protocol,
+        id: &envelope.id,
+        message_type: &envelope.message_type,
+        time: &envelope.time,
+        sender: Identity {
+            agent_id: sender.agent_id.as_str(),
+            pane_id: sender.pane_id.as_ref().map(PaneId::as_str),
+            window_id: sender.window_id.as_ref().map(WindowId::as_str),
+            role: sender.role.as_deref(),
+            capabilities: &sender.capabilities,
+            objective: sender.objective.as_deref(),
+            project_scope: sender
+                .project_scope
+                .as_ref()
+                .map(ProjectScopeId::snapshot_value),
+        },
+        recipient: Selector { kind, value },
+        correlation_id: envelope.correlation_id.as_deref(),
+        ttl_ms: envelope.ttl_ms,
+        content_type: &envelope.content_type,
+        payload: &envelope.payload,
+        extension_fields: Extensions(&envelope.extension_fields),
+    }
+}
+
+fn audience(value: &ResolvedMessageAudience) -> Audience<'_> {
+    match value {
+        ResolvedMessageAudience::Session => Audience {
+            kind: "session",
+            project_scope: None,
+        },
+        ResolvedMessageAudience::Project(scope) => Audience {
+            kind: "project",
+            project_scope: Some(scope.snapshot_value()),
+        },
+    }
+}
+
+/// Bind the authenticated sender incarnation and original audience without
+/// retaining a payload or re-resolving a fanout on a late retry.
+pub(super) fn request_digest(
+    envelope: &Envelope,
+    scope: &ResolvedMessageAudience,
+    registration: &RegistrationIdentity,
+    owner: Option<&MessageNativeOwner>,
+) -> Result<[u8; 32]> {
+    digest(&(
+        input(envelope),
+        audience(scope),
+        registration.native_namespace.as_bytes(),
+        owner,
+    ))
+    .map_err(|_| MessageError::invalid_state("MMP request fingerprint unavailable"))
+}
+
 impl Serialize for FrozenRecord<'_> {
     /// Streams only the original immutable semantic record, never live capabilities.
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        let envelope = self.envelope;
-        let sender = &envelope.sender;
-        let (kind, value) = match &envelope.recipient {
-            Recipient::Agent(id) => ("agent", Some(id.as_str())),
-            Recipient::Pane(id) => ("pane", Some(id.as_str())),
-            Recipient::Window(id) => ("window", Some(id.as_str())),
-            Recipient::Session => ("session", None),
-            Recipient::Role(value) => ("role", Some(value.as_str())),
-            Recipient::Capability(value) => ("capability", Some(value.as_str())),
-            Recipient::Group(value) => ("group", Some(value.as_str())),
-        };
-        let audience = match &self.row.audience {
-            ResolvedMessageAudience::Session => Audience {
-                kind: "session",
-                project_scope: None,
-            },
-            ResolvedMessageAudience::Project(scope) => Audience {
-                kind: "project",
-                project_scope: Some(scope.snapshot_value()),
-            },
-        };
+        let audience = audience(&self.row.audience);
         Record {
             schema_version: if self.row.custody_clock.is_some() {
                 4
@@ -172,30 +220,7 @@ impl Serialize for FrozenRecord<'_> {
             sequence: self.row.sequence,
             accepted_at_ms: self.row.accepted_at_ms,
             sender_registered_after_sequence: self.row.sender_registered_after_sequence,
-            envelope: Input {
-                protocol: envelope.protocol,
-                id: &envelope.id,
-                message_type: &envelope.message_type,
-                time: &envelope.time,
-                sender: Identity {
-                    agent_id: sender.agent_id.as_str(),
-                    pane_id: sender.pane_id.as_ref().map(PaneId::as_str),
-                    window_id: sender.window_id.as_ref().map(WindowId::as_str),
-                    role: sender.role.as_deref(),
-                    capabilities: &sender.capabilities,
-                    objective: sender.objective.as_deref(),
-                    project_scope: sender
-                        .project_scope
-                        .as_ref()
-                        .map(ProjectScopeId::snapshot_value),
-                },
-                recipient: Selector { kind, value },
-                correlation_id: envelope.correlation_id.as_deref(),
-                ttl_ms: envelope.ttl_ms,
-                content_type: &envelope.content_type,
-                payload: &envelope.payload,
-                extension_fields: Extensions(&envelope.extension_fields),
-            },
+            envelope: input(self.envelope),
             audience,
             recipient_bindings: Bindings(&self.row.recipient_bindings),
             native_bindings: self.row.native_bindings.as_ref(),
@@ -224,6 +249,10 @@ pub(in crate::messaging::service) fn source_digest_with_envelope(
     row: &QueuedEnvelope,
     envelope: &Envelope,
 ) -> std::result::Result<[u8; 32], serde_json::Error> {
+    digest(&FrozenRecord { row, envelope })
+}
+
+fn digest(value: &impl Serialize) -> std::result::Result<[u8; 32], serde_json::Error> {
     use sha2::{Digest, Sha256};
     /// Streaming checksum sink with no retained serialization buffer.
     struct HashWriter(Sha256);
@@ -239,6 +268,6 @@ pub(in crate::messaging::service) fn source_digest_with_envelope(
         }
     }
     let mut hash = HashWriter(Sha256::new());
-    serde_json::to_writer(&mut hash, &FrozenRecord { row, envelope })?;
+    serde_json::to_writer(&mut hash, value)?;
     Ok(hash.0.finalize().into())
 }

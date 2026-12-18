@@ -364,6 +364,94 @@ fn recovery_retired_acknowledged_never_recreates_mail() {
     }
 }
 
+/// Legacy writers could reuse a retired ID. The inventory can consume the
+/// ordinary metadata margin during the scan; only the final key survives it.
+#[test]
+fn retired_id_reuse_survives_full_inventory_without_granting_a_receipt() {
+    struct Legacy(RetiredPort);
+    impl MessageStorageRecoveryStore for Legacy {
+        fn recover(&mut self, target: &mut MessageStorageRecovery) -> Result<u64> {
+            let (base, ceiling) = target.metadata_budget()?;
+            let inventory = target.hold_metadata(ceiling - base)?;
+            self.0.recover(target)?;
+            // A JSON map round-trip would reorder the strict streaming frame.
+            let bytes = std::str::from_utf8(&self.0.source).unwrap().replacen(
+                r#""sequence":1,"#,
+                r#""sequence":2,"#,
+                1,
+            );
+            target.restore_retired_acknowledged(2, [(0, 10)], |limits| {
+                crate::messaging::decode_message_acceptance_metadata(bytes.as_bytes(), limits)
+            })?;
+            assert_eq!(target.metadata_budget()?, (ceiling, ceiling));
+            drop(inventory);
+            Ok(3)
+        }
+    }
+    let scope = MessageStorageScope::default();
+    let mut service = MessageService::recover_storage_custody(
+        &scope,
+        MessageStorageLimits {
+            metadata_bytes: storage_policy::WORKER_HEADROOM + 4096,
+            cache_messages: 1,
+            ..Default::default()
+        },
+        1,
+        1024,
+        &mut Legacy(retired_port()),
+    )
+    .unwrap();
+    assert_eq!(service.next_sequence, 3);
+    assert_eq!(
+        service
+            .storage_custody
+            .as_ref()
+            .unwrap()
+            .recovered_ids
+            .len(),
+        1
+    );
+    let sender = service.register_agent(None, None, "raw-sender", vec![]);
+    let target = service.register_agent(None, None, "raw-target", vec![]);
+    let envelope = Envelope {
+        protocol: MMP_PROTOCOL,
+        id: "retired-original".into(),
+        message_type: "send".into(),
+        time: "original".into(),
+        sender: sender.clone(),
+        recipient: Recipient::Agent(target.agent_id),
+        correlation_id: None,
+        ttl_ms: Some(100),
+        content_type: "text/plain".into(),
+        payload: "actual original payload".into(),
+        extension_fields: vec![],
+    };
+    assert!(
+        service
+            .storage_qualified_duplicate(
+                &sender.agent_id,
+                &envelope,
+                &scope,
+                MessageScope::Session,
+                11
+            )
+            .is_err()
+    );
+    assert!(
+        service
+            .prepare_acceptance(
+                &sender.agent_id,
+                envelope,
+                MessageScope::Session,
+                11,
+                4096,
+                None
+            )
+            .is_err()
+    );
+    assert_eq!(service.next_sequence, 3);
+}
+
 /// Every exact positive slot must be present exactly once and within original
 /// TTL. Native attribution and ignored local errors still refuse in full.
 #[test]
@@ -457,6 +545,38 @@ fn originals() -> (Store, MessageNativeOwner) {
         service.release_stored_payload(i, &scope).unwrap();
     }
     (store, owner)
+}
+
+/// An older writer could evict a settled replay entry before physically
+/// retiring its source. Only a fully settled predecessor permits ID reuse.
+#[test]
+fn legacy_reused_id_requires_settled_predecessor_even_before_reclamation() {
+    for settled in [false, true] {
+        let (mut store, _) = originals();
+        store.acknowledge_first = settled;
+        store.sources[1] = std::str::from_utf8(&store.sources[1])
+            .unwrap()
+            .replacen("original-2", "original-1", 1)
+            .into_bytes();
+        let recovered = MessageService::recover_storage_custody(
+            &MessageStorageScope::default(),
+            Default::default(),
+            1000,
+            2 * 1024 * 1024,
+            &mut store,
+        );
+        if !settled {
+            assert!(recovered.is_err());
+            continue;
+        }
+        let service = recovered.unwrap();
+        assert_eq!(service.next_sequence, 3);
+        assert_eq!(service.pending.len(), 1);
+        assert!(service.pending.contains_key(&2));
+        assert!(!service.queued_by_sequence.contains_key(&1));
+        assert_eq!(service.accepted_messages["original-1"].delivery.sequence, 2);
+        assert_eq!(service.queued_bytes, 700_000);
+    }
 }
 
 /// Every original becomes cold metadata, including immutable native attribution,

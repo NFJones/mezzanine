@@ -18651,8 +18651,13 @@ While the original receipt is retained, payload cache eviction MUST NOT prevent
 an exact retry from returning that receipt. A cold comparison MUST bind the
 complete retried envelope to the original root's immutable record digest without
 admitting another occurrence or requiring payload hydration.
-After replay eviction, durable disk lookup/dedup remains required before product
-activation; this live cache is not a complete durable idempotency ledger.
+After replay eviction or physical retirement, a storage-backed live root MUST
+retain the original sequence, recipient count, TTL basis and request fingerprint
+bound to the sender registration and native incarnation. Reserve 384 logical
+metadata bytes per ID before admission. Exhaustion MUST refuse fresh admission
+without evicting evidence. Verified cold originals and retired records exclude ID
+reuse but MUST NOT grant a new registration the old receipt. Recovery MAY fold
+repeated historical IDs into one exclusion without merging their occurrences.
 
 Original-source metadata validation for inventory, checkpoint/ACK, terminal and
 native canonical/handoff evidence MUST stream and validate the complete payload

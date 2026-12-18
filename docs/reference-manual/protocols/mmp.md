@@ -1357,9 +1357,12 @@ label, generic qualification without that root, or restored snapshot data cannot
 upgrade this authority. While the receipt is retained, a retry after body spill
 is checked against the original commit fingerprint without reloading the body,
 redelivering the message or renewing its TTL. A changed request conflicts.
-Reopened roots need actual source reconciliation; durable
-lookup after replay eviction remains unfinished. The opaque live root scope is
-never serialized as a reconnect or native-task capability.
+After the replay entry or body is retired, the same live sender can still
+recover its receipt. Each stored ID reserves 384 bytes of metadata until the
+root closes; a full ledger refuses fresh sends instead of forgetting old IDs.
+On restart, verified journal entries block reuse of historical IDs without
+granting a new connection the old reply. The opaque live root scope is never
+serialized as a reconnect or native-task capability.
 
 Cancelled raw callers and retired socket leases do not abandon issued originals
 or revive their sender identities. Active storage failures retry the same original.

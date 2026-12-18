@@ -1015,6 +1015,81 @@ fn native_sender_rebinding_cannot_claim_original_storage_duplicate_receipt() {
     );
 }
 
+/// Identical public labels are not the original sender. Test both live replay
+/// and the compact receipt after the one-row replay window has rolled over.
+#[test]
+fn compact_receipt_keeps_original_registration_and_expiry() {
+    let mut s = Scene::new();
+    let mut mail = s.mail("finite", 8);
+    mail.ttl_ms = Some(10);
+    let ticket = s
+        .service
+        .prepare_acceptance(
+            &s.sender.agent_id,
+            mail.clone(),
+            MessageScope::Session,
+            10,
+            4096,
+            None,
+        )
+        .unwrap();
+    let write = s
+        .service
+        .begin_storage_acceptance_write(&ticket, &s.scope)
+        .unwrap();
+    let accepted = s.publish(write);
+    let retry = |s: &mut Scene, now| {
+        s.service.storage_qualified_duplicate(
+            &s.sender.agent_id,
+            &mail,
+            &s.scope,
+            MessageScope::Session,
+            now,
+        )
+    };
+    assert_eq!(retry(&mut s, 20).unwrap().unwrap(), accepted);
+    s.service
+        .receive_subscribed(&s.target.agent_id, 11, 1)
+        .unwrap();
+    let ack = s
+        .service
+        .prepare_acknowledgement(&s.target.agent_id, 1, 512 * 1024)
+        .unwrap()
+        .unwrap();
+    let write = s
+        .service
+        .begin_storage_acknowledgement_write(&ack, &s.scope)
+        .unwrap();
+    let MessageAcknowledgementWriteOutcome::Committed(commit) = write.persist(&mut s.store) else {
+        panic!("expected ACK")
+    };
+    s.service.publish_acknowledgement(&commit).unwrap();
+    let later = s.mail("later", 8);
+    let write = s.write("later", 8);
+    s.publish(write);
+    assert!(!s.service.accepted_messages.contains_key("finite"));
+    assert_eq!(retry(&mut s, 20).unwrap().unwrap(), accepted);
+    for now in [21, 10] {
+        assert_eq!(
+            retry(&mut s, now).unwrap().unwrap().status,
+            DeliveryStatus::Expired
+        );
+    }
+    s.service.insert_registered_identity(s.sender.clone(), 22);
+    assert!(retry(&mut s, 23).is_err());
+    assert!(
+        s.service
+            .storage_qualified_duplicate(
+                &s.sender.agent_id,
+                &later,
+                &s.scope,
+                MessageScope::Session,
+                23
+            )
+            .is_err()
+    );
+}
+
 /// The test port completes the already-prepared transport decision. Actual
 /// canonical application commit remains the caller's prerequisite; this fixture
 /// exercises only how its frozen ACK interacts with later native bindings.

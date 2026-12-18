@@ -463,8 +463,19 @@ async fn send_unread_pair(
 /// A retry must not hydrate the first body or evict the second from the cache.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn raw_retry_after_spill_checks_original_without_loading_or_resending() {
+    retry_after_spill(false).await;
+}
+
+/// After the recipient ACK and physical retirement, the sender can still
+/// be missing its original reply. A retry must not recreate that delivery.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn raw_retry_after_retirement_does_not_recreate_delivery() {
+    retry_after_spill(true).await;
+}
+
+async fn retry_after_spill(retire: bool) {
     let fixture = Fixture::new(true);
-    let (handle, mut actor, _, target) = actor_fixture(&fixture).await;
+    let (handle, mut actor, root, target) = actor_fixture(&fixture).await;
     actor
         .enable_message_payload_spill(Default::default())
         .unwrap();
@@ -473,6 +484,36 @@ async fn raw_retry_after_spill_checks_original_without_loading_or_resending() {
     let (connection, owner, _lease) = hello(&handle).await;
     let replies = send_unread_pair(&handle, &connection, &owner, &target, &usage).await;
     assert!(replies.iter().all(|reply| reply["type"] == "ack"));
+    if retire {
+        let offer = handle
+            .message_fanout_ready_for(target.agent_id.clone(), 30, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(offer.batch.batch.messages[0].sequence, 1);
+        handle
+            .acknowledge_message_fanout(offer.batch)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let retired = fixture
+                    .connection()
+                    .query_row(
+                        "SELECT count(*) FROM records WHERE key='a1:0000000000000001:retired'",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .unwrap();
+                if retired == 1 && root.observe().await.unwrap() == CustodyWorkerStatus::Idle {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
     let disk = fixture.disk();
     let cache = usage.snapshot().unwrap();
     let attempts = fixture.probe.attempts.load(Ordering::SeqCst);
@@ -506,7 +547,7 @@ async fn raw_retry_after_spill_checks_original_without_loading_or_resending() {
     assert_eq!(service.next_message_sequence(), 3);
     assert_eq!(
         service.storage_usage().unwrap().unwrap().pending_messages,
-        2
+        if retire { 1 } else { 2 }
     );
     assert_eq!(retries[0], replies[0]);
     for conflict in &retries[1..] {

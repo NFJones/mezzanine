@@ -58,6 +58,8 @@ pub struct MessageStorageRecovery {
     obligations: usize,
     per_recipient: HashMap<(AgentId, MessageSequence), (usize, usize)>,
     counter_metadata: usize,
+    /// Built under the exclusive worker loan, transferred after the scan.
+    recovered_ids: Vec<[u8; 32]>,
     /// Fixed scratch stays charged through the full trusted-port invocation.
     _scratch: MessageStorageSnapshotLease,
     /// One payload quantum covers inventory, ACK validation and row decoding.
@@ -95,7 +97,7 @@ impl MessageService {
         service.enable_storage_custody(scope, limits)?;
         let policy = service.storage_custody.as_ref().ok_or_else(unavailable)?;
         let scratch =
-            service.reserve_storage_worker_metadata(MESSAGE_STORAGE_RECOVERY_SCRATCH_METADATA)?;
+            service.reserve_storage_worker_metadata(storage_policy::WORKER_METADATA_QUANTUM)?;
         let payload = policy
             .cache
             .reserve(0, policy.limits.cache_payload_bytes, 0)?;
@@ -107,6 +109,7 @@ impl MessageService {
             obligations: 0,
             per_recipient: HashMap::new(),
             counter_metadata: 0,
+            recovered_ids: Vec::new(),
             _scratch: scratch,
             _payload: payload,
         })
@@ -121,6 +124,7 @@ impl MessageStorageRecovery {
         }
         let MessageStorageRecovery {
             mut service,
+            mut recovered_ids,
             _scratch,
             _payload,
             ..
@@ -138,6 +142,22 @@ impl MessageStorageRecovery {
             }));
         service.rebuild_queue_indexes();
         service.prune_accepted_messages_to_retained_queue();
+        // Legacy stores could reuse an ID after settlement. Keep the exclusion
+        // once without merging their distinct sequences, recipients or ACKs.
+        recovered_ids.sort_unstable();
+        recovered_ids.dedup();
+        recovered_ids.shrink_to_fit();
+        let policy = service.storage_custody.as_mut().ok_or_else(unavailable)?;
+        let ceiling = policy.limits.metadata_bytes;
+        policy.recovered_ids = recovered_ids;
+        if service
+            .storage_usage()?
+            .ok_or_else(unavailable)?
+            .metadata_bytes
+            > ceiling
+        {
+            return Err(capacity());
+        }
         drop(_payload);
         drop(_scratch);
         service.native_recovery_available = true;
@@ -239,6 +259,48 @@ impl MessageStorageRecovery {
                 .saturating_add(self.counter_metadata),
             policy.limits.metadata_bytes,
         ))
+    }
+
+    /// Preserve the ID even when the source has no replay row. A verified
+    /// historical occurrence cannot authorize a new live sender's retry.
+    fn fence_recovered_id(&mut self, id: &str) -> Result<()> {
+        // A legacy writer could drop settled replay before the physical
+        // rewrite. Remove only that optional projection, never unread mail.
+        if let Some(previous) = self.service.accepted_messages.remove(id) {
+            let sequence = previous.source.sequence;
+            if self.service.pending.contains_key(&sequence) {
+                return Err(unavailable());
+            }
+            if let Some(index) = self
+                .service
+                .queue
+                .iter()
+                .position(|row| row.sequence == sequence)
+            {
+                let row = self.service.queue.remove(index).ok_or_else(unavailable)?;
+                self.service.queued_bytes = self
+                    .service
+                    .queued_bytes
+                    .checked_sub(row.envelope.payload_bytes)
+                    .ok_or_else(unavailable)?;
+                self.service.remove_queue_indexes(&row);
+            }
+        }
+        // At most 10,000 physical records. Retain only their fixed keys in
+        // the worker quantum beyond the decoder, never a second receipt map.
+        const MAX_KEYS: usize = 10_000;
+        const _: () = assert!(
+            MAX_KEYS * 32 + MESSAGE_STORAGE_RECOVERY_SCRATCH_METADATA
+                <= storage_policy::WORKER_METADATA_QUANTUM
+        );
+        if self.recovered_ids.len() >= MAX_KEYS {
+            return Err(capacity());
+        }
+        self.recovered_ids
+            .try_reserve_exact(1)
+            .map_err(|_| capacity())?;
+        self.recovered_ids.push(admission::receipt_key(id));
+        Ok(())
     }
 
     /// Exposes reservation counts for the actual decoder without exposing mail.
@@ -359,10 +421,6 @@ impl MessageStorageRecovery {
                 || (native
                     != (source.native_sender().is_some()
                         || (0..count).any(|index| source.native_recipient(index).is_some())))
-                || self
-                    .service
-                    .accepted_messages
-                    .contains_key(&source.envelope().id)
             {
                 return Err(unavailable());
             }
@@ -406,6 +464,7 @@ impl MessageStorageRecovery {
                 }
                 policy.decoded_clock = Some(domain);
             }
+            self.fence_recovered_id(&source.envelope().id)?;
             self.last_sequence = sequence;
             Ok(())
         })();
@@ -430,12 +489,7 @@ impl MessageStorageRecovery {
             .ok_or_else(unavailable)?;
         let limits = self.decode_limits()?;
         let source = read(limits)?;
-        if source.sequence() != record.sequence
-            || self
-                .service
-                .accepted_messages
-                .contains_key(&source.envelope().id)
-        {
+        if source.sequence() != record.sequence {
             return Err(unavailable());
         }
         let count = source.recipient_bindings().len();
@@ -466,6 +520,7 @@ impl MessageStorageRecovery {
         } = slots;
         let domain = source.custody_clock_domain();
         let scope = policy.scope.clone();
+        self.fence_recovered_id(&source.envelope().id)?;
         if let Some(domain) = domain {
             let policy = self
                 .service
