@@ -1354,6 +1354,9 @@ and reopen the original store on restart. A failed discovery write leaves an
 existing checkpoint available for retry. These checkpoints are not portable
 layouts. Neither importing a snapshot nor starting a new session enables this
 mode, and restoring message state does not resume a task or provider call.
+If the layout lacks a still-current registered native recipient, recovery stops
+before replacing the private session metadata. A corrected layout can then
+recover the original mail without resending it.
 
 The internal raw storage adapter now parses authenticated send/task messages and
 explicit ACKs separately from acceptance. It selects idle root capacity before

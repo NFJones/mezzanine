@@ -19716,6 +19716,9 @@ fresh provisional runtime that supplied the private evidence. Equal DTOs in a
 second runtime MUST NOT consume it. Original UUID bytes MUST NOT gain a public
 live-token constructor. Only the one-use cold reconstruction target and trusted
 original-store/private-context port MAY return opaque original epochs.
+If a non-ended guarded publication matches the current private pane, conversation
+and incarnation but cannot be installed in the restored topology, recovery MUST
+withhold that session and preserve its original private checkpoint for retry.
 
 The factory MUST withhold Unix listeners, pane processes and actor publication
 until qualification and installation finish. The actual recovered root and input

@@ -572,6 +572,50 @@ async fn generic_startup_refuses_cold_native_snapshot() {
     assert!(start_session(&mut fixture.runtime(), fixture.startup()).is_err());
 }
 
+/// A topology checkpoint can predate a currently registered pane. Do not
+/// publish provisional metadata that would erase its original receive epoch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_recovery_withholds_missing_current_pane_until_corrected_retry() {
+    for original in [Original::Snapshot, Original::Registered] {
+        let fixture = Fixture::build(true, original).await;
+        let transcripts = AgentTranscriptStore::under_config_root(&fixture.config);
+        let (origin, _) = transcripts
+            .capture_native_session_metadata(&fixture.payload.session_id)
+            .unwrap();
+        let mut session = restored(&fixture.payload);
+        let old = session.active_window().unwrap().id.to_string();
+        let primary = session.attach_primary("fixture", true).unwrap();
+        session.new_window(&primary, "other", true).unwrap();
+        session.kill_window(&primary, Some(&old), true).unwrap();
+        let mut runtime = RuntimeSessionService::with_event_log(
+            session,
+            fixture.config.join("restore.sock"),
+            102,
+            1024,
+            4096,
+        )
+        .unwrap();
+        runtime.set_config_root(fixture.config.clone());
+        runtime.set_agent_transcript_store(transcripts);
+        let result = prepare(
+            &mut runtime,
+            fixture.startup(),
+            &fixture.config,
+            Default::default(),
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "missing original pane must withhold startup"
+        );
+        drop(result);
+        drop(runtime);
+        origin.revalidate().unwrap();
+        assert_originals_retained(&fixture).await;
+        assert_factory_redelivery(&fixture).await;
+    }
+}
+
 /// Neither a checkpoint nor an original registration exempts unrelated bytes
 /// from the physical ceiling. Refusal leaves both originals and the existing
 /// generation intact; clearing pressure permits actual canonical redelivery.

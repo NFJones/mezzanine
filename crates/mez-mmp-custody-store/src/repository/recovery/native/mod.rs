@@ -87,9 +87,16 @@ impl MessageNativeRecoveryStore for Port<'_, '_> {
                     || fact.native.shell_incarnation != incarnation
                     || fact.native.owner.conversation_id() != conversation
                     || fact.identity.pane_id.as_deref() != Some(pane)
-                    || !(self.context.eligible)(fact)
                 {
                     continue;
+                }
+                // This is a live publication for the current private epoch, not
+                // an old observation. Installing a partial topology would replace
+                // its active metadata and strand any original delivery slots.
+                if !(self.context.eligible)(fact) {
+                    return Err(invalid(
+                        "current native binding absent from restored context",
+                    ));
                 }
                 target
                     .restore_binding(MessageNativeRecoveryRecord {
