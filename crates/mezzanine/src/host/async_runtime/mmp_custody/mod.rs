@@ -149,6 +149,9 @@ struct Admission {
     tracked: bool,
     /// Once requested, failed-stage recovery survives every later lost result.
     recovery: bool,
+    /// Consecutive untouched quota refusals, frozen through exact recovery.
+    /// This schedules reconciliation; only its joined result can release custody.
+    quota_refusals: u8,
     /// Completed failures, saturating without creating catch-up retries.
     failures: u32,
 }
@@ -349,12 +352,20 @@ impl MmpCustodyRoot {
     /// Only a scheduling hint for the original actor. Even a verified untouched
     /// plan must go through recovery and actual paired refusal before release.
     pub(crate) fn joined_quota_refusal(&self) -> bool {
-        self.0.state.lock().is_ok_and(|state| matches!(&*state,
-            State::Joined { admission, result: Ok(written), .. }
-                if !admission.recovery && written.unwritten
-                    && matches!(&written.outcome, MessageAcceptanceWriteOutcome::Unknown(error)
-                        if error.error().kind() == mez_agent::messaging::MessageErrorKind::Capacity)
-                    && written.anchor.as_ref().is_ok_and(|anchor| anchor.same_position(&admission.plan))))
+        self.0.state.lock().is_ok_and(|state| {
+            matches!(&*state,
+            State::Joined { admission, .. } if !admission.recovery && admission.quota_refusals != 0)
+        })
+    }
+
+    /// Raw and optional bridge sources have no model correction deadline.
+    /// Allow one normal retry after a possible guarded ACK, then reconcile.
+    /// Keep the classification through recovery for the original raw reply.
+    pub(crate) fn repeated_transport_quota_refusal(&self) -> bool {
+        self.0.state.lock().is_ok_and(|state| {
+            matches!(&*state,
+            State::Joined { admission, .. } if admission.quota_refusals >= 2)
+        })
     }
 
     /// Reports whether an actually joined uncertain original may be considered
@@ -575,6 +586,16 @@ impl MmpCustodyRoot {
                         if failed {
                             admission.failures = admission.failures.saturating_add(1);
                         }
+                        if !admission.recovery {
+                            admission.quota_refusals = if matches!(&result, Ok(written)
+                                if written.unwritten && written.anchor.as_ref().is_ok_and(|anchor| anchor.same_position(&admission.plan))
+                                    && matches!(&written.outcome, MessageAcceptanceWriteOutcome::Unknown(error)
+                                        if error.error().kind() == mez_agent::messaging::MessageErrorKind::Capacity)) {
+                                admission.quota_refusals.saturating_add(1)
+                            } else {
+                                0
+                            };
+                        }
                         let retry_at = Instant::now() + retry_delay(admission.failures);
                         *state = State::Joined {
                             admission,
@@ -685,6 +706,7 @@ impl MmpCustodyRoot {
             attempt: write.attempt(),
             tracked,
             recovery: false,
+            quota_refusals: 0,
             failures: 0,
         };
         let previous = std::mem::replace(&mut *state, State::Unavailable(ownership_error()));

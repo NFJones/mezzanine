@@ -346,7 +346,9 @@ fn completed_short_chunk_cleanup_reconciles_without_another_write() {
     let (_service, ticket, write) = original("short".into());
     let mut store = MmpCustodyStore::open(&fixture.0, "session").unwrap();
     let plan = store.acceptance_plan(ticket.sequence()).unwrap();
-    let (header, _) = record_header(&write, store.limits.logical_bytes).unwrap();
+    let (header, _) = record_header(&write, store.limits.logical_bytes)
+        .unwrap()
+        .expect("fixture fits the store");
     assert_eq!(header.chunks, 1);
     assert!(header.encoded_bytes < CHUNK_BYTES);
     fail_marker(&store);

@@ -291,6 +291,9 @@ impl MmpCustodyRoot {
             if let Some(mut parked) = admission.parked.take() {
                 let anchor = written.anchor.as_ref().map_err(Clone::clone)?;
                 parked.admission.plan = anchor.for_sequence(parked.admission.plan.sequence());
+                // The verified ACK changed the position and may have freed
+                // settlement space. Count refusals only at the new position.
+                parked.admission.quota_refusals = 0;
                 *state = State::Joined {
                     admission: parked.admission,
                     result: Ok(Box::new(super::Written {

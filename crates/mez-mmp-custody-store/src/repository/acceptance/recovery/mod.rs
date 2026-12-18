@@ -119,7 +119,8 @@ impl RecoveryAcceptanceStore<'_> {
         if count == 0 && generation == self.plan.generation {
             return Ok(false);
         }
-        let (header, header_bytes) = record_header(record, self.store.limits.logical_bytes)?;
+        let (header, header_bytes) =
+            record_header(record, self.store.limits.logical_bytes)?.ok_or_else(changed)?;
         if self.store.read(&commit_key)?.is_some() {
             // Normal reconciliation validates every byte and cannot append when
             // a complete accepted marker is present. Positive acceptance wins.

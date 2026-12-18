@@ -712,7 +712,6 @@ impl PlannedAcceptanceStore<'_> {
                 "MMP acceptance destination or occurrence changed",
             ));
         }
-        let (header, header_bytes) = record_header(record, self.store.limits.logical_bytes)?;
         let prefix = format!("a1:{:016x}:", self.plan.sequence);
         let stage_key = format!("{prefix}stage");
         let commit_key = format!("{prefix}commit");
@@ -733,6 +732,13 @@ impl PlannedAcceptanceStore<'_> {
             .generation
             .checked_add(count as u64)
             .ok_or_else(|| MezError::invalid_state("MMP acceptance generation overflow"))?;
+        let Some((header, header_bytes)) = record_header(record, self.store.limits.logical_bytes)?
+        else {
+            self.quota_refused = count == 0 && generation == expected;
+            return Err(MezError::invalid_state(
+                "MMP acceptance encoding exceeds store policy",
+            ));
+        };
         if self
             .plan
             .generation
@@ -851,14 +857,24 @@ impl PlannedAcceptanceStore<'_> {
     }
 }
 
-/// Computes original framing/checksum without retaining a complete encoded copy.
-fn record_header(record: &MessageAcceptanceWrite, maximum: usize) -> Result<(Header, Vec<u8>)> {
+/// Computes framing without a complete copy. Only the counter's own byte
+/// ceiling returns None; arbitrary serialization errors remain unclassified.
+fn record_header(
+    record: &MessageAcceptanceWrite,
+    maximum: usize,
+) -> Result<Option<(Header, Vec<u8>)>> {
     let mut counter = Counter {
         bytes: 0,
         maximum,
+        exceeded: false,
         hash: Sha256::new(),
     };
-    serde_json::to_writer(&mut counter, record).map_err(encoding_error)?;
+    if let Err(error) = serde_json::to_writer(&mut counter, record) {
+        if counter.exceeded {
+            return Ok(None);
+        }
+        return Err(encoding_error(error));
+    }
     let header = Header {
         record_version: RECORD_VERSION,
         sequence: record.sequence(),
@@ -873,7 +889,7 @@ fn record_header(record: &MessageAcceptanceWrite, maximum: usize) -> Result<(Hea
             "MMP acceptance control framing capacity",
         ));
     }
-    Ok((header, bytes))
+    Ok(Some((header, bytes)))
 }
 
 /// Counts/hashes the original without allocating an encoded copy before preflight.
@@ -882,6 +898,8 @@ struct Counter {
     bytes: usize,
     /// Trusted total store limit, never enlarged to fit a record.
     maximum: usize,
+    /// Set only when this writer itself rejects a byte charge.
+    exceeded: bool,
     /// Incremental full-record checksum.
     hash: Sha256,
 }
@@ -892,7 +910,10 @@ impl Write for Counter {
             .bytes
             .checked_add(bytes.len())
             .filter(|next| *next <= self.maximum)
-            .ok_or_else(|| io::Error::other("MMP acceptance encoding exceeds store policy"))?;
+            .ok_or_else(|| {
+                self.exceeded = true;
+                io::Error::other("MMP acceptance encoding exceeds store policy")
+            })?;
         self.bytes = next;
         self.hash.update(bytes);
         Ok(bytes.len())

@@ -1211,17 +1211,23 @@ impl AsyncRuntimeSessionActor {
                             owner.wake = None;
                         })
                 } else if matches!(&owner.pending, Some(Pending::Acceptance(_))) {
+                    let quota = owner.root.repeated_transport_quota_refusal();
                     owner
                         .root
                         .release_rejected(self.service.message_service_mut(), None)
                         .map(|()| {
                             if let Some(Pending::Acceptance(raw)) = owner.pending.take() {
-                                completion = Some((
-                                    raw,
-                                    RawCompletion::Rejected(MessageError::invalid_state(
+                                let error = if quota {
+                                    MessageError::new(
+                                        mez_agent::messaging::MessageErrorKind::Capacity,
+                                        "MMP storage capacity; message not accepted",
+                                    )
+                                } else {
+                                    MessageError::invalid_state(
                                         "MMP original storage admission did not commit",
-                                    )),
-                                ));
+                                    )
+                                };
+                                completion = Some((raw, RawCompletion::Rejected(error)));
                             }
                             owner.failure = None;
                             owner.wake = Some(Wake::Observe);
@@ -1395,7 +1401,9 @@ impl AsyncRuntimeSessionActor {
                     .map(|_| owner.wake = Some(Wake::Observe)),
                 Some(Pending::Acceptance(_) | Pending::Bridge) => {
                     let service = self.service.message_service_mut();
-                    let retried = if owner.shutdown.is_some() {
+                    let retried = if owner.shutdown.is_some()
+                        || owner.root.repeated_transport_quota_refusal()
+                    {
                         owner.root.recover_failed_stage(service, Instant::now())
                     } else {
                         owner.root.retry(service, Instant::now())

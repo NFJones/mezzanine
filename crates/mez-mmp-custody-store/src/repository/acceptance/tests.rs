@@ -528,7 +528,8 @@ fn complete_record_capacity_is_checked_before_first_private_write() {
         let plan = store.acceptance_plan(ticket.sequence()).unwrap();
         assert!(matches!(
             write.persist(&mut store.acceptance_port(&plan)),
-            MessageAcceptanceWriteOutcome::Unknown(_)
+            MessageAcceptanceWriteOutcome::Unknown(error)
+                if error.error().kind() == mez_agent::messaging::MessageErrorKind::Capacity
         ));
         assert!(service.has_unpublished_acceptance());
         let state: (i64, i64) = store

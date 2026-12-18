@@ -9,7 +9,9 @@ use mez_agent::messaging::MessageAcceptanceWriteOutcome;
 fn interrupted(fixture: &Fixture, trigger: &str) -> (u64, Header) {
     let mut store = MmpCustodyStore::open(&fixture.0, "session").unwrap();
     let (_service, ticket, write) = original("x".repeat(150_000));
-    let (header, _) = record_header(&write, store.limits.logical_bytes).unwrap();
+    let (header, _) = record_header(&write, store.limits.logical_bytes)
+        .unwrap()
+        .expect("fixture fits the store");
     let sequence = ticket.sequence();
     let plan = store.acceptance_plan(sequence).unwrap();
     store.connection.execute_batch(trigger).unwrap();

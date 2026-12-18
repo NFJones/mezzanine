@@ -1391,6 +1391,11 @@ reserving a sequence, then retains only original connection/lease/reply metadata
 beside the charged lower source. Actual commit and actor adoption precede the
 send ACK; finalization never redispatches the original frame. Busy sends reserve
 no occurrence. Objective changes after reservation cannot rewrite that source.
+If a raw send or optional bridge report cannot fit, the writer allows one retry
+at the unchanged store position, then checks whether the original committed.
+An earlier ACK that advances the store resets this count. Only verified
+noncommit releases the reservation and returns `capacity` to the raw sender.
+The reserved sequence can leave a gap; retries do not allocate another one.
 The original raw continuation also captures a monotonic selection instant.
 Completion delivery and its next timer use the original logical clock plus
 elapsed storage/retry time, with saturating arithmetic. Acceptance time and TTL

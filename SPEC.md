@@ -18669,6 +18669,13 @@ consumed frame length without an extra queued payload/frame copy. Fresh send ACK
 MUST follow actual durable commit and exact actor adoption; finalization MUST NOT
 redispatch the original frame. Mutable sender telemetry changing after reservation
 MUST NOT rewrite or invalidate that original acceptance.
+Two consecutive joined quota refusals at the same verified untouched position
+for a raw send or optional bridge report MUST switch the next due retry to
+original-stage reconciliation. This includes a streaming byte-limit refusal.
+A verified guarded ACK rebase resets the count. Only qualified noncommit may
+release the original and return raw capacity feedback. A commit still wins;
+neither elapsed time nor a diagnostic alone proves absence. Model actions retain
+their separate pressure decision and repark policy.
 Elapsed storage and retry time MUST count against the original TTL before native
 input delivery. The raw continuation MUST advance its original logical clock by
 monotonic elapsed time for completion delivery and subsequent timer scheduling,

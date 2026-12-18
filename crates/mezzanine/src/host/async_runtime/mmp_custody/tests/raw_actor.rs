@@ -73,6 +73,46 @@ fn send(connection: &MessageConnection, target: &SenderIdentity, id: &str) -> Ve
     )
 }
 
+/// A permanently oversized original must not monopolize the only writer.
+/// Shutdown is deliberately requested only after observing the live response.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn raw_quota_refusal_releases_live_writer_without_shutdown() {
+    let fixture = Fixture::new(true);
+    let (handle, actor, root, target) = actor_fixture(&fixture).await;
+    {
+        let mut state = root.0.state.lock().unwrap();
+        let State::Idle(opened) = &mut *state else {
+            panic!("root not idle")
+        };
+        opened.store.set_test_record_limit(3);
+    }
+    let before = fixture.disk();
+    let runner = tokio::spawn(actor.run());
+    let (connection, owner, _identity) = hello(&handle).await;
+    let response = tokio::time::timeout(
+        Duration::from_secs(6),
+        handle.handle_message_input_with_owner(
+            send(&connection, &target, "cannot-fit"),
+            2 * 1024 * 1024,
+            connection,
+            20,
+            Some(owner),
+        ),
+    )
+    .await;
+    let status = root.observe().await.unwrap();
+    let disk = fixture.disk();
+    handle.shutdown().await.unwrap();
+    let exit = runner.await.unwrap();
+    let reply = response.expect("quota refusal pinned the writer").unwrap();
+    assert_eq!(body(&reply.output)["error"]["code"], "capacity");
+    assert_eq!(status, CustodyWorkerStatus::Idle);
+    assert_eq!(disk, before);
+    // The issued reservation leaves one allocator gap, never one per retry.
+    assert_eq!(exit.service.message_service().next_message_sequence(), 2);
+    assert!(!exit.service.message_service().has_unpublished_acceptance());
+}
+
 /// A full store must still permit the original recipient ACK to use its
 /// reserved metadata headroom while a later original is waiting for capacity.
 /// The raw caller and worker remain owned until orderly shutdown.

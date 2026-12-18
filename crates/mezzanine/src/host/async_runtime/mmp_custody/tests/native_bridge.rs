@@ -182,6 +182,70 @@ async fn actor_native_bridge_same_label_incarnation_replacement_refuses_source()
     assert!(!pending);
 }
 
+/// Lose the actual noncommit reply after two verified quota refusals. Reopen
+/// restores the default limits, but only reconciliation, not append, is legal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bridge_quota_recovery_survives_lost_refusal_without_reissuing() {
+    let fixture = Fixture::new(true);
+    let (handle, mut actor, root, turn, _) = super::native_actor::actor_fixture(&fixture).await;
+    actor
+        .enable_message_payload_spill(Default::default())
+        .unwrap();
+    actor.poll_message_custody_for_tests();
+    assert_eq!(
+        actor.observe_message_custody_for_tests().await.unwrap(),
+        CustodyWorkerStatus::NativeContinuityAwaitingAdoption
+    );
+    let before = fixture.disk();
+    {
+        let mut state = root.0.state.lock().unwrap();
+        let State::Idle(opened) = &mut *state else {
+            panic!("root not idle")
+        };
+        opened.store.set_test_record_limit(before.1 as usize + 1);
+    }
+    let envelope = bridge(&actor, &turn, "refused-bridge");
+    let sequence = actor.service.message_service().next_message_sequence();
+    assert!(
+        !actor
+            .service
+            .accept_runtime_bridge_message(&turn, envelope, crate::runtime::current_unix_millis())
+            .unwrap()
+    );
+    fixture
+        .probe
+        .panic_after_refusal
+        .store(true, Ordering::SeqCst);
+    for attempt in 1..=3 {
+        actor.poll_message_custody_for_tests();
+        let CustodyWorkerStatus::RetryAt(due) =
+            actor.observe_message_custody_for_tests().await.unwrap()
+        else {
+            panic!("unsettled attempt {attempt} must retain the original");
+        };
+        assert_eq!(root.repeated_transport_quota_refusal(), attempt >= 2);
+        assert!(actor.service.message_service().has_unpublished_acceptance());
+        assert_eq!(fixture.disk(), before);
+        tokio::time::sleep_until(due).await;
+    }
+    assert!(!fixture.probe.panic_after_refusal.load(Ordering::SeqCst));
+    actor.poll_message_custody_for_tests();
+    assert_eq!(
+        actor.observe_message_custody_for_tests().await.unwrap(),
+        CustodyWorkerStatus::AwaitingRefusal
+    );
+    assert_eq!(root.observe().await.unwrap(), CustodyWorkerStatus::Idle);
+    assert!(!actor.service.message_service().has_unpublished_acceptance());
+    assert_eq!(
+        actor.service.message_service().next_message_sequence(),
+        sequence + 1
+    );
+    assert_eq!(fixture.disk(), before);
+    drop(root);
+    shutdown(&mut actor).await;
+    cleanup(&fixture, handle, actor).await;
+}
+
 /// A real committed write with a lost worker result stays charged until exact
 /// shutdown reconciliation; it must not publish or write a replacement source.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
