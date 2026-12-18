@@ -104,7 +104,22 @@ fn native_metadata_checkpoint_publication_requires_unchanged_original() {
     store
         .save_agent_session_metadata_checkpoint_checked("$scope", &records, Some(&current))
         .unwrap();
-    assert_eq!(fs::read(&path).unwrap(), retained);
+    // Checked startup is the only promotion of a nonempty v1 envelope. The
+    // row bytes and recovery provenance must be unchanged.
+    let mut expected: serde_json::Value = serde_json::from_slice(&retained).unwrap();
+    assert_eq!(expected["version"], 1);
+    expected["version"] = 2.into();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&fs::read(&path).unwrap()).unwrap(),
+        expected
+    );
+    assert!(current.revalidate().is_err());
+    let (promoted, mut rows) = store.capture_native_session_metadata("$scope").unwrap();
+    rows[0]
+        .prompt_cache_lineage_id
+        .push_str(&"x".repeat(256 * 1024));
+    assert!(store.save_agent_session_metadata("$scope", &rows).is_err());
+    promoted.revalidate().unwrap();
 }
 
 /// Dedicated native reads cannot import a missing legacy checkpoint or allocate
@@ -148,4 +163,58 @@ fn fresh_native_metadata_initialization_preserves_existing_conversations() {
     let original = fs::read(&path).unwrap();
     assert!(store.initialize_native_session_metadata("$scope").is_err());
     assert_eq!(fs::read(&path).unwrap(), original);
+}
+
+/// Measure the actual JSON envelope, not a row or a field. Native size policy
+/// must survive a new store handle and both ordinary replacement APIs.
+#[test]
+fn native_metadata_writer_preserves_restart_limit_across_reopen() {
+    const LIMIT: usize = 256 * 1024;
+    let root = temp_root("native-writer-limit");
+    let store = AgentTranscriptStore::new(root.clone());
+    store.initialize_native_session_metadata("$scope").unwrap();
+    let mut row = agent_session_metadata("$scope", "bounded-native");
+    row.native_message_incarnation =
+        Some(mez_agent::messaging::MessageNativeIncarnation::default().snapshot_identity());
+    store
+        .save_agent_session_metadata("$scope", &[row.clone()])
+        .unwrap();
+    let path = store.agent_session_metadata_checkpoint_file("$scope");
+    let padding = LIMIT - fs::read(&path).unwrap().len();
+    row.prompt_cache_lineage_id.push_str(&"x".repeat(padding));
+    store
+        .save_agent_session_metadata_checkpoint("$scope", &[row.clone()])
+        .unwrap();
+    let original = fs::read(&path).unwrap();
+    assert_eq!(original.len(), LIMIT);
+    let store = AgentTranscriptStore::new(root.clone());
+    let (origin, rows) = store.capture_native_session_metadata("$scope").unwrap();
+    assert_eq!(rows, vec![row.clone()]);
+    row.prompt_cache_lineage_id.push('x');
+    assert!(
+        store
+            .save_agent_session_metadata("$scope", &[row.clone()])
+            .is_err()
+    );
+    assert!(
+        store
+            .save_agent_session_metadata_checkpoint("$scope", &[row.clone()])
+            .is_err()
+    );
+    assert_eq!(fs::read(&path).unwrap(), original);
+    origin.revalidate().unwrap();
+
+    // An ordinary same-length session with an epoch is not native custody.
+    row.mezzanine_session_id = "$other".into();
+    store
+        .save_agent_session_metadata("$other", &[row.clone()])
+        .unwrap();
+    let other = store.agent_session_metadata_checkpoint_file("$other");
+    assert_eq!(fs::read(other).unwrap().len(), LIMIT + 1);
+    assert_eq!(
+        AgentTranscriptStore::new(root)
+            .load_agent_session_metadata("$other")
+            .unwrap(),
+        vec![row]
+    );
 }

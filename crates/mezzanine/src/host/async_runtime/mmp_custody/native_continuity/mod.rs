@@ -23,8 +23,8 @@ pub(super) struct Admission {
     request: MessageNativeContinuityRequest,
     anchor: AcceptancePlan,
     plan: Arc<OnceLock<NativeContinuityPlan>>,
-    /// A lost worker before layout publication cannot authorize a journal retry.
-    layout_ready: Arc<AtomicBool>,
+    /// Without an issued plan a hosted retry needs a fresh guarded capture.
+    hosted: bool,
     failures: u32,
 }
 /// None is a joined pre-journal refusal, not a positive registration.
@@ -64,7 +64,7 @@ impl MmpCustodyRoot {
             request,
             anchor: opened.anchor.clone(),
             plan: Arc::new(OnceLock::new()),
-            layout_ready: Arc::new(AtomicBool::new(layout.is_none())),
+            hosted: layout.is_some(),
             failures: 0,
         };
         let previous = std::mem::replace(&mut *state, State::Unavailable(ownership_error()));
@@ -144,7 +144,7 @@ impl MmpCustodyRoot {
         admission: &Admission,
         layout: Option<layout::Capture>,
     ) -> JoinHandle<Result<Written>> {
-        let layout_ready = admission.layout_ready.clone();
+        let hosted = admission.hosted;
         let destination = self.0.destination.clone();
         let ownership = self.0.ownership.clone();
         let scope = self.0.storage_scope.clone();
@@ -175,6 +175,9 @@ impl MmpCustodyRoot {
             let floor = write.snapshot().registered_after_sequence;
             let verified = {
                 let mut owned = fence.bind_store(&mut store)?;
+                // Only the first issuance holds the private metadata fence.
+                // A lost result must reconcile even if the binding later changes.
+                let mut _metadata_guard = None;
                 if plan.get().is_none() {
                     if !owned.store_mut().acceptance_plan(0)?.same_position(&anchor) {
                         return Err(ownership_error());
@@ -190,14 +193,16 @@ impl MmpCustodyRoot {
                     }
                     if let Some(layout) = layout {
                         match layout.publish(&mut owned, write.snapshot()) {
-                            Ok(()) => layout_ready.store(true, Ordering::Release),
+                            Ok(guard) => {
+                                _metadata_guard = Some(guard);
+                            }
                             Err(error) => eprintln!(
                                 "mez: native registration waiting for hosted checkpoint: {:?}",
                                 error.kind()
                             ),
                         }
                     }
-                    if !layout_ready.load(Ordering::Acquire) {
+                    if hosted && _metadata_guard.is_none() {
                         owned.revalidate()?;
                         return Ok(Written {
                             opened: Opened { store, anchor },

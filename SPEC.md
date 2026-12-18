@@ -18647,6 +18647,13 @@ the current layout and message metadata at one actor point. Before issuing the
 registration journal, the original worker MUST verify the stored sources, exact
 native interval and pane/window membership and commit the private checkpoint
 to the active assignment under the original boot and current generation fence.
+The bounded private active metadata MUST already contain one unambiguous
+binding for that pane and conversation, with the original shell incarnation
+and the same project scope (including absence) resolved as on restart. A
+queued metadata write is insufficient. The worker MUST revalidate the exact
+source under the session metadata lock and hold it through assignment update
+and first journal issuance. A lost worker without a captured journal plan
+MUST NOT use a prior layout update as permission to issue without that fence.
 Refusal before journal issuance MUST leave the interval unconfirmed and permit
 fresh capture after backoff. Lost journal results MUST reconcile the original
 plan without republishing its layout. A layout pointer alone MUST NOT confer
@@ -23137,8 +23144,16 @@ after the existing owner retires.
 The parent agent-session directory MUST also contain structured active-session
 metadata checkpoints. New writers MUST isolate these by Mezzanine session id
 under `.active-agent-session-metadata-v1/<session-key>.json`, using a
-domain-separated SHA-256 session key and a version-1 ownership-bearing envelope
-around validated active-binding TSV rows. Each checkpoint MUST be serialized
+domain-separated SHA-256 session key and an ownership-bearing envelope
+around validated active-binding TSV rows. Ordinary sessions use version 1
+(64 MiB maximum). Fresh native custody initialization and successful checked
+native startup publication MUST use version 2 with the same framing and a
+256 KiB maximum for the entire serialized checkpoint. Checked startup MAY
+read a bounded version-1 original and promote it under the original-source
+fence. All subsequent writers MUST preserve version 2, even for empty rows,
+and reject oversize replacements before rename. Neither an incarnation in
+a row nor an envelope version alone confers native restore authority.
+Each checkpoint MUST be serialized
 across cooperating processes by a private bounded-wait advisory lock and
 published from an exclusive private staging inode with file and directory sync.
 Sorted conversation locks MUST precede the session checkpoint lock; a shared

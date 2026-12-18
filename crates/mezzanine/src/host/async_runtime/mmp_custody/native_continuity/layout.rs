@@ -22,6 +22,8 @@ pub(in crate::host::async_runtime) struct HostedLayout {
 /// registration; the next pre-issuance attempt takes a fresh bounded capture.
 pub(in crate::host::async_runtime) struct Capture {
     host: HostedLayout,
+    /// The same private store used by the session's metadata writer.
+    transcripts: crate::storage::transcript::AgentTranscriptStore,
     request: MessageStorageSnapshotRequest,
     session: mez_mux::session::Session,
     build: Box<
@@ -43,6 +45,10 @@ impl HostedLayout {
         let (session, build) = service.host_checkpoint_capture();
         Ok(Capture {
             host: self.clone(),
+            transcripts: service
+                .agent_transcript_store()
+                .cloned()
+                .ok_or_else(ownership_error)?,
             request,
             session,
             build: Box::new(build),
@@ -58,7 +64,7 @@ impl Capture {
         self,
         store: &mut crate::storage::mmp_custody::ownership::OwnedCustodyStore<'_>,
         fact: &MessageNativeContinuitySnapshot,
-    ) -> Result<()> {
+    ) -> Result<mez_transcript_store::NativeRegistrationGuard> {
         let id = self.session.id.as_str();
         let host = self.host;
         let active = host
@@ -72,6 +78,34 @@ impl Capture {
             .checkpoint
             .filter(|c| c.snapshot_id.starts_with("host-mmp-"))
             .ok_or_else(ownership_error)?;
+        // The ordinary metadata writer is independent of the actor. Queuing
+        // its effect is not evidence that restart can recover this interval.
+        let (origin, records) = self.transcripts.capture_native_session_metadata(id)?;
+        let pane = fact
+            .identity
+            .pane_id
+            .as_deref()
+            .ok_or_else(ownership_error)?;
+        let conversation = fact.native.owner.conversation_id();
+        let mut candidates = records
+            .iter()
+            .filter(|r| r.pane_id == pane || r.conversation_id == conversation);
+        let row = candidates.next().ok_or_else(ownership_error)?;
+        if candidates.next().is_some()
+            || row.pane_id != pane
+            || row.conversation_id != conversation
+            || row.native_message_incarnation != Some(fact.native.shell_incarnation)
+        {
+            return Err(ownership_error());
+        }
+        let project =
+            crate::runtime::RuntimeSessionService::runtime_project_scope_from_persisted_root(
+                row.project_root.as_deref(),
+            )?;
+        if !fact.matches_project_scope(&project.map(|p| p.scope_id())) {
+            return Err(ownership_error());
+        }
+        drop(records);
         let verified = self.request.write().verify(store).map_err(lower_error)?;
         let (state, _lease) = self.request.finish(verified).map_err(lower_error)?;
         if !state
@@ -107,7 +141,14 @@ impl Capture {
                 )
             },
         )?;
-        store.revalidate()?;
+        let guard = (|| -> Result<_> {
+            store.revalidate()?;
+            Ok(origin.lock_for_registration()?)
+        })()
+        .inspect_err(|_| {
+            // No assignment write has been attempted for this unique candidate.
+            let _ = host.snapshots.delete(&candidate);
+        })?;
         let now = active.updated_at_unix_seconds;
         let updated = host.assignments.update_checkpoint(
             id,
@@ -132,6 +173,6 @@ impl Capture {
             return Err(error);
         }
         let _ = host.snapshots.delete(&prior.snapshot_id);
-        Ok(())
+        Ok(guard)
     }
 }

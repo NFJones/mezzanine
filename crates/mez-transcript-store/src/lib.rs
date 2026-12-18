@@ -44,7 +44,7 @@ mod wrap;
 #[cfg(test)]
 mod tests;
 
-pub use active_metadata::NativeMetadataOrigin;
+pub use active_metadata::{NativeMetadataOrigin, NativeRegistrationGuard};
 pub use append_accounting::TranscriptAppendAccounting;
 pub use append_batch::TranscriptAppendBatch;
 #[cfg(any(test, feature = "test-support"))]

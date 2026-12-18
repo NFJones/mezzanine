@@ -547,7 +547,7 @@ async fn hosted_window_registration(inject: bool) {
     };
     use crate::storage::snapshot::SnapshotRepository;
     let fixture = Fixture::new(true);
-    let (_handle, mut actor, _, _, _, primary) =
+    let (_handle, mut actor, _, _, sender, primary) =
         actor_fixture_with_transcript(&fixture, mez_agent::ApprovalPolicy::AutoAllow, true).await;
     actor
         .enable_message_payload_spill(Default::default())
@@ -555,6 +555,14 @@ async fn hosted_window_registration(inject: bool) {
     let sessions = LocalSessionAssignmentRepository::new(fixture.path.join("assignments"));
     let snapshots = SnapshotRepository::new(fixture.path.join("host-checkpoints"));
     let id = actor.service.session().id.to_string();
+    // The fixture begins with a live turn. Establish the same writer policy
+    // as checked restart without replacing the existing primary binding.
+    actor.service.checkpoint_agent_session_metadata().unwrap();
+    let store = actor.service.agent_transcript_store().unwrap();
+    let (origin, initial) = store.capture_native_session_metadata(&id).unwrap();
+    store
+        .save_agent_session_metadata_checkpoint_checked(&id, &initial, Some(&origin))
+        .unwrap();
     let pending = sessions
         .reserve_pending(LocalAssignmentReservationRequest {
             session_id: id.clone(),
@@ -604,6 +612,101 @@ async fn hosted_window_registration(inject: bool) {
             101,
         )
         .unwrap();
+    // Hold the real metadata effect outside the actor, as a delayed writer
+    // would. The layout alone must never open the new private interval.
+    actor.service.use_transcript_effect_adapter();
+    actor.service.checkpoint_agent_session_metadata().unwrap();
+    let (store, records) = actor
+        .service
+        .drain_transcript_persistence_transition()
+        .side_effects
+        .into_iter()
+        .find_map(|effect| match effect {
+            crate::runtime::RuntimeSideEffect::PersistAgentSessionMetadata {
+                store,
+                mezzanine_session_id,
+                records,
+                ..
+            } if mezzanine_session_id == id => Some((store, records)),
+            _ => None,
+        })
+        .expect("queued private metadata");
+    assert!(records.iter().any(|record| record.pane_id == pane.as_str()));
+    let mut original = envelope(&sender, &peer, "held-until-private-registration");
+    original.ttl_ms = None;
+    original.payload = "first private message".into();
+    let sequence = actor.service.message_service().next_message_sequence();
+    if !inject {
+        // The initial pane may have an earlier durable record. Only withhold
+        // the new pane, so the first registration can make real progress.
+        let earlier = records
+            .iter()
+            .filter(|record| record.pane_id != pane.as_str())
+            .cloned()
+            .collect::<Vec<_>>();
+        store
+            .save_agent_session_metadata_checkpoint(&id, &earlier)
+            .unwrap();
+        for _ in 0..4 {
+            actor.poll_message_custody_for_tests();
+            actor.observe_message_custody_for_tests().await.unwrap();
+        }
+        assert!(
+            !actor
+                .service
+                .message_service()
+                .native_continuity_is_recorded(&peer.agent_id),
+            "new interval admitted before private metadata publication"
+        );
+        assert!(
+            actor
+                .service
+                .message_service()
+                .pending_native_continuity()
+                .is_some()
+        );
+        let before = fixture.disk();
+        let assignment = sessions.get(&id).unwrap();
+        let mut wrong = records.clone();
+        let row = wrong
+            .iter_mut()
+            .find(|r| r.pane_id == pane.as_str())
+            .unwrap();
+        assert!(row.project_root.is_none());
+        row.project_root = Some(fixture.path.to_string_lossy().into_owned());
+        store
+            .save_agent_session_metadata_checkpoint(&id, &wrong)
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(1050)).await;
+        actor.poll_message_custody_for_tests();
+        actor.observe_message_custody_for_tests().await.unwrap();
+        assert!(
+            actor
+                .service
+                .message_service_mut()
+                .prepare_acceptance(
+                    &sender.agent_id,
+                    original.clone(),
+                    MessageScope::Session,
+                    101,
+                    4096,
+                    None,
+                )
+                .is_err()
+        );
+        assert_eq!(
+            actor.service.message_service().next_message_sequence(),
+            sequence
+        );
+        assert_eq!(fixture.disk(), before);
+        assert_eq!(sessions.get(&id).unwrap(), assignment);
+    }
+    store
+        .save_agent_session_metadata_checkpoint(&id, &records)
+        .unwrap();
+    if !inject {
+        tokio::time::sleep(Duration::from_millis(1050)).await;
+    }
     if inject {
         let path = fixture.path.join("host-checkpoints");
         let retained = fixture.path.join("retained-layout");
@@ -684,6 +787,21 @@ async fn hosted_window_registration(inject: bool) {
     let saved = snapshots
         .inspect_payload(&current.checkpoint.unwrap().snapshot_id)
         .unwrap();
+    if !inject {
+        let ticket = actor
+            .service
+            .message_service_mut()
+            .prepare_acceptance(
+                &sender.agent_id,
+                original,
+                MessageScope::Session,
+                101,
+                4096,
+                None,
+            )
+            .unwrap();
+        assert_eq!(ticket.sequence(), sequence);
+    }
     actor.service.terminate_all_pane_processes().unwrap();
     assert!(recorded);
     assert!(

@@ -6865,11 +6865,15 @@ impl AgentTranscriptStore {
                     changed.push((record.conversation_id.clone(), path, previous));
                 }
             }
-            self.save_agent_session_metadata_locked(mezzanine_session_id, records)
-                .map_err(|failure| {
-                    checkpoint_published = failure.published;
-                    failure.error
-                })
+            self.save_agent_session_metadata_locked(
+                mezzanine_session_id,
+                records,
+                native_origin.is_some(),
+            )
+            .map_err(|failure| {
+                checkpoint_published = failure.published;
+                failure.error
+            })
         })();
         if let Err(error) = commit {
             if checkpoint_published {

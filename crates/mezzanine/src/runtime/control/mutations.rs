@@ -1491,7 +1491,6 @@ impl RuntimeSessionService {
     /// canonicalize it deliberately leaves the lifecycle operation failed
     /// rather than deriving a replacement audience from the live pane CWD.
     pub(crate) fn runtime_project_scope_from_persisted_root(
-        &self,
         project_root: Option<&str>,
     ) -> Result<Option<mez_agent::messaging::ProjectMembership>> {
         project_root

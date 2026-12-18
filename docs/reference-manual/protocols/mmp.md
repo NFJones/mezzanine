@@ -1389,10 +1389,16 @@ block a later refresh or supply its contents. Once issued, a refresh continues
 through the assignment update even if its caller disconnects. Recovery uses the
 assigned checkpoint, not the latest file in the directory.
 When a native pane registers between scheduled captures, the registration worker
-first saves its window, pane and message binding to the active assignment. If
-that fails, admission waits for a new capture; a later journal retry does not
+checks the private conversation, pane, incarnation and project against the
+metadata already on disk. It holds the metadata writer lock while assigning
+the verified layout and issuing the first registration write. If the metadata
+is delayed or inconsistent, admission waits for a new capture without reserving
+a message sequence. A retry of an issued journal plan does not
 repeat a successful layout update. Recovery still checks the original private
 conversation and incarnation independently.
+Native custody sessions limit the whole active metadata checkpoint to 256 KiB
+on both write and restart. Oversized updates leave the previous checkpoint
+in place. Ordinary sessions retain their 64 MiB limit.
 If the layout lacks a still-current registered native recipient, recovery stops
 before replacing the private session metadata. A corrected layout can then
 recover the original mail without resending it.

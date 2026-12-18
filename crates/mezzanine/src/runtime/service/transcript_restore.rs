@@ -349,7 +349,7 @@ impl RuntimeSessionService {
                     metadata.approval_policy.as_deref(),
                 )?;
             let target_project_scope =
-                self.runtime_project_scope_from_persisted_root(metadata.project_root.as_deref())?;
+                Self::runtime_project_scope_from_persisted_root(metadata.project_root.as_deref())?;
             let prompt_history = match store.structured_prompt_history(&conversation_id) {
                 Ok(history) => history,
                 Err(error)
@@ -1490,7 +1490,7 @@ impl RuntimeSessionService {
         let project_scope = metadata
             .as_ref()
             .map(|metadata| {
-                self.runtime_project_scope_from_persisted_root(metadata.project_root.as_deref())
+                Self::runtime_project_scope_from_persisted_root(metadata.project_root.as_deref())
             })
             .transpose()?
             .flatten();

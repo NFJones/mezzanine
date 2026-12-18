@@ -31,6 +31,10 @@ use crate::error::{Result, TranscriptStoreError, TranscriptStoreErrorKind};
 
 const DIRECTORY: &str = ".active-agent-session-metadata-v1";
 const VERSION: u64 = 1;
+// Same row framing, but a durable writer ceiling. A reader that does not
+// understand this policy must refuse replacement rather than drop the bound.
+const NATIVE_VERSION: u64 = 2;
+const NATIVE_MAX_BYTES: u64 = 256 * 1024;
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 const LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
@@ -220,8 +224,17 @@ pub struct NativeMetadataOrigin {
     session: String,
     digest: [u8; 32],
     bytes: usize,
+    native_writer: bool,
     native_bindings: Vec<(String, String, [u8; 16])>,
 }
+
+/// Keeps cooperating metadata writers out through the first registration write.
+/// Do not acquire conversation locks or re-enter the metadata store while held.
+#[must_use]
+pub struct NativeRegistrationGuard {
+    _lock: File,
+}
+
 impl NativeMetadataOrigin {
     /// Checkpoint owner, validated at capture against every decoded row.
     pub fn session_id(&self) -> &str {
@@ -246,6 +259,20 @@ impl NativeMetadataOrigin {
         let _lock = self.store.lock_agent_session_metadata(&self.session)?;
         self.revalidate_locked(&self.store, &self.session)
     }
+
+    /// Registration requires a source already subject to the restart ceiling.
+    /// Unpromoted originals are readable only for startup qualification here.
+    pub fn lock_for_registration(&self) -> Result<NativeRegistrationGuard> {
+        if !self.native_writer {
+            return Err(TranscriptStoreError::conflict(
+                "native metadata writer policy not established",
+            ));
+        }
+        let lock = self.store.lock_agent_session_metadata(&self.session)?;
+        self.revalidate_locked(&self.store, &self.session)?;
+        Ok(NativeRegistrationGuard { _lock: lock })
+    }
+
     /// Rechecks under the compound writer's already-owned session lock.
     pub(super) fn revalidate_locked(&self, store: &AgentTranscriptStore, id: &str) -> Result<()> {
         if store.root != self.store.root || id != self.session {
@@ -258,7 +285,7 @@ impl NativeMetadataOrigin {
                 .store
                 .agent_session_metadata_checkpoint_file(&self.session),
             false,
-            256 * 1024,
+            NATIVE_MAX_BYTES,
         )?
         .ok_or_else(|| {
             TranscriptStoreError::invalid_state("native metadata original is missing")
@@ -278,7 +305,7 @@ impl AgentTranscriptStore {
     /// fresh setup; only an absent/empty source can initialize under this lock.
     pub fn initialize_native_session_metadata(&self, id: &str) -> Result<()> {
         let _lock = self.lock_agent_session_metadata(id)?;
-        let checkpoint =
+        let mut checkpoint =
             match read_checkpoint(&self.agent_session_metadata_checkpoint_file(id), id)? {
                 Some(checkpoint) => checkpoint,
                 None => self.legacy_checkpoint(id)?,
@@ -294,6 +321,7 @@ impl AgentTranscriptStore {
                 "fresh native custody cannot replace active private bindings",
             ));
         }
+        checkpoint.version = NATIVE_VERSION;
         self.publish_active_metadata(id, &checkpoint)
             .map_err(PublicationFailure::into_error)?;
         Ok(())
@@ -308,7 +336,7 @@ impl AgentTranscriptStore {
         validate_session_id(id)?;
         let _lock = self.lock_agent_session_metadata(id)?;
         let path = self.agent_session_metadata_checkpoint_file(id);
-        let bytes = read_snapshot_bounded(&path, false, 256 * 1024)?.ok_or_else(|| {
+        let bytes = read_snapshot_bounded(&path, false, NATIVE_MAX_BYTES)?.ok_or_else(|| {
             TranscriptStoreError::invalid_state("native metadata original is missing")
         })?;
         let checkpoint: Checkpoint = serde_json::from_slice(&bytes).map_err(|_| {
@@ -333,6 +361,7 @@ impl AgentTranscriptStore {
                 session: id.to_string(),
                 digest: Sha256::digest(&bytes).into(),
                 bytes: bytes.len(),
+                native_writer: checkpoint.version == NATIVE_VERSION,
                 native_bindings,
             },
             records,
@@ -368,7 +397,7 @@ fn checkpoint_records(
     checkpoint: &Checkpoint,
     id: &str,
 ) -> Result<Vec<AgentSessionMetadata>> {
-    if checkpoint.version != VERSION {
+    if !matches!(checkpoint.version, VERSION | NATIVE_VERSION) {
         return Err(TranscriptStoreError::invalid_args(format!(
             "active metadata {}: unsupported checkpoint version={}",
             path.display(),
@@ -656,7 +685,12 @@ impl AgentTranscriptStore {
             let bytes = serde_json::to_vec(checkpoint).map_err(|_| {
                 TranscriptStoreError::invalid_state("active metadata checkpoint encoding failed")
             })?;
-            if bytes.len() as u64 > MAX_BYTES {
+            let limit = if checkpoint.version == NATIVE_VERSION {
+                NATIVE_MAX_BYTES
+            } else {
+                MAX_BYTES
+            };
+            if bytes.len() as u64 > limit {
                 return Err(TranscriptStoreError::invalid_args(
                     "active metadata checkpoint exceeds its finite size bound",
                 ));
@@ -772,7 +806,7 @@ impl AgentTranscriptStore {
             .map(|id| self.acquire_conversation_lock(id))
             .collect::<Result<Vec<_>>>()?;
         let _lock = self.lock_agent_session_metadata(id)?;
-        self.save_agent_session_metadata_locked(id, records)
+        self.save_agent_session_metadata_locked(id, records, false)
             .map_err(PublicationFailure::into_error)
     }
 
@@ -781,6 +815,7 @@ impl AgentTranscriptStore {
         &self,
         id: &str,
         records: &[AgentSessionMetadata],
+        native_startup: bool,
     ) -> std::result::Result<usize, PublicationFailure> {
         let result = (|| -> Result<Checkpoint> {
             validate_session_id(id)?;
@@ -825,7 +860,13 @@ impl AgentTranscriptStore {
                 }
             }
             Ok(Checkpoint {
-                version: VERSION,
+                // Only checked startup can promote an existing v1 source.
+                // Ordinary saves preserve the policy, even for empty rows.
+                version: if native_startup {
+                    NATIVE_VERSION
+                } else {
+                    previous.version
+                },
                 mezzanine_session_id: id.to_string(),
                 rows: records
                     .iter()
