@@ -1561,6 +1561,7 @@ impl AsyncRuntimeSessionActor {
         match request {
             AsyncRuntimeRequest::HandleMessageInput {
                 input,
+                admission,
                 max_content_length,
                 connection,
                 now_ms,
@@ -1575,6 +1576,7 @@ impl AsyncRuntimeSessionActor {
                     owner,
                     reply,
                 );
+                drop(admission);
                 false
             }
             AsyncRuntimeRequest::RetireMessageConnection { agent_id, reply } => {

@@ -12,10 +12,18 @@ use super::{
     MessageConnection, MezError, ProtocolFrameCodec, Result, RuntimeLifecycleState, StreamExt,
     UnixListener, UnixStream, encode_frame,
 };
-use crate::protocol::message::{decode_mmp_frame, encode_mmp_body};
+use crate::protocol::message::encode_mmp_body;
 use mez_agent::messaging::{
-    MessageError, mmp_acknowledgement_request_sequence, mmp_storage_error_response,
+    MMP_CONTENT_TYPE, MessageError, mmp_acknowledgement_request_sequence,
+    mmp_storage_error_response,
 };
+use std::sync::Arc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+/// Reserve a full logical body per socket, including idle and partial reads.
+/// The codec also bounds headers independently. This is not an RSS estimate.
+const LISTENER_BODY_BYTES: usize = 64 * 1024 * 1024;
+const LISTENER_SLOTS: usize = 128;
 
 /// Socket-local raw hello ownership published before the actor reply.
 struct RawMessageConnectionLease {
@@ -211,12 +219,14 @@ async fn flush_async_message_fanout_for_connection(
 /// and bounds frame size. No framing error crosses the actor boundary.
 fn validated_message_frame(
     frame: crate::protocol::framing::ProtocolFrame,
-    max_content_length: usize,
 ) -> std::result::Result<(Vec<u8>, String), MessageConnectionFailure> {
-    let input = encode_frame(&frame);
-    let (body, _) = decode_mmp_frame(&input, max_content_length)
-        .map_err(|error| MessageConnectionFailure::peer("framing", error))?;
-    Ok((input, body))
+    if frame.content_type != MMP_CONTENT_TYPE {
+        return Err(MessageConnectionFailure::peer(
+            "framing",
+            MezError::invalid_args("unexpected MMP frame content type"),
+        ));
+    }
+    Ok((encode_frame(&frame), frame.body))
 }
 
 /// Serves stateful input and idle delivery until EOF or lifecycle stop. Peer
@@ -228,6 +238,7 @@ async fn run_message_connection_loop<F>(
         &mut MessageConnection,
         Option<&tokio::sync::watch::Sender<Option<mez_core::ids::AgentId>>>,
     ),
+    admission: Option<&Arc<OwnedSemaphorePermit>>,
     config: AsyncRuntimeMessageConnectionConfig,
     mut now_ms: impl FnMut(u64) -> u64,
     mut should_stop: F,
@@ -281,7 +292,7 @@ where
                     return Ok(served);
                 };
                 let frame = frame.map_err(|error| MessageConnectionFailure::peer("framing/read", error))?;
-                let (input, body) = validated_message_frame(frame, config.max_content_length)?;
+                let (input, body) = validated_message_frame(frame)?;
                 let negotiating = owner.is_some() && connection.agent_id.is_none()
                     && crate::host::async_runtime::actor::delivery_lease::negotiating(&body);
                 if negotiating {
@@ -302,8 +313,10 @@ where
                     continue;
                 }
                 let now = now_ms(served);
-                let request = handle.handle_message_input_with_owner(input, config.max_content_length, connection.clone(), now, owner.cloned());
-                let result = if leased && matches!(mmp_acknowledgement_request_sequence(&body), Ok(Some(_))) {
+                let leased_ack = leased && matches!(mmp_acknowledgement_request_sequence(&body), Ok(Some(_)));
+                drop(body);
+                let request = handle.dispatch_message_frame(input, config.max_content_length, connection.clone(), now, owner.cloned(), admission.cloned());
+                let result = if leased_ack {
                     // Leased ACKs are stop-and-wait. Do not hold the socket slot
                     // or keep routing to a closed transport during storage I/O.
                     // Cancellation drops only the observer, not an issued write.
@@ -368,6 +381,7 @@ where
         stream,
         handle,
         (connection, None),
+        None,
         config,
         now_ms,
         should_stop,
@@ -441,6 +455,13 @@ where
             "async message listener max connections must be greater than zero",
         ));
     }
+    let slots = LISTENER_BODY_BYTES
+        .checked_div(config.max_content_length)
+        .filter(|slots| *slots > 0)
+        .ok_or_else(|| MezError::invalid_args("MMP frame limit must fit the listener body budget"))?
+        .min(LISTENER_SLOTS);
+    let admission = Arc::new(Semaphore::new(slots));
+    let max_connections = max_connections.min(slots as u64);
     let mut accepted = 0u64;
     let mut peer_failures = 0u64;
     let mut tasks = JoinSet::new();
@@ -453,8 +474,13 @@ where
         if should_stop(accepted, state) {
             break;
         }
-        let (mut stream, _addr) = tokio::select! {
-            accepted = listener.accept(), if (tasks.len() as u64) < max_connections => accepted?,
+        let (mut stream, permit) = tokio::select! {
+            accepted = async {
+                let permit = admission.clone().acquire_owned().await
+                    .map_err(|_| MezError::invalid_state("MMP listener admission closed"))?;
+                let (stream, _) = listener.accept().await?;
+                Ok::<_, MezError>((stream, Arc::new(permit)))
+            }, if (tasks.len() as u64) < max_connections => accepted?,
             changed = lifecycle.changed() => {
                 if changed.is_err() {
                     return Err(MezError::invalid_state("async message actor lifecycle unavailable"));
@@ -482,6 +508,7 @@ where
                 &mut stream,
                 &connection_handle,
                 (&mut connection, Some(&owner)),
+                Some(&permit),
                 config,
                 |_| {
                     base_now_ms.saturating_add(

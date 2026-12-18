@@ -712,6 +712,8 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
     /// Callers use this variant to describe one explicit state or command path
     /// without relying on stringly typed status values.
     HandleMessageInput {
+        /// Shared with the socket until this frame is consumed or discarded.
+        admission: Option<std::sync::Arc<tokio::sync::OwnedSemaphorePermit>>,
         /// Stores the input value for this data structure.
         ///
         /// The field is part of structured state exchanged across this module

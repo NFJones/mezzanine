@@ -298,6 +298,66 @@ async fn async_message_listener_reuses_capacity_after_disconnect() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// A partial frame owns the listener's last body reservation before decoding.
+/// The pending peer needs neither a new connection nor another hello after EOF.
+#[tokio::test(flavor = "current_thread")]
+async fn async_message_listener_bounds_partial_frames_before_actor_admission() {
+    use crate::protocol::message::{decode_mmp_frame, encode_mmp_body};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let path = std::env::temp_dir().join(format!("mez-mmp-budget-{}.sock", rand::random::<u64>()));
+    let listener = UnixListener::bind(&path).unwrap();
+    let (handle, actor) = AsyncRuntimeActorFixture::from_service(test_service())
+        .build()
+        .unwrap();
+    let mut partial = UnixStream::connect(&path).await.unwrap();
+    partial
+        .write_all(b"Content-Length: 1024\r\n")
+        .await
+        .unwrap();
+    let mut queued = UnixStream::connect(&path).await.unwrap();
+    queued
+        .write_all(&encode_mmp_body(
+            r#"{"protocol":"mmp/1","type":"hello","role":"queued"}"#,
+        ))
+        .await
+        .unwrap();
+    let clients = async {
+        let mut bytes = [0; 4096];
+        let early = tokio::time::timeout(Duration::from_millis(100), queued.read(&mut bytes)).await;
+        let blocked = early.is_err();
+        drop(partial);
+        let count = match early {
+            Ok(result) => result.unwrap(),
+            Err(_) => tokio::time::timeout(Duration::from_secs(3), queued.read(&mut bytes))
+                .await
+                .unwrap()
+                .unwrap(),
+        };
+        drop(queued);
+        let (body, _) = decode_mmp_frame(&bytes[..count], 4096).unwrap();
+        assert!(body.contains(r#""type":"welcome""#));
+        blocked
+    };
+    let server = async {
+        let served = serve_async_runtime_message_listener_concurrent(
+            &listener,
+            &handle,
+            AsyncRuntimeMessageConnectionConfig::new(64 * 1024 * 1024, 1).unwrap(),
+            0,
+            u64::MAX,
+            |count, _| count == 2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(served, 2);
+        handle.shutdown().await.unwrap();
+    };
+    let (blocked, (), _) = tokio::join!(clients, server, actor.run());
+    std::fs::remove_file(path).unwrap();
+    assert!(blocked, "a second frame bypassed the shared body budget");
+}
+
 /// Malformed peers must be reaped without killing the listener or actor. A
 /// one-slot listener must accept a replacement that completes hello and
 /// heartbeat, while the original native pane process remains alive. Testing

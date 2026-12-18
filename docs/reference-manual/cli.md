@@ -1324,7 +1324,7 @@ authorization. Iroh targets are unsupported by this helper.
 | `--no-aux-sockets` | Do not bind the default message and event sockets. |
 | `--attach-primary` | Attach the invoking interactive terminal as the primary client. |
 | `--max-control-connections N` | Limit concurrent control connections. |
-| `--max-message-connections N` | Limit concurrent message connections. |
+| `--max-message-connections N` | Lower the concurrent message connection ceiling (64 at the default 1 MiB frame limit). |
 | `--max-event-connections N` | Limit concurrent event connections. |
 | `--max-event-batches-per-connection N` | Limit event batches served on one event connection. |
 

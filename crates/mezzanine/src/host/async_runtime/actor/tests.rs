@@ -63,6 +63,49 @@ async fn raw_message_state_preserves_shared_delivery_broadcast() {
     assert!(actor.message_state.raw_identities.is_empty());
 }
 
+/// A dropped socket observer must not free its admission while the actual
+/// frame is still queued. Dispatch or discarding the queue releases it.
+#[tokio::test(flavor = "current_thread")]
+async fn raw_message_admission_outlives_cancelled_observer() {
+    for dispatch in [false, true] {
+        let service = crate::test_support::runtime::RuntimeServiceFixture::new().build();
+        let (handle, actor) = super::AsyncRuntimeSessionActor::new(
+            service,
+            super::AsyncRuntimeActorConfig::default(),
+        )
+        .unwrap();
+        let budget = Arc::new(Semaphore::new(1));
+        let permit = Arc::new(budget.clone().try_acquire_owned().unwrap());
+        let (owner, _identity) = tokio::sync::watch::channel(None);
+        let mut observer = Box::pin(handle.dispatch_message_frame(
+            crate::protocol::message::encode_mmp_body(
+                r#"{"protocol":"mmp/1","type":"hello","role":"queued"}"#,
+            ),
+            4096,
+            Default::default(),
+            10,
+            Some(owner),
+            Some(permit),
+        ));
+        assert!(futures_util::poll!(observer.as_mut()).is_pending());
+        drop(observer);
+        assert_eq!(budget.available_permits(), 0);
+        if dispatch {
+            let runner = tokio::spawn(actor.run());
+            let released = tokio::time::timeout(Duration::from_secs(3), budget.acquire())
+                .await
+                .unwrap()
+                .unwrap();
+            drop(released);
+            handle.shutdown().await.unwrap();
+            runner.await.unwrap();
+        } else {
+            drop(actor);
+        }
+        assert_eq!(budget.available_permits(), 1);
+    }
+}
+
 /// Saturated actor ingress must not lose a disconnect when event completion
 /// cancels control already awaiting cleanup, or an outer timeout cancels it.
 /// Retirement is exact-client and duplicate teardown leaves a sibling intact.
@@ -198,6 +241,7 @@ async fn raw_message_lost_reply_preserves_independent_identity() {
     let (reply, response) = oneshot::channel();
     drop(response);
     let _ = actor.dispatch_message_request(AsyncRuntimeRequest::HandleMessageInput {
+        admission: None,
         input: crate::protocol::message::encode_mmp_body(
             r#"{"protocol":"mmp/1","type":"hello","role":"lost-reply"}"#,
         ),
@@ -259,6 +303,7 @@ async fn raw_message_failed_audit_cleans_committed_hello() {
     let (owner, identity) = tokio::sync::watch::channel(None);
     let (reply, response) = oneshot::channel();
     let _ = actor.dispatch_message_request(AsyncRuntimeRequest::HandleMessageInput {
+        admission: None,
         input: crate::protocol::message::encode_mmp_body(
             r#"{"protocol":"mmp/1","type":"hello","role":"audit-rejected"}"#,
         ),
@@ -311,6 +356,7 @@ async fn raw_message_shutdown_reports_integrity_and_cleans_other_leases() {
         let (owner, identity) = tokio::sync::watch::channel(None);
         let (reply, response) = oneshot::channel();
         let _ = actor.dispatch_message_request(AsyncRuntimeRequest::HandleMessageInput {
+            admission: None,
             input: crate::protocol::message::encode_mmp_body(&format!(
                 r#"{{"protocol":"mmp/1","type":"hello","role":"{role}"}}"#
             )),

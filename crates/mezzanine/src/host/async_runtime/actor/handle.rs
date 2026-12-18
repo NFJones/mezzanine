@@ -613,9 +613,8 @@ impl AsyncRuntimeSessionHandle {
             .await
     }
 
-    /// Dispatches once while publishing the raw hello identity to the socket's
-    /// private lease before replying. This closes cancellation between actor
-    /// registration and reply consumption without replaying protocol effects.
+    /// Direct actor fixtures have no socket decoder or listener reservation.
+    #[cfg(test)]
     pub(in crate::host::async_runtime) async fn handle_message_input_with_owner(
         &self,
         input: Vec<u8>,
@@ -624,8 +623,24 @@ impl AsyncRuntimeSessionHandle {
         now_ms: u64,
         owner: Option<watch::Sender<Option<AgentId>>>,
     ) -> Result<AsyncMessageInputResult> {
+        self.dispatch_message_frame(input, max_content_length, connection, now_ms, owner, None)
+            .await
+    }
+
+    /// Keep the socket reservation on the actual queued frame, even if its
+    /// observer disconnects before the actor consumes the input.
+    pub(in crate::host::async_runtime) async fn dispatch_message_frame(
+        &self,
+        input: Vec<u8>,
+        max_content_length: usize,
+        connection: MessageConnection,
+        now_ms: u64,
+        owner: Option<watch::Sender<Option<AgentId>>>,
+        admission: Option<std::sync::Arc<tokio::sync::OwnedSemaphorePermit>>,
+    ) -> Result<AsyncMessageInputResult> {
         self.request(|reply| AsyncRuntimeRequest::HandleMessageInput {
             input,
+            admission,
             max_content_length,
             connection,
             now_ms,

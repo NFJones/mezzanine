@@ -1172,6 +1172,14 @@ other panes and agents are unaffected. Framing is not resynchronized and no
 request or delivery write is replayed. Body-level protocol rejection still uses
 the error response above when a valid frame can be decoded.
 
+The listener reserves one maximum-size body per socket before reading. It
+allows at most 128 sockets and 64 MiB of logical body reservations (64 sockets
+at the default 1 MiB frame limit). A smaller connection limit also applies.
+Idle sockets and partial frames count. A disconnected socket's queued frame
+keeps its reservation until the actor consumes or discards it. New connections
+wait for capacity; connecting or writing a frame does not imply acceptance.
+This is a limit on admission, not a measurement of process memory.
+
 Raw `hello` allocates a fresh observational identity, not a binding to an
 existing pane identity. Repeating `hello` retires the previous raw identity;
 connection exit/cancellation retires its latest identity and subscription.

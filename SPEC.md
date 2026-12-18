@@ -18634,6 +18634,15 @@ An explicit target MUST NOT fall through to another assignment; untargeted
 selection MAY try each remaining recoverable candidate once. Private checkpoints
 MUST NOT participate in portable resume-latest selection.
 
+Before accepting a raw MMP socket the concurrent listener MUST reserve one
+slot and the configured maximum body length. Each listener admits at most
+128 slots and 64 MiB of logical body reservations, subject to any smaller
+configured connection ceiling. A zero or oversized body limit MUST fail
+before accepting connections. An idle or partial reader retains its slot.
+A queued frame MUST retain the reservation even if the socket observer exits,
+until synchronous actor dispatch consumes it or the request is discarded.
+These reservations confer no message acceptance or delivery acknowledgement.
+
 Internally registered raw transport storage dispatch MUST parse and authenticate
 send/task-status/task-result and explicit ACK requests without allocating an
 occurrence or mutating cursors. It MUST select available root capacity before
