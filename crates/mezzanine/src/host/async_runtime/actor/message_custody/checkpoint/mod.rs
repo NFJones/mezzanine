@@ -43,6 +43,62 @@ impl Checkpoint {
     }
 }
 impl AsyncRuntimeSessionActor {
+    /// The assigned supervisor publishes discovery only after the initial
+    /// checkpoint is durable, before handing the actor to its run loop.
+    pub(in crate::host) fn publish_host_registry(
+        &mut self,
+        registry: crate::storage::registry::SessionRegistry,
+    ) -> Result<crate::storage::registry::SessionRecord> {
+        self.service.set_session_registry(registry);
+        let update = self.service.registry_update_plan();
+        let crate::runtime::RuntimeRegistryUpdatePlan::Upsert(record) = &update else {
+            return Err(MezError::invalid_state(
+                "local session ended before publication",
+            ));
+        };
+        self.service.persist_registry_update_plan(&update)?;
+        Ok(record.clone())
+    }
+
+    /// Before the supervisor launches any service, the new actor has exclusive
+    /// use of the initial root. Capture exactly the same state as a live checkpoint.
+    pub(in crate::host) async fn initial_host_checkpoint(
+        &mut self,
+        snapshots: SnapshotRepository,
+        snapshot_id: String,
+    ) -> Result<SnapshotState> {
+        self.service.refresh_native_message_bindings()?;
+        let root = self
+            .message_custody
+            .as_ref()
+            .ok_or_else(|| {
+                MezError::invalid_state("initial MMP checkpoint requires registered custody")
+            })?
+            .root
+            .clone();
+        let (session, build) = self.service.host_checkpoint_capture();
+        root.start_checkpoint(self.service.message_service())?;
+        if root.observe().await? != CustodyWorkerStatus::SnapshotAwaitingAdoption {
+            return Err(root
+                .failure()?
+                .unwrap_or_else(|| MezError::invalid_state("initial MMP checkpoint unavailable")));
+        }
+        let (state, lease) = root.adopt_checkpoint()?;
+        let (reply, response) = oneshot::channel();
+        persist(
+            snapshots,
+            snapshot_id,
+            Some(format!("local checkpoint {}", session.id)),
+            session,
+            build(state),
+            reply,
+            Some(lease),
+        );
+        response
+            .await
+            .map_err(|_| MezError::invalid_state("initial checkpoint worker did not return"))?
+    }
+
     /// Captures one coherent point and either writes resident state or secures
     /// the custody root before installing the original cold continuation.
     pub(in crate::host::async_runtime::actor) fn create_host_checkpoint(
@@ -68,9 +124,15 @@ impl AsyncRuntimeSessionActor {
             let owner = self.message_custody.as_mut().ok_or_else(|| {
                 MezError::invalid_state("MMP checkpoint original root unavailable")
             })?;
-            if owner.pending.is_some() || owner.shutdown.is_some() || owner.failure.is_some() {
+            if owner.shutdown.is_some() || owner.failure.is_some() {
                 return Err(MezError::conflict(
                     "MMP checkpoint custody lane busy or unavailable",
+                ));
+            }
+            if owner.pending.is_some() {
+                return Err(MezError::new(
+                    crate::error::MezErrorKind::RateLimited,
+                    "MMP checkpoint not issued: custody lane busy",
                 ));
             }
             let (session, build) = self.service.host_checkpoint_capture();

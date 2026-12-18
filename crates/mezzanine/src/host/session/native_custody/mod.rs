@@ -40,7 +40,7 @@ impl Prepared {
 
 /// Derives a private session namespace from trusted configuration, never a path
 /// carried by a message or saved native tuple. Hashing bounds arbitrary ID text.
-pub(super) fn root_path(config: &Path, session: &str) -> PathBuf {
+pub(in crate::host) fn root_path(config: &Path, session: &str) -> PathBuf {
     let mut hash = Sha256::new();
     hash.update(b"mez-message-custody-session-v1\0");
     hash.update(session.as_bytes());

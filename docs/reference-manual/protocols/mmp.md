@@ -1338,6 +1338,12 @@ destruction. Ordinary product construction still uses the in-memory path; the
 internal root is not enabled there until native/raw/bridge acceptance, restore,
 supervision and full storage quotas/control journals are integrated.
 
+The offline hosted-local tests use a private checkpoint before first discovery
+and reopen the original store on restart. A failed discovery write leaves an
+existing checkpoint available for retry. These checkpoints are not portable
+layouts. Neither importing a snapshot nor starting a new session enables this
+mode, and restoring message state does not resume a task or provider call.
+
 The internal raw storage adapter now parses authenticated send/task messages and
 explicit ACKs separately from acceptance. It selects idle root capacity before
 reserving a sequence, then retains only original connection/lease/reply metadata

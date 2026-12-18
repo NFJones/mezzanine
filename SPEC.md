@@ -18626,6 +18626,14 @@ destruction. Normal product construction remains without this internal root;
 all-producer acceptance, native dedup/restore, supervisory abort retention and full
 quota/control integration remain required before enabling durable product mode.
 
+Hosted-local discovery MUST follow activation of the exact assignment generation.
+In offline original-store qualification, the first activation MUST reference a
+committed private checkpoint. Recovery MUST validate the original session and
+store before serving. An unavailable original MUST NOT become an empty session.
+An explicit target MUST NOT fall through to another assignment; untargeted
+selection MAY try each remaining recoverable candidate once. Private checkpoints
+MUST NOT participate in portable resume-latest selection.
+
 Internally registered raw transport storage dispatch MUST parse and authenticate
 send/task-status/task-result and explicit ACK requests without allocating an
 occurrence or mutating cursors. It MUST select available root capacity before

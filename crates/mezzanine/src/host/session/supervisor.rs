@@ -27,6 +27,10 @@ use tokio::sync::{Notify, watch};
 use super::{SessionFactory, SessionFactoryRequest, SessionRuntimeHandle};
 use crate::error::{MezError, MezErrorKind, Result, TeardownErrors};
 use crate::runtime::{RuntimeLifecycleState, RuntimePowerInhibitionStatus};
+use crate::storage::local_assignment::{
+    LocalAssignmentCheckpoint, LocalSessionAssignment, LocalSessionAssignmentRepository,
+    LocalSessionAssignmentState,
+};
 
 const DEFAULT_TERMINAL_HISTORY_LIMIT: usize = 64;
 
@@ -84,6 +88,8 @@ impl std::fmt::Debug for RuntimeCompletionHandler {
 #[derive(Debug, Clone)]
 pub(crate) struct SessionSupervisor {
     inner: Arc<SessionSupervisorInner>,
+    #[cfg(test)]
+    qualify_local_custody: bool,
 }
 
 #[derive(Debug)]
@@ -155,6 +161,12 @@ enum SupervisorEntryState {
     },
     Starting {
         cancelled: bool,
+    },
+    /// Startup won the stop race. No lookup until publication completes;
+    /// a later stop queues the normal typed request on this exact actor.
+    Publishing {
+        handle: SessionRuntimeHandle,
+        cancel: watch::Sender<bool>,
     },
     Running {
         handle: SessionRuntimeHandle,
@@ -260,6 +272,8 @@ impl SessionSupervisor {
         runtime_completion_handler: Option<RuntimeCompletionHandler>,
     ) -> Self {
         Self {
+            #[cfg(test)]
+            qualify_local_custody: false,
             inner: Arc::new(SessionSupervisorInner {
                 entries: Mutex::new(HashMap::new()),
                 terminal: Mutex::new(VecDeque::with_capacity(terminal_history_limit)),
@@ -290,7 +304,69 @@ impl SessionSupervisor {
         &self,
         request: SessionFactoryRequest,
     ) -> Result<SessionRuntimeHandle> {
+        self.start_assigned(request, None)
+            .await
+            .map(|(handle, _)| handle)
+    }
+
+    /// No configuration, snapshot, or client request enables durable mode.
+    /// The trusted fixture exercises the same supervisor with an original root.
+    #[cfg(test)]
+    pub(in crate::host) fn qualify_local_custody_for_tests(&mut self) {
+        self.qualify_local_custody = true;
+    }
+
+    pub(in crate::host) fn local_custody_enabled(&self) -> bool {
+        #[cfg(test)]
+        return self.qualify_local_custody;
+        #[cfg(not(test))]
+        false
+    }
+
+    /// A failed assigned launch must release returned native panes before the
+    /// router retries. Keep the reservation armed during the bounded drain; a
+    /// cancelled drain or missing wait receipt leaves the exact owner retained.
+    async fn settle_failed_assignment(
+        native: &PaneProcessRetirementOwner,
+        error: MezError,
+    ) -> MezError {
+        if native.outstanding() == 0 {
+            return error;
+        }
+        let deadline = tokio::time::Instant::now() + super::NATIVE_PANE_RETIREMENT_TIMEOUT;
+        native.seal();
+        let cleanup = async {
+            let attempt = native.capture_initial_cleanup_attempt(deadline.into_std())?;
+            native.request_shutdown(true);
+            crate::host::async_runtime::drain_native_pane_retirement_for_attempt(
+                native, &attempt, deadline,
+            )
+            .await
+        }
+        .await;
+        match cleanup {
+            Ok(()) => error,
+            Err(cleanup) => MezError::new(
+                error.kind(),
+                format!("{error}; native retirement: {cleanup}"),
+            ),
+        }
+    }
+
+    /// Fence local startup against the durable assignment before discovery.
+    /// Remote leases and independent imports cannot opt into original custody.
+    pub(crate) async fn start_assigned(
+        &self,
+        mut request: SessionFactoryRequest,
+        local: Option<(&LocalSessionAssignmentRepository, &LocalSessionAssignment)>,
+    ) -> Result<(
+        SessionRuntimeHandle,
+        Option<crate::storage::registry::SessionRecord>,
+    )> {
         let session_id = request.session.id.to_string();
+        if local.is_some_and(|(_, assignment)| assignment.session_id != session_id) {
+            return Err(MezError::conflict("hosted assignment identity changed"));
+        }
         let generation = self.inner.next_generation.fetch_add(1, Ordering::Relaxed);
         let native = PaneProcessRetirementOwner::default();
         {
@@ -349,16 +425,89 @@ impl SessionSupervisor {
                 None
             }
         };
-        let runtime = match SessionFactory::create_with_native_owner(
-            request,
-            native.clone(),
-            #[cfg(test)]
-            native_probe,
-        )
-        .await
-        {
+        let durable = self.local_custody_enabled()
+            && match (&request.startup, local) {
+                (super::SessionRuntimeStartup::Initial { .. }, Some((_, a))) => {
+                    a.state == LocalSessionAssignmentState::Pending
+                }
+                (super::SessionRuntimeStartup::RestoredSnapshot { payload, .. }, Some((_, a))) => {
+                    a.state == LocalSessionAssignmentState::Recoverable
+                        && payload
+                            .message_state
+                            .as_ref()
+                            .is_some_and(|state| state.schema_version == 10)
+                }
+                _ => false,
+            };
+        let registry = if local.is_some() && request.sockets.publish_registry {
+            if !request.sockets.publish_control {
+                return Err(MezError::invalid_args(
+                    "local discovery requires a control socket",
+                ));
+            }
+            request.sockets.publish_registry = false;
+            Some(super::registry_for_control_path(
+                &request.sockets.control_path,
+                request.owner_uid,
+            )?)
+        } else {
+            None
+        };
+        let construction = async {
+            let snapshots = crate::storage::snapshot::SnapshotRepository::new(
+                request.config.root.join("host-checkpoints"),
+            );
+            let mut runtime = if durable {
+                SessionFactory::create_with_native_custody(
+                    request,
+                    native.clone(),
+                    #[cfg(test)]
+                    native_probe,
+                )
+                .await?
+            } else {
+                SessionFactory::create_with_native_owner(
+                    request,
+                    native.clone(),
+                    #[cfg(test)]
+                    native_probe,
+                )
+                .await?
+            };
+            let checkpoint = if durable
+                && let Some((_, assignment)) = local
+                && assignment.state == LocalSessionAssignmentState::Pending
+            {
+                let actor = runtime
+                    .actor
+                    .as_mut()
+                    .ok_or_else(|| MezError::invalid_state("initial session actor missing"))?;
+                let id = format!(
+                    "host-mmp-{}-{}-{}",
+                    session_id.trim_start_matches('$'),
+                    assignment.boot_generation,
+                    assignment.assignment_generation
+                );
+                let snapshot = Box::pin(actor.initial_host_checkpoint(snapshots, id)).await?;
+                Some(LocalAssignmentCheckpoint {
+                    session_id: session_id.clone(),
+                    snapshot_id: snapshot.id,
+                    snapshot_version: snapshot.version,
+                    recorded_at_unix_seconds: assignment.updated_at_unix_seconds,
+                })
+            } else {
+                None
+            };
+            Ok::<_, MezError>((runtime, checkpoint))
+        };
+        let (mut runtime, checkpoint) = match construction.boxed().await {
             Ok(runtime) => runtime,
             Err(error) => {
+                let error = if local.is_some() {
+                    Self::settle_failed_assignment(&native, error).await
+                } else {
+                    error
+                };
                 self.inner
                     .finish_start_failure(&session_id, generation, error.to_string())?;
                 reservation.disarm();
@@ -367,49 +516,117 @@ impl SessionSupervisor {
         };
         let handle = runtime.handle();
         let (cancel, mut cancellation) = watch::channel(false);
+        // No await after claiming publication. Stop and seal share this lock,
+        // but neither assignment nor registry I/O runs under it.
+        let publish = || {
+            {
+                let mut entries = self.inner.entries()?;
+                let entry = entries
+                    .get_mut(&session_id)
+                    .filter(|entry| {
+                        entry.generation == generation
+                            && matches!(
+                                entry.state,
+                                SupervisorEntryState::Starting { cancelled: false }
+                            )
+                    })
+                    .ok_or_else(|| MezError::invalid_state("session startup was cancelled"))?;
+                entry.state = SupervisorEntryState::Publishing {
+                    handle: handle.clone(),
+                    cancel: cancel.clone(),
+                };
+            }
+            let Some((repository, assignment)) = local else {
+                return Ok(None);
+            };
+            let registry = registry
+                .ok_or_else(|| MezError::invalid_args("local session requires discovery"))?;
+            let actor = runtime
+                .actor
+                .as_mut()
+                .ok_or_else(|| MezError::invalid_state("local actor missing"))?;
+            let active = if let Some(checkpoint) = checkpoint {
+                repository.activate_with_checkpoint(assignment, checkpoint)?
+            } else {
+                repository.activate(
+                    &session_id,
+                    assignment.boot_generation,
+                    assignment.assignment_generation,
+                    assignment.updated_at_unix_seconds,
+                )?
+            };
+            match actor.publish_host_registry(registry.clone()) {
+                Ok(record) => {
+                    runtime._artifacts.registry = Some((registry, record.socket_path.clone()));
+                    Ok(Some(record))
+                }
+                Err(error) => {
+                    let error = MezError::new(
+                        error.kind(),
+                        format!("local discovery publication failed: {error}"),
+                    );
+                    let rollback = if active.checkpoint.is_some() {
+                        LocalSessionAssignmentRepository::mark_recoverable_after_runtime_exit
+                    } else {
+                        LocalSessionAssignmentRepository::mark_failed
+                    };
+                    rollback(
+                        repository,
+                        &session_id,
+                        active.boot_generation,
+                        active.assignment_generation,
+                        active.updated_at_unix_seconds,
+                        "local discovery publication failed".into(),
+                    )
+                    .map_err(|failure| {
+                        MezError::invalid_state(format!(
+                            "{error}; assignment rollback failed: {failure}"
+                        ))
+                    })?;
+                    Err(error)
+                }
+            }
+        };
+        let published = match publish() {
+            Ok(record) => record,
+            Err(error) => {
+                drop(runtime);
+                let error = if local.is_some() {
+                    Self::settle_failed_assignment(&native, error).await
+                } else {
+                    error
+                };
+                self.inner
+                    .finish_start_failure(&session_id, generation, error.to_string())?;
+                reservation.disarm();
+                return Err(error);
+            }
+        };
         {
             let mut entries = self.inner.entries()?;
-            let Some(entry) = entries.get_mut(&session_id) else {
-                drop(runtime);
-                return Err(MezError::invalid_state(format!(
-                    "session `{session_id}` startup reservation disappeared"
-                )));
-            };
-            if entry.generation != generation {
-                drop(runtime);
-                return Err(MezError::conflict(format!(
-                    "session `{session_id}` startup reservation was superseded"
-                )));
-            }
-            if matches!(
-                entry.state,
-                SupervisorEntryState::Starting { cancelled: true }
-            ) {
-                drop(entries);
-                drop(runtime);
-                self.inner.finish_start_failure(
-                    &session_id,
-                    generation,
-                    "session startup was cancelled".to_string(),
-                )?;
-                reservation.disarm();
-                self.inner.changed.notify_waiters();
-                return Err(MezError::invalid_state(format!(
-                    "session `{session_id}` startup was cancelled"
-                )));
-            }
-            if !matches!(
-                entry.state,
-                SupervisorEntryState::Starting { cancelled: false }
-            ) {
-                drop(runtime);
-                return Err(MezError::conflict(format!(
-                    "session `{session_id}` startup reservation was superseded"
-                )));
-            }
-            entry.state = SupervisorEntryState::Running {
-                handle: handle.clone(),
-                cancel,
+            let entry = entries
+                .get_mut(&session_id)
+                .filter(|entry| {
+                    entry.generation == generation
+                        && matches!(
+                            entry.state,
+                            SupervisorEntryState::Publishing { .. }
+                                | SupervisorEntryState::Stopping { .. }
+                        )
+                })
+                .ok_or_else(|| MezError::conflict("session publication was superseded"))?;
+            entry.state = if *cancel.borrow()
+                || matches!(entry.state, SupervisorEntryState::Stopping { .. })
+            {
+                SupervisorEntryState::Stopping {
+                    handle: handle.clone(),
+                    cancel,
+                }
+            } else {
+                SupervisorEntryState::Running {
+                    handle: handle.clone(),
+                    cancel,
+                }
             };
         }
         reservation.disarm();
@@ -481,7 +698,7 @@ impl SessionSupervisor {
             completion_guard.disarm();
         });
 
-        Ok(handle)
+        Ok((handle, published))
     }
 
     /// Returns the live actor handle for an exactly running session.
@@ -498,9 +715,9 @@ impl SessionSupervisor {
             SupervisorEntryState::CleanupPending { .. } => Err(MezError::invalid_state(format!(
                 "session `{session_id}` has unproven native cleanup"
             ))),
-            SupervisorEntryState::Starting { .. } => Err(MezError::invalid_state(format!(
-                "session `{session_id}` is still starting"
-            ))),
+            SupervisorEntryState::Starting { .. } | SupervisorEntryState::Publishing { .. } => Err(
+                MezError::invalid_state(format!("session `{session_id}` is still starting")),
+            ),
             SupervisorEntryState::Stopping { .. } => Err(MezError::invalid_state(format!(
                 "session `{session_id}` is stopping"
             ))),
@@ -614,7 +831,8 @@ impl SessionSupervisor {
                             native.seal();
                             Action::Startup
                         }
-                        SupervisorEntryState::Running { handle, cancel } => {
+                        SupervisorEntryState::Publishing { handle, cancel }
+                        | SupervisorEntryState::Running { handle, cancel } => {
                             let handle = handle.clone();
                             let cancel = cancel.clone();
                             entry.state = SupervisorEntryState::Stopping {
@@ -843,7 +1061,8 @@ impl SessionSupervisor {
                                     None
                                 }
                                 SupervisorEntryState::CleanupPending { .. } => None,
-                                SupervisorEntryState::Running { handle, cancel }
+                                SupervisorEntryState::Publishing { handle, cancel }
+                                | SupervisorEntryState::Running { handle, cancel }
                                 | SupervisorEntryState::Stopping { handle, cancel } => {
                                     Some((handle.clone(), cancel.clone()))
                                 }
@@ -1076,7 +1295,8 @@ impl SessionSupervisor {
             entry.native.seal();
             match &mut entry.state {
                 SupervisorEntryState::Starting { cancelled } => *cancelled = true,
-                SupervisorEntryState::Running { cancel, .. }
+                SupervisorEntryState::Publishing { cancel, .. }
+                | SupervisorEntryState::Running { cancel, .. }
                 | SupervisorEntryState::Stopping { cancel, .. } => {
                     if cancel_running {
                         let _ = cancel.send(true);
@@ -1353,7 +1573,8 @@ impl SessionSupervisor {
                         SupervisorEntryState::CleanupPending { .. } => {
                             (SessionSupervisorState::Stopping, None)
                         }
-                        SupervisorEntryState::Starting { .. } => {
+                        SupervisorEntryState::Starting { .. }
+                        | SupervisorEntryState::Publishing { .. } => {
                             (SessionSupervisorState::Starting, None)
                         }
                         SupervisorEntryState::Running { handle, .. } => {
@@ -2360,6 +2581,69 @@ mod tests {
             .shutdown_all(true, Duration::from_secs(2))
             .await
             .unwrap();
+    }
+
+    /// Stop while native creation owns the pane, before the first checkpoint.
+    /// No assignment activation or discovery may escape the cancelled generation.
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancelled_hosted_start_does_not_publish_assignment_or_discovery() {
+        let mut supervisor = SessionSupervisor::new(4);
+        supervisor.qualify_local_custody_for_tests();
+        let mut request = native_factory_request("cancel-local");
+        request.sockets.publish_control = true;
+        request.sockets.publish_registry = true;
+        let id = request.session.id.to_string();
+        let root = request.config.root.clone();
+        let registry = super::super::registry_for_control_path(
+            &request.sockets.control_path,
+            request.owner_uid,
+        )
+        .unwrap();
+        let repository = LocalSessionAssignmentRepository::new(root.join("assignments"));
+        let pending = repository
+            .reserve_pending(
+                crate::storage::local_assignment::LocalAssignmentReservationRequest {
+                    session_id: id.clone(),
+                    name: "cancel-local".into(),
+                    default_for_host: true,
+                    now_unix_seconds: 100,
+                },
+            )
+            .unwrap();
+        let (spawned, witness) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        *supervisor.inner.native_startup_probe.lock().unwrap() = Some((
+            id.clone(),
+            1,
+            super::super::NativePaneStartupProbe {
+                spawned,
+                release: released,
+            },
+        ));
+        let starting = supervisor.clone();
+        let assignments = repository.clone();
+        let task = tokio::spawn(async move {
+            starting
+                .start_assigned(request, Some((&assignments, &pending)))
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(10), witness)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(registry.list().unwrap().is_empty());
+        supervisor.seal_native_admission().unwrap();
+        release.send(false).unwrap();
+        let error = task.await.unwrap().unwrap_err();
+        assert!(error.message().contains("cancelled"), "{error}");
+        assert!(registry.list().unwrap().is_empty());
+        let assignment = repository.get(&id).unwrap().unwrap();
+        assert_eq!(assignment.state, LocalSessionAssignmentState::Pending);
+        assert!(assignment.checkpoint.is_none());
+        if supervisor.contains(&id).unwrap() {
+            supervisor.stop(&id, true).await.unwrap();
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// Cancelling the start future after identity reservation must release the

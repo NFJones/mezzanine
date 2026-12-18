@@ -138,6 +138,32 @@ impl LocalSessionAssignmentRepository {
         )
     }
 
+    /// Publish the first durable layout and its active assignment together.
+    /// A late startup must never replace a newer assignment's checkpoint.
+    pub(crate) fn activate_with_checkpoint(
+        &self,
+        pending: &LocalSessionAssignment,
+        checkpoint: LocalAssignmentCheckpoint,
+    ) -> Result<LocalSessionAssignment> {
+        checkpoint.validate(&pending.session_id)?;
+        self.transition(
+            &pending.session_id,
+            pending.boot_generation,
+            pending.assignment_generation,
+            pending.updated_at_unix_seconds,
+            |assignment| {
+                if assignment.state != LocalSessionAssignmentState::Pending
+                    || assignment.checkpoint.is_some()
+                {
+                    return Err(MezError::conflict("local startup reservation changed"));
+                }
+                assignment.checkpoint = Some(checkpoint);
+                assignment.state = LocalSessionAssignmentState::Active;
+                Ok(())
+            },
+        )
+    }
+
     pub(crate) fn update_checkpoint(
         &self,
         session_id: &str,

@@ -450,6 +450,10 @@ impl HostSessionRouter {
     pub(crate) fn reconcile_startup(&self) -> Result<HostReconciliationReport> {
         SnapshotRepository::new(self.config.config_root.join("layouts"))
             .reconcile_publication_temporaries()?;
+        if self.supervisor.local_custody_enabled() {
+            SnapshotRepository::new(self.config.config_root.join("host-checkpoints"))
+                .reconcile_publication_temporaries()?;
+        }
         let now = current_unix_seconds()?;
         self.leases.advance_boot_generation(now)?;
         let _ = self.leases.expire_due(now)?;
@@ -550,12 +554,11 @@ impl HostSessionRouter {
         match self.resolve_local_locked(None, "primary") {
             Ok(record) => Ok(record),
             Err(error) if error.kind() == MezErrorKind::NotFound => {
-                match self.recover_local_locked(None).await {
-                    Ok(record) => Ok(record),
-                    Err(error) if error.kind() == MezErrorKind::NotFound => {
-                        self.create_local_locked(None, context).await
-                    }
-                    Err(error) => Err(error),
+                let candidates = self.recoverable_local_candidates(None)?;
+                if candidates.is_empty() {
+                    self.create_local_locked(None, context).await
+                } else {
+                    self.recover_local_candidates(candidates).await
                 }
             }
             Err(error) => Err(error),
@@ -579,11 +582,12 @@ impl HostSessionRouter {
                     default_for_host: true,
                     now_unix_seconds: now,
                 })?;
-        let runtime = match self
-            .start_local_session(session_id.clone(), name, context, now)
+        match self
+            .start_local_session(&assignment, name, context, now)
             .await
         {
-            Ok(runtime) => runtime,
+            Ok((_, Some(record))) => Ok(record),
+            Ok((_, None)) => Err(MezError::invalid_state("created session was not published")),
             Err(error) => {
                 let _ = self.local_assignments.mark_failed(
                     &assignment.session_id,
@@ -592,27 +596,9 @@ impl HostSessionRouter {
                     follow_up_instant_unix_seconds(assignment.updated_at_unix_seconds),
                     "local session runtime startup failed".to_string(),
                 );
-                return Err(error);
+                Err(error)
             }
-        };
-        // Activation completes the reservation created above, so it reuses that
-        // reservation instant rather than sampling the wall clock again: a
-        // second sample can name an earlier second than the reservation and
-        // would be rejected as a stale assignment update.
-        if let Err(error) = self.local_assignments.activate(
-            &assignment.session_id,
-            assignment.boot_generation,
-            assignment.assignment_generation,
-            now,
-        ) {
-            let _ = self.supervisor.stop(runtime.session_id(), true).await;
-            return Err(error);
         }
-        self.registry
-            .list()?
-            .into_iter()
-            .find(|record| record.session_id == session_id)
-            .ok_or_else(|| MezError::invalid_state("created session was not published"))
     }
 
     #[allow(
@@ -672,11 +658,41 @@ impl HostSessionRouter {
     }
 
     async fn recover_local_locked(&self, target: Option<&str>) -> Result<SessionRecord> {
-        let assignment = self.select_recoverable_local_assignment(target)?;
+        // Freeze the candidate list before recording failures, which advance
+        // timestamps and would otherwise put the same broken default first.
+        // Explicit selection always produces exactly one candidate.
+        let candidates = self.recoverable_local_candidates(target)?;
+        self.recover_local_candidates(candidates).await
+    }
+
+    async fn recover_local_candidates(
+        &self,
+        candidates: Vec<LocalSessionAssignment>,
+    ) -> Result<SessionRecord> {
+        let mut first_error = None;
+        for assignment in candidates {
+            self.require_serving()?;
+            self.ensure_global_session_capacity().await?;
+            match self.recover_local_assignment(assignment).await {
+                Ok(record) => return Ok(record),
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        Err(first_error.unwrap_or_else(|| {
+            MezError::new(
+                MezErrorKind::NotFound,
+                "no recoverable local session is available",
+            )
+        }))
+    }
+
+    async fn recover_local_assignment(
+        &self,
+        assignment: LocalSessionAssignment,
+    ) -> Result<SessionRecord> {
         let recovery = async {
-            self.ensure_global_session_capacity()
-                .await
-                .map_err(|error| (error, RecoveryFailureDisposition::Retryable))?;
             let checkpoint = assignment.checkpoint.as_ref().ok_or_else(|| {
                 (
                     MezError::invalid_state(
@@ -685,7 +701,8 @@ impl HostSessionRouter {
                     RecoveryFailureDisposition::Terminal,
                 )
             })?;
-            let snapshots = SnapshotRepository::new(self.config.config_root.join("layouts"));
+            let snapshots =
+                local_checkpoint_repository(&self.config.config_root, &checkpoint.snapshot_id);
             let manifest = snapshots
                 .inspect_async(&checkpoint.snapshot_id)
                 .await
@@ -698,7 +715,7 @@ impl HostSessionRouter {
                     RecoveryFailureDisposition::Terminal,
                 ));
             }
-            if manifest.state.session_id != assignment.session_id || !manifest.state.restorable {
+            if manifest.state.session_id != assignment.session_id {
                 return Err((
                     MezError::invalid_state(
                         "local session checkpoint is not restorable for its assignment",
@@ -710,15 +727,42 @@ impl HostSessionRouter {
                 .inspect_payload_async(&checkpoint.snapshot_id)
                 .await
                 .map_err(|error| recovery_artifact_failure(error.into()))?;
-            let restored = snapshots
-                .restore_session_from_payload_async(
-                    &checkpoint.snapshot_id,
-                    &payload,
-                    self.config.shell.clone(),
-                )
-                .await
-                .map_err(|error| (error, RecoveryFailureDisposition::Terminal))?;
-            if restored.session.id.to_string() != assignment.session_id {
+            // Schema 10 is not a portable restore. Build only the validated mux
+            // topology here; the assigned factory must reopen the original root
+            // and qualify private native bindings before starting any panes.
+            let session = if payload
+                .message_state
+                .as_ref()
+                .is_some_and(|s| s.schema_version == 10)
+            {
+                if !self.supervisor.local_custody_enabled() {
+                    return Err((
+                        MezError::invalid_state("original MMP custody recovery is not enabled"),
+                        RecoveryFailureDisposition::Retryable,
+                    ));
+                }
+                let input =
+                    mez_snapshot_store::session_restore_input(&payload).map_err(|error| {
+                        (MezError::from(error), RecoveryFailureDisposition::Terminal)
+                    })?;
+                input.validate_topology().map_err(|error| {
+                    (MezError::from(error), RecoveryFailureDisposition::Terminal)
+                })?;
+                Session::from_restore_input(self.config.shell.clone(), input).map_err(|error| {
+                    (MezError::from(error), RecoveryFailureDisposition::Terminal)
+                })?
+            } else {
+                snapshots
+                    .restore_session_from_payload_async(
+                        &checkpoint.snapshot_id,
+                        &payload,
+                        self.config.shell.clone(),
+                    )
+                    .await
+                    .map_err(|error| (error, RecoveryFailureDisposition::Terminal))?
+                    .session
+            };
+            if session.id.to_string() != assignment.session_id {
                 return Err((
                     MezError::invalid_state(
                         "restored local checkpoint produced a different session identity",
@@ -726,50 +770,44 @@ impl HostSessionRouter {
                     RecoveryFailureDisposition::Terminal,
                 ));
             }
-            let runtime = self
-                .start_prepared_session(
-                    restored.session,
+            let (_, published) = self
+                .start_prepared_session_with_layers(
+                    session,
                     assignment.created_at_unix_seconds,
                     SessionRuntimeStartup::RestoredSnapshot {
                         payload: Box::new(payload),
                         restart_command: None,
                     },
+                    self.config.config_layers.clone(),
+                    Some(&assignment),
                 )
                 .await
                 .map_err(|error| (error, RecoveryFailureDisposition::Retryable))?;
-            let record = match self
-                .registry
-                .list()
-                .map_err(|error| (error, RecoveryFailureDisposition::Retryable))?
-                .into_iter()
-                .find(|record| record.session_id == assignment.session_id)
-            {
-                Some(record) => record,
-                None => {
-                    let _ = self.supervisor.stop(runtime.session_id(), true).await;
-                    return Err((
-                        MezError::invalid_state(
-                            "restored local session was not published to live discovery",
-                        ),
-                        RecoveryFailureDisposition::Retryable,
-                    ));
-                }
-            };
-            if let Err(error) = self.local_assignments.activate(
-                &assignment.session_id,
-                assignment.boot_generation,
-                assignment.assignment_generation,
-                follow_up_instant_unix_seconds(assignment.updated_at_unix_seconds),
-            ) {
-                let _ = self.supervisor.stop(runtime.session_id(), true).await;
-                return Err((error, RecoveryFailureDisposition::Retryable));
-            }
-            Ok(record)
+            published.ok_or_else(|| {
+                (
+                    MezError::invalid_state("restored session was not published"),
+                    RecoveryFailureDisposition::Retryable,
+                )
+            })
         }
         .await;
         match recovery {
             Ok(record) => Ok(record),
             Err((error, disposition)) => {
+                // Publication can already have activated and rolled back this
+                // assignment. Never overwrite its diagnostic (or a successor's)
+                // with a second failure against the old generation. The write
+                // below still checks both generations under the repository lock.
+                if !self
+                    .local_assignments
+                    .get(&assignment.session_id)?
+                    .is_some_and(|current| {
+                        current.boot_generation == assignment.boot_generation
+                            && current.assignment_generation == assignment.assignment_generation
+                    })
+                {
+                    return Err(error);
+                }
                 let now = follow_up_instant_unix_seconds(assignment.updated_at_unix_seconds);
                 let persisted = match disposition {
                     RecoveryFailureDisposition::Retryable => {
@@ -797,10 +835,10 @@ impl HostSessionRouter {
         }
     }
 
-    fn select_recoverable_local_assignment(
+    fn recoverable_local_candidates(
         &self,
         target: Option<&str>,
-    ) -> Result<LocalSessionAssignment> {
+    ) -> Result<Vec<LocalSessionAssignment>> {
         let mut assignments = self
             .local_assignments
             .list()?
@@ -823,7 +861,7 @@ impl HostSessionRouter {
                         "recoverable local session target is ambiguous",
                     ));
                 }
-                Ok(assignment)
+                Ok(vec![assignment])
             }
             None => {
                 assignments.sort_by(|left, right| {
@@ -837,12 +875,7 @@ impl HostSessionRouter {
                         })
                         .then_with(|| left.session_id.cmp(&right.session_id))
                 });
-                assignments.into_iter().next().ok_or_else(|| {
-                    MezError::new(
-                        MezErrorKind::NotFound,
-                        "no recoverable local session is available",
-                    )
-                })
+                Ok(assignments)
             }
         }
     }
@@ -1245,21 +1278,47 @@ impl HostSessionRouter {
             ));
         }
         let runtime = self.supervisor.lookup(&assignment.session_id)?;
+        let prefix = if assignment
+            .checkpoint
+            .as_ref()
+            .is_some_and(|checkpoint| checkpoint.snapshot_id.starts_with("host-mmp-"))
+        {
+            "host-mmp"
+        } else {
+            "local-checkpoint"
+        };
         let snapshot_id = format!(
-            "local-checkpoint-{}-{}-{}",
+            "{prefix}-{}-{}-{}",
             assignment.session_id.trim_start_matches('$'),
             assignment.boot_generation,
             assignment.assignment_generation
         );
-        let snapshots = SnapshotRepository::new(self.config.config_root.join("layouts"));
-        let snapshot = runtime
-            .actor()
-            .create_host_checkpoint(
-                snapshots.clone(),
-                snapshot_id,
-                Some(format!("local checkpoint {}", assignment.session_id)),
-            )
-            .await?;
+        let snapshots = local_checkpoint_repository(&self.config.config_root, &snapshot_id);
+        // A recovered root may still be folding recipient retirement. Only a
+        // refusal before issuance permits another capture, never a lost reply.
+        let mut delays = [10, 20, 40, 80, 160, 320].into_iter();
+        let snapshot = loop {
+            match runtime
+                .actor()
+                .create_host_checkpoint(
+                    snapshots.clone(),
+                    snapshot_id.clone(),
+                    Some(format!("local checkpoint {}", assignment.session_id)),
+                )
+                .await
+            {
+                Err(error)
+                    if error.kind() == MezErrorKind::RateLimited
+                        && error.message() == "MMP checkpoint not issued: custody lane busy" =>
+                {
+                    let Some(delay) = delays.next() else {
+                        return Err(error);
+                    };
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                }
+                result => break result?,
+            }
+        };
         let now = follow_up_instant_unix_seconds(assignment.updated_at_unix_seconds);
         let updated = self.local_assignments.update_checkpoint(
             &assignment.session_id,
@@ -1278,7 +1337,10 @@ impl HostSessionRouter {
                 if let Some(prior) = assignment.checkpoint
                     && prior.snapshot_id != snapshot.id
                 {
-                    let _ = snapshots.delete_async(&prior.snapshot_id).await;
+                    let _ =
+                        local_checkpoint_repository(&self.config.config_root, &prior.snapshot_id)
+                            .delete_async(&prior.snapshot_id)
+                            .await;
                 }
                 Ok(updated)
             }
@@ -1707,13 +1769,14 @@ impl HostSessionRouter {
 
     async fn start_local_session(
         &self,
-        session_id: String,
+        assignment: &LocalSessionAssignment,
         name: Option<String>,
         context: LocalSessionLaunchContext,
         created_at_unix_seconds: u64,
-    ) -> Result<SessionRuntimeHandle> {
+    ) -> Result<(SessionRuntimeHandle, Option<SessionRecord>)> {
         validate_session_name(name.as_deref())?;
-        let numeric_id = session_id
+        let numeric_id = assignment
+            .session_id
             .strip_prefix('$')
             .and_then(|value| value.parse::<u64>().ok())
             .ok_or_else(|| MezError::invalid_state("routed session id is invalid"))?;
@@ -1731,6 +1794,7 @@ impl HostSessionRouter {
                 environment: context.environment,
             },
             context.config_layers,
+            Some(assignment),
         )
         .await
     }
@@ -1746,8 +1810,10 @@ impl HostSessionRouter {
             created_at_unix_seconds,
             startup,
             self.config.config_layers.clone(),
+            None,
         )
         .await
+        .map(|(handle, _)| handle)
     }
 
     async fn start_prepared_session_with_layers(
@@ -1756,7 +1822,8 @@ impl HostSessionRouter {
         created_at_unix_seconds: u64,
         startup: SessionRuntimeStartup,
         mut config_layers: Vec<ConfigLayer>,
-    ) -> Result<SessionRuntimeHandle> {
+        assignment: Option<&LocalSessionAssignment>,
+    ) -> Result<(SessionRuntimeHandle, Option<SessionRecord>)> {
         let socket_path = hosted_session_socket_path(&self.config.runtime_root, &session.id)?;
         let event_path =
             auxiliary_socket_path_for_control_socket(&socket_path, AuxiliarySocketKind::Event)?;
@@ -1768,27 +1835,47 @@ impl HostSessionRouter {
             trusted: true,
             text: "[transport.iroh]\nenabled = false\n".to_string(),
         });
-        self.supervisor
-            .start(SessionFactoryRequest {
-                session,
-                owner_uid: self.config.owner_uid,
-                created_at_unix_seconds,
-                config: SessionRuntimeConfig {
-                    layers: config_layers,
-                    root: self.config.config_root.clone(),
-                },
-                sockets: SessionSocketPublication {
-                    control_path: socket_path,
-                    publish_control: true,
-                    message_path: None,
-                    event_path: Some(event_path),
-                    publish_registry: true,
-                },
-                limits: SessionRuntimeLimits::default(),
-                startup,
-            })
-            .await
+        let request = SessionFactoryRequest {
+            session,
+            owner_uid: self.config.owner_uid,
+            created_at_unix_seconds,
+            config: SessionRuntimeConfig {
+                layers: config_layers,
+                root: self.config.config_root.clone(),
+            },
+            sockets: SessionSocketPublication {
+                control_path: socket_path,
+                publish_control: true,
+                message_path: None,
+                event_path: Some(event_path),
+                publish_registry: true,
+            },
+            limits: SessionRuntimeLimits::default(),
+            startup,
+        };
+        match assignment {
+            Some(local) => {
+                self.supervisor
+                    .start_assigned(request, Some((&self.local_assignments, local)))
+                    .await
+            }
+            None => self
+                .supervisor
+                .start(request)
+                .await
+                .map(|handle| (handle, None)),
+        }
     }
+}
+
+/// Host-owned snapshots are not candidates for portable resume-latest.
+/// Continue reading prior assignment references from the original repository.
+fn local_checkpoint_repository(root: &std::path::Path, id: &str) -> SnapshotRepository {
+    SnapshotRepository::new(root.join(if id.starts_with("host-mmp-") {
+        "host-checkpoints"
+    } else {
+        "layouts"
+    }))
 }
 
 fn local_recovery_failure(context: &str, error: &MezError) -> String {
@@ -2443,13 +2530,122 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    fn offline_custody_router(config: HostSessionRouterConfig) -> HostSessionRouter {
+        let mut router = HostSessionRouter::new(config);
+        router.supervisor.qualify_local_custody_for_tests();
+        router
+    }
+
+    /// Fail the actual upsert after the supervisor has taken the generation.
+    /// Recovery must retain the checkpoint and report discovery, not a stale
+    /// write from a second attempt to mark the old generation retryable.
+    #[tokio::test(flavor = "current_thread")]
+    async fn hosted_local_discovery_failure_retains_original_for_retry() {
+        let root = test_root("local-discovery");
+        let config = test_config(&root);
+        let initial = HostSessionRouter::new(config.clone());
+        let created = initial
+            .create_local(None, Size::new(80, 24).unwrap())
+            .await
+            .unwrap();
+        let id = &created.session_id;
+        assert!(!crate::host::session::custody_root_for_tests(&config.config_root, id).exists());
+        let checkpoint = initial
+            .checkpoint_local_assignment(id)
+            .await
+            .unwrap()
+            .checkpoint
+            .unwrap();
+        assert!(checkpoint.snapshot_id.starts_with("local-checkpoint-"));
+        initial
+            .shutdown_all(true, Duration::from_secs(3))
+            .await
+            .unwrap();
+        drop(initial);
+
+        let database = config.runtime_root.join("sessions.sqlite");
+        let saved = root.join("registry-before-fault");
+        let restarted = HostSessionRouter::new(config);
+        restarted.reconcile_startup().unwrap();
+        let original = restarted.local_assignments.get(id).unwrap().unwrap();
+        fs::rename(&database, &saved).unwrap();
+        fs::create_dir(&database).unwrap();
+        let error = restarted
+            .recover_local_assignment(original.clone())
+            .await
+            .unwrap_err();
+        fs::remove_dir(&database).unwrap();
+        fs::rename(&saved, &database).unwrap();
+        let retained = restarted.local_assignments.get(id).unwrap().unwrap();
+        assert_eq!(retained.state, LocalSessionAssignmentState::Recoverable);
+        assert_eq!(
+            retained.assignment_generation,
+            original.assignment_generation + 2
+        );
+        assert_eq!(retained.checkpoint.as_ref(), Some(&checkpoint));
+        assert!(restarted.registry.list().unwrap().is_empty());
+        assert!(!created.socket_path.exists());
+        assert!(!restarted.supervisor.contains(id).unwrap());
+        let recovered = restarted.resolve_local(Some(id), "primary").await.unwrap();
+        restarted
+            .shutdown_all(true, Duration::from_secs(3))
+            .await
+            .unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(recovered.session_id, *id);
+        assert!(error.message().contains("discovery"), "{error}");
+    }
+
+    /// One unavailable original must not repeatedly win default selection.
+    /// Explicit selection must never substitute another session.
+    #[tokio::test(flavor = "current_thread")]
+    async fn hosted_local_broken_default_does_not_mask_healthy_original() {
+        let root = test_root("local-isolation");
+        let config = test_config(&root);
+        let initial = offline_custody_router(config.clone());
+        let size = Size::new(80, 24).unwrap();
+        let healthy = initial
+            .create_local(Some("healthy".into()), size)
+            .await
+            .unwrap();
+        let broken = initial
+            .create_local(Some("broken".into()), size)
+            .await
+            .unwrap();
+        initial
+            .shutdown_all(true, Duration::from_secs(3))
+            .await
+            .unwrap();
+        drop(initial);
+        let absent =
+            crate::host::session::custody_root_for_tests(&config.config_root, &broken.session_id);
+        fs::rename(&absent, root.join("withheld-original")).unwrap();
+        let restarted = offline_custody_router(config);
+        restarted.reconcile_startup().unwrap();
+        assert!(
+            restarted
+                .resolve_local(Some(&broken.session_id), "primary")
+                .await
+                .is_err()
+        );
+        assert!(!absent.exists());
+        assert!(restarted.registry.list().unwrap().is_empty());
+        let recovered = restarted.resolve_local(None, "primary").await;
+        restarted
+            .shutdown_all(true, Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert_eq!(recovered.unwrap().session_id, healthy.session_id);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     /// A checkpointed hosted-local assignment survives host restart as
     /// recoverable metadata and lazily restores the same stable session ID.
     #[tokio::test(flavor = "current_thread")]
     async fn hosted_local_assignment_restores_same_identity_after_restart() {
         let root = test_root("local-restart-recovery");
         let config = test_config(&root);
-        let initial = HostSessionRouter::new(config.clone());
+        let initial = offline_custody_router(config.clone());
         let created = initial
             .create_local(
                 Some("durable-local".to_string()),
@@ -2457,18 +2653,78 @@ mod tests {
             )
             .await
             .unwrap();
-        let checkpointed = initial
-            .checkpoint_local_assignment(&created.session_id)
+        // No periodic checkpoint or unrelated request may be needed to recover
+        // a newly published local assignment's original message store.
+        let assignment = initial
+            .local_assignments
+            .get(&created.session_id)
+            .unwrap()
+            .unwrap();
+        let first = assignment.checkpoint.expect("first hosted checkpoint");
+        assert!(
+            SnapshotRepository::new(config.config_root.join("layouts"))
+                .latest(None)
+                .unwrap()
+                .is_none()
+        );
+        let snapshots = local_checkpoint_repository(&config.config_root, &first.snapshot_id);
+        let payload = snapshots
+            .inspect_payload_async(&first.snapshot_id)
             .await
             .unwrap();
-        assert!(checkpointed.checkpoint.is_some());
+        let first_state = payload.message_state.unwrap();
+        assert_eq!(first_state.schema_version, 10);
+        // Hosted sessions expose no raw socket. Exercise the actor's framed
+        // ingress directly; the new registration must not survive restart.
+        use crate::protocol::message::{decode_mmp_frame, encode_mmp_body};
+        let runtime = initial.supervisor.lookup(&created.session_id).unwrap();
+        let hello = || {
+            runtime.actor().handle_message_input(
+                encode_mmp_body(r#"{"protocol":"mmp/1","type":"hello","role":"host-test"}"#),
+                4096,
+                Default::default(),
+                10,
+            )
+        };
+        let sender = hello().await.unwrap().connection;
+        let target = hello().await.unwrap().connection;
+        let input = encode_mmp_body(
+            &serde_json::json!({
+                "protocol":"mmp/1", "type":"send", "id":"post-checkpoint", "time":"original",
+                "scope":"session", "sender":{"agent_id":sender.agent_id.as_ref().unwrap().as_str()},
+                "recipient":{"agent_id":target.agent_id.as_ref().unwrap().as_str()},
+                "content_type":"text/plain; charset=utf-8", "payload":"after checkpoint",
+                "ttl_ms":null, "correlation_id":null
+            })
+            .to_string(),
+        );
+        let reply = runtime
+            .actor()
+            .handle_message_input(input, 4096, sender, 20)
+            .await
+            .unwrap();
+        let ack: serde_json::Value =
+            serde_json::from_str(&decode_mmp_frame(&reply.output, 4096).unwrap().0).unwrap();
+        assert_eq!(ack["type"], "ack", "{ack}");
+        assert_eq!(ack["queued_recipients"], 1);
+        drop(runtime);
         initial
             .shutdown_all(true, Duration::from_secs(2))
             .await
             .unwrap();
         drop(initial);
 
-        let restarted = HostSessionRouter::new(config);
+        let ordinary = HostSessionRouter::new(config.clone());
+        ordinary.reconcile_startup().unwrap();
+        assert!(
+            ordinary
+                .resolve_local(Some(&created.session_id), "primary")
+                .await
+                .is_err()
+        );
+        assert!(ordinary.registry.list().unwrap().is_empty());
+        drop(ordinary);
+        let restarted = offline_custody_router(config);
         restarted.reconcile_startup().unwrap();
         let recoverable = restarted.list_recoverable_local_assignments().unwrap();
         assert_eq!(recoverable.len(), 1);
@@ -2505,6 +2761,17 @@ mod tests {
         assert_eq!(active.state, LocalSessionAssignmentState::Active);
         assert!(active.updated_at_unix_seconds >= recoverable.updated_at_unix_seconds);
         assert!(restarted.list_leases(None, None, true).unwrap().is_empty());
+        let next = restarted
+            .checkpoint_local_assignment(&restored.session_id)
+            .await
+            .unwrap();
+        let payload = snapshots
+            .inspect_payload_async(&next.checkpoint.unwrap().snapshot_id)
+            .await
+            .unwrap();
+        let recovered_state = payload.message_state.unwrap();
+        assert_eq!(recovered_state.schema_version, 10);
+        assert_eq!(recovered_state.next_sequence, first_state.next_sequence + 1);
 
         restarted
             .shutdown_all(true, Duration::from_secs(2))
@@ -2537,7 +2804,7 @@ mod tests {
             .await
             .unwrap();
         drop(initial);
-        SnapshotRepository::new(config.config_root.join("layouts"))
+        local_checkpoint_repository(&config.config_root, &checkpoint.snapshot_id)
             .delete(&checkpoint.snapshot_id)
             .unwrap();
 

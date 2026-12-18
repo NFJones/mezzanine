@@ -49,6 +49,8 @@ use crate::storage::token_usage::TokenUsageStore;
 use crate::storage::transcript::AgentTranscriptStore;
 
 mod native_custody;
+#[cfg(test)]
+pub(super) use native_custody::root_path as custody_root_for_tests;
 #[allow(
     dead_code,
     reason = "the persistent host consumes the completed supervisor in the next architecture phase"
@@ -197,13 +199,8 @@ impl SessionFactory {
         .await
     }
 
-    /// Explicit trusted fresh/recovered native custody startup. This internal entry
-    /// is not selected by ordinary product construction until all durable gates
-    /// are implemented; generic snapshot startup remains fresh and refuses10.
-    #[allow(
-        dead_code,
-        reason = "durable product activation awaits complete e048f9a8 qualification"
-    )]
+    /// Internal fresh/recovered native custody startup for offline qualification.
+    /// Ordinary construction and generic imports cannot select this path.
     pub(crate) async fn create_with_native_custody(
         request: SessionFactoryRequest,
         native: PaneProcessRetirementOwner,
@@ -249,7 +246,7 @@ impl SessionFactory {
             .publish_registry
             .then(|| registry_for_control_path(&request.sockets.control_path, request.owner_uid))
             .transpose()?;
-        let mut artifacts = SessionRuntimeArtifacts::new(registry.clone(), session_id.clone());
+        let mut artifacts = SessionRuntimeArtifacts::new(session_id.clone());
 
         let early_listeners = if durable_custody {
             None
@@ -394,6 +391,10 @@ impl SessionFactory {
         #[cfg(test)]
         startup_timing.advance("registry-publication");
         let registry_update = service.persist_registry_update();
+        if registry_update.is_ok() {
+            artifacts.registry =
+                registry.map(|registry| (registry, request.sockets.control_path.clone()));
+        }
         #[cfg(test)]
         let registry_update = if injected_registry_failure {
             Err(MezError::invalid_state(
@@ -715,15 +716,15 @@ pub(crate) struct SessionRuntimeCompletion {
 #[derive(Debug)]
 struct SessionRuntimeArtifacts {
     paths: Vec<PathBuf>,
-    registry: Option<SessionRegistry>,
+    registry: Option<(SessionRegistry, PathBuf)>,
     session_id: String,
 }
 
 impl SessionRuntimeArtifacts {
-    fn new(registry: Option<SessionRegistry>, session_id: String) -> Self {
+    fn new(session_id: String) -> Self {
         Self {
             paths: Vec::new(),
-            registry,
+            registry: None,
             session_id,
         }
     }
@@ -738,8 +739,8 @@ impl Drop for SessionRuntimeArtifacts {
         for path in &self.paths {
             let _ = fs::remove_file(path);
         }
-        if let Some(registry) = &self.registry {
-            let _ = registry.remove(&self.session_id);
+        if let Some((registry, socket)) = &self.registry {
+            let _ = registry.remove_for_socket(&self.session_id, socket);
         }
     }
 }

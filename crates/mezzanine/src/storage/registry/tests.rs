@@ -392,9 +392,19 @@ fn remove_deletes_record_by_session_id() {
     registry.upsert(record("$1")).unwrap();
     registry.upsert(record("$2")).unwrap();
 
-    assert!(registry.remove("$1").unwrap());
+    assert!(
+        !registry
+            .remove_for_socket("$1", &root.join("different.sock"))
+            .unwrap()
+    );
+    assert!(
+        registry
+            .remove_for_socket("$1", &record("$1").socket_path)
+            .unwrap()
+    );
     assert_eq!(registry.list().unwrap(), vec![record("$2")]);
     assert!(!registry.remove("$missing").unwrap());
+    assert!(registry.remove("$2").unwrap());
 
     let _ = fs::remove_dir_all(root);
 }

@@ -178,7 +178,19 @@ impl SessionRegistry {
     /// the owning module so callers receive typed results instead of relying
     /// on duplicated control-flow logic.
     pub fn remove(&self, session_id: &str) -> Result<bool> {
-        super::sqlite::remove(self, session_id)
+        super::sqlite::remove(self, session_id, None)
+    }
+
+    /// A retiring runtime cannot remove another socket's discovery record.
+    pub(crate) fn remove_for_socket(
+        &self,
+        session_id: &str,
+        socket: &std::path::Path,
+    ) -> Result<bool> {
+        let socket = socket
+            .to_str()
+            .ok_or_else(|| MezError::invalid_args("socket path must be valid UTF-8"))?;
+        super::sqlite::remove(self, session_id, Some(socket))
     }
 
     /// Runs the remove async operation for this subsystem.

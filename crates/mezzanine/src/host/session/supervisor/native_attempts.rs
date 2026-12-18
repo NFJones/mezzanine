@@ -238,7 +238,8 @@ impl SessionSupervisor {
             if scope.permits(id, entry, deadline) {
                 match &mut entry.state {
                     SupervisorEntryState::Starting { cancelled } => *cancelled = true,
-                    SupervisorEntryState::Running { cancel, .. }
+                    SupervisorEntryState::Publishing { cancel, .. }
+                    | SupervisorEntryState::Running { cancel, .. }
                     | SupervisorEntryState::Stopping { cancel, .. }
                         if cancel_running =>
                     {

@@ -274,8 +274,12 @@ pub(super) fn upsert(registry: &SessionRegistry, record: SessionRecord) -> Resul
     transaction.commit().map_err(database_error)
 }
 
-/// Deletes one record by exact session id.
-pub(super) fn remove(registry: &SessionRegistry, session_id: &str) -> Result<bool> {
+/// Check the optional publishing socket in the same transaction as deletion.
+pub(super) fn remove(
+    registry: &SessionRegistry,
+    session_id: &str,
+    socket: Option<&str>,
+) -> Result<bool> {
     if !registry_has_records(registry) {
         return Ok(false);
     }
@@ -287,8 +291,8 @@ pub(super) fn remove(registry: &SessionRegistry, session_id: &str) -> Result<boo
         .map_err(database_error)?;
     let removed = transaction
         .execute(
-            "DELETE FROM sessions WHERE session_id = ?1",
-            params![session_id],
+            "DELETE FROM sessions WHERE session_id = ?1 AND (?2 IS NULL OR socket_path = ?2)",
+            params![session_id, socket],
         )
         .map_err(database_error)?;
     transaction.commit().map_err(database_error)?;
