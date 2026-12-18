@@ -422,8 +422,11 @@ a conservative 160 MiB envelope before issuance, alongside the 64 MiB
 main-file ceiling, 80 MiB rollback allowance and every other private-root file.
 Qualification is explicit and sticky for the actual root owner. It requires a
 dedicated flat custody directory; a colocated nested canonical archive refuses
-qualification rather than escaping accounting. Existing unqualified roots keep
-their prior layout contract. Qualified boundaries validate footprint and pager settings;
+qualification rather than escaping accounting. Registered creation and native
+restart check the directory before opening SQLite. If it is over budget, no
+session is published; retry uses the same original after capacity returns.
+General storage-only roots keep their prior layout contract until qualification.
+Qualified boundaries validate footprint and pager settings;
 unsafe paths, WAL, oversized or excessive files refuse without deleting them.
 The lease retains the actual root lock and original store position through worker
 loss and returned-result lifetime. It creates no file or durable intent and is

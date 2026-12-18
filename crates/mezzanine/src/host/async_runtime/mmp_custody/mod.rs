@@ -1060,7 +1060,12 @@ fn open_destination(
         true,
         source.clock_source.clone().into_capture(),
     )?);
-    fence.validate_root()?;
+    if publish_registration {
+        fence.require_physical_capacity()?;
+    } else {
+        // General storage roots retain their layout until explicit qualification.
+        fence.validate_root()?;
+    }
     let mut store = MmpCustodyStore::open_with_limits(&source.root, &source.owner, source.limits)?;
     {
         let mut bound = fence.bind_store(&mut store)?;

@@ -270,6 +270,16 @@ impl RootOwnership {
         Ok(owner)
     }
 
+    /// Select the bounded runtime layout before SQLite can create files or
+    /// recover a journal. All subsequent binds also check the pager policy.
+    /// Refusal is sticky for this owner, but the same paths may be rechecked
+    /// after pressure clears; no file is removed to make the layout fit.
+    pub fn require_physical_capacity(&self) -> Result<()> {
+        self.physical_qualified
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.validate_root()
+    }
+
     /// Rejects a replaced directory or lock pathname before opening a store.
     pub fn validate_root(&self) -> Result<()> {
         validate_directory_path(&self.root, &self.directory)?;

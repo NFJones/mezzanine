@@ -372,7 +372,13 @@ fn spawn(
                 fence
             }
         };
-        fence.validate_root()?;
+        // Both registered and checkpoint-based whole-session recovery use a
+        // dedicated root. Storage-only recovery has no native activation rights.
+        if input.native_context.is_some() {
+            fence.require_physical_capacity()?;
+        } else {
+            fence.validate_root()?;
+        }
         let mut store = MmpCustodyStore::open_existing(
             &destination.root,
             &destination.owner,

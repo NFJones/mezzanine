@@ -572,6 +572,54 @@ async fn generic_startup_refuses_cold_native_snapshot() {
     assert!(start_session(&mut fixture.runtime(), fixture.startup()).is_err());
 }
 
+/// Neither a checkpoint nor an original registration exempts unrelated bytes
+/// from the physical ceiling. Refusal leaves both originals and the existing
+/// generation intact; clearing pressure permits actual canonical redelivery.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_factory_physical_refusal_preserves_original_for_retry() {
+    use std::os::unix::fs::OpenOptionsExt;
+    for original in [Original::Snapshot, Original::Registered] {
+        let fixture = Fixture::build(true, original).await;
+        let root = root_path(&fixture.config, &fixture.payload.session_id);
+        let generation = || {
+            rusqlite::Connection::open(root.join("custody.sqlite"))
+                .unwrap()
+                .query_row("SELECT generation FROM state", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap()
+        };
+        let before = generation();
+        let extra = root.join("private-evidence");
+        fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&extra)
+            .unwrap()
+            .set_len(16 * 1024 * 1024)
+            .unwrap();
+        let request = fixture.request();
+        let control = request.sockets.control_path.clone();
+        let message = request.sockets.message_path.clone().unwrap();
+        assert!(
+            SessionFactory::create_with_native_custody(
+                request,
+                PaneProcessRetirementOwner::default(),
+                None
+            )
+            .await
+            .is_err()
+        );
+        assert!(!control.exists() && !message.exists());
+        assert_originals_retained(&fixture).await;
+        assert_eq!(generation(), before);
+        assert_eq!(fs::metadata(&extra).unwrap().len(), 16 * 1024 * 1024);
+        fs::remove_file(extra).unwrap();
+        assert_factory_redelivery(&fixture).await;
+    }
+}
+
 /// Copying the database cannot substitute for its original physical allocation.
 /// Rejection precedes sockets/processes and leaves private active metadata intact.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

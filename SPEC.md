@@ -18989,8 +18989,12 @@ bounding independent reservation containers to 128. The worker MUST qualify the
 original root and exact store position before attaching the reservation to
 validated bodyless evidence.
 Physical qualification MUST be explicit and require a dedicated flat custody
-root; nested canonical archives MUST NOT be silently exempted. Existing general
-roots remain unchanged until qualification succeeds. Once qualified, the actual
+root; nested canonical archives MUST NOT be silently exempted. Registered fresh
+startup and whole-session native recovery MUST require this envelope before
+opening SQLite, including recovery from an optional checkpoint. Refusal MUST
+precede registration, restart-tail reconciliation and listener publication.
+General storage-only roots retain their layout until explicit qualification.
+Once qualified, the actual
 owner MUST retain that policy through worker loss/reopen and enforce it at every
 owned boundary. These boundaries MUST charge the complete 64 MiB main-file
 ceiling, 80 MiB rollback-journal allowance, the full 8 MiB rewrite pool even before

@@ -138,6 +138,50 @@ async fn recovery_quota_refusal_leaves_interrupted_acceptance_untouched() {
     assert_eq!(fixture.disk(), before);
 }
 
+/// The registered opener must not initialize a database or publish an
+/// allocation in an over-budget directory, even when no SQLite file exists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn physical_pressure_precedes_registered_database_creation() {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let fixture = Fixture::new(true);
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&fixture.path)
+        .unwrap();
+    let extra = fixture.path.join("private-evidence");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&extra)
+        .unwrap()
+        .set_len(16 * 1024 * 1024)
+        .unwrap();
+    let open = || {
+        MmpCustodyRoot::open_registered(
+            fixture.path.clone(),
+            "original-session".into(),
+            Default::default(),
+            Handle::current(),
+            Default::default(),
+        )
+    };
+    let root = open();
+    assert_eq!(
+        root.observe().await.unwrap(),
+        CustodyWorkerStatus::Unavailable
+    );
+    assert!(!fixture.path.join("custody.sqlite").exists());
+    assert!(!fixture.path.join("registration.v1").exists());
+    assert_eq!(std::fs::metadata(&extra).unwrap().len(), 16 * 1024 * 1024);
+    drop(root);
+    wait_until_unlocked(&fixture.path).await;
+    std::fs::remove_file(extra).unwrap();
+    let opened = open();
+    assert_eq!(opened.observe().await.unwrap(), CustodyWorkerStatus::Idle);
+    assert!(fixture.path.join("registration.v1").exists());
+}
+
 /// Keeps destination policy explicit instead of accepting checkpoint limits.
 fn request(checkpoint: MessageServiceSnapshot) -> CustodyRecoveryRequest {
     CustodyRecoveryRequest {
