@@ -438,6 +438,45 @@ impl MessageService {
         receipt_budget: usize,
         proof_budget: Option<MessageAcceptanceReservation>,
     ) -> Result<MessageAcceptanceTicket> {
+        self.prepare_with_lane(
+            sender,
+            envelope,
+            scope,
+            now_ms,
+            (receipt_budget, proof_budget),
+            false,
+        )
+    }
+
+    /// Untracked reverse dependency selected by the trusted native wait owner.
+    /// This does not issue a write or bypass normal authorization or quotas.
+    pub fn prepare_dependency_reply(
+        &mut self,
+        sender: &AgentId,
+        envelope: Envelope,
+        scope: MessageScope,
+        now_ms: u64,
+        receipt_budget: usize,
+    ) -> Result<MessageAcceptanceTicket> {
+        self.prepare_with_lane(
+            sender,
+            envelope,
+            scope,
+            now_ms,
+            (receipt_budget, None),
+            true,
+        )
+    }
+
+    fn prepare_with_lane(
+        &mut self,
+        sender: &AgentId,
+        envelope: Envelope,
+        scope: MessageScope,
+        now_ms: u64,
+        (receipt_budget, proof_budget): (usize, Option<MessageAcceptanceReservation>),
+        dependency: bool,
+    ) -> Result<MessageAcceptanceTicket> {
         let now_ms = self.custody_now(now_ms)?;
         validate_protocol(envelope.protocol)?;
         validate_message_type(&envelope.message_type)?;
@@ -498,7 +537,7 @@ impl MessageService {
                 MMP_UNDELIVERABLE_MESSAGE,
             ));
         }
-        self.reserve_pending_delivery(&bindings, envelope.payload.len())?;
+        self.reserve_pending_delivery(&bindings, envelope.payload.len(), dependency)?;
         self.reserve_pending_recipient_bindings(&bindings)?;
         let native_bindings = self.capture_native_bindings(&envelope, &bindings)?;
         let registration_bindings = self.capture_registration_bindings(&envelope, &bindings)?;

@@ -15,6 +15,7 @@ impl MessageService {
         audience: ResolvedMessageAudience,
         recipient_bindings: Vec<(AgentId, MessageSequence)>,
         now_ms: u64,
+        dependency: bool,
     ) -> Result<Arc<QueuedEnvelope>> {
         let size = envelope.payload.len();
         if size > self.retention_bytes {
@@ -22,7 +23,7 @@ impl MessageService {
         }
         self.reserve_auxiliary_delivery(&envelope, &recipient_bindings)?;
         self.reserve_recipient_bindings(&recipient_bindings, size)?;
-        self.reserve_pending_delivery(&recipient_bindings, size)?;
+        self.reserve_pending_delivery(&recipient_bindings, size, dependency)?;
         let sequence = self.next_sequence;
         self.next_sequence = self
             .next_sequence

@@ -1357,6 +1357,29 @@ receive still use their ordinary audited adapter. Normal product construction
 continues without this internal root; native/bridge acceptance, native context/
 dedup/restore, supervisor retention and complete quota/control integration remain.
 
+**Native pressure.** When pending recipients are full, the actor can park an
+authorized send without holding a provider slot. It keeps the same turn, action
+ID and recipient registrations. An ACK or terminal release can make the original
+eligible again. One waiter per turn shares the 64-source staging bound below;
+waiters additionally fit within 4 MiB of bodies and 1 MiB of metadata. Ordinary
+waiters leave two positions, 32 KiB of bodies and 8 KiB of metadata for replies.
+These are limits, not guaranteed space if other staging resources are exhausted.
+
+A direct untracked reply up to 16 KiB can use reserved pending capacity only
+when the runtime verifies a live reverse wait or an eligible joined question.
+Ordinary traffic leaves up to 16 messages, 64 recipient slots and 256 KiB within
+the configured limits. The reserve shrinks for small queues and permits a lone
+large body. Hard recipient limits still apply. The actor rotates destinations
+and favors at most three eligible replies before eligible ordinary work.
+
+After 30 seconds the actor rechecks capacity before returning a failed,
+unaccepted result for same-turn correction. Another parked action on that turn
+does not earn another decision until a real release. For the internal store,
+the next eligible retry reconciles the actual write; an uncertain write remains
+owned, even past the deadline. A missing reply never proves nonacceptance.
+Delivery still depends on the original recipient becoming available and making
+progress. Ordinary sessions have same-runtime custody, not restart survival.
+
 When that internal actor root is explicitly registered, initial spawn status,
 later task status and terminal-result references now use its existing lower
 acceptance lane. A new child's native registration may not yet be durable, so

@@ -217,6 +217,8 @@ pub struct PlannedAcceptanceStore<'a> {
     store: &'a mut MmpCustodyStore,
     /// Original actor/root-retained plan, unchanged after ambiguous completion.
     plan: &'a AcceptancePlan,
+    /// Diagnostic only. Never a substitute for verifying the original postimage.
+    quota_refused: bool,
 }
 
 impl MmpCustodyStore {
@@ -616,7 +618,11 @@ impl MmpCustodyStore {
         &'a mut self,
         plan: &'a AcceptancePlan,
     ) -> PlannedAcceptanceStore<'a> {
-        PlannedAcceptanceStore { store: self, plan }
+        PlannedAcceptanceStore {
+            store: self,
+            plan,
+            quota_refused: false,
+        }
     }
 }
 
@@ -627,8 +633,16 @@ impl MessageAcceptanceStore for PlannedAcceptanceStore<'_> {
         &mut self,
         record: &MessageAcceptanceWrite,
     ) -> std::result::Result<(), MessageAcceptanceStoreError> {
+        self.quota_refused = false;
         self.commit_record(record).map_err(|error| {
-            MessageAcceptanceStoreError::Unknown(MessageError::invalid_state(error.to_string()))
+            MessageAcceptanceStoreError::Unknown(if self.quota_refused {
+                MessageError::new(
+                    mez_agent::messaging::MessageErrorKind::Capacity,
+                    error.to_string(),
+                )
+            } else {
+                MessageError::invalid_state(error.to_string())
+            })
         })
     }
 }
@@ -701,6 +715,7 @@ impl PlannedAcceptanceStore<'_> {
         if all_count - count + header.chunks + 2 > self.store.limits.records
             || all_bytes - own_bytes + required_bytes > self.store.limits.logical_bytes
         {
+            self.quota_refused = count == 0;
             return Err(MezError::invalid_state(
                 "MMP acceptance full-record storage capacity",
             ));

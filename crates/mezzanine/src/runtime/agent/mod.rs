@@ -523,6 +523,8 @@ pub(crate) struct RuntimeAgentComponent {
     request_waits: request_waits::RuntimeRequestWaits,
     /// Per-failure-signature correction attempts keyed by turn/signature.
     agent_turn_failure_feedback_attempts: BTreeMap<String, usize>,
+    /// Last pending-capacity generation offered to each live sender turn.
+    message_pressure_decisions: BTreeMap<String, u64>,
     /// Output-limit recovery attempt currently shaping each active request.
     ///
     /// The counter remains controller state. The corresponding safe

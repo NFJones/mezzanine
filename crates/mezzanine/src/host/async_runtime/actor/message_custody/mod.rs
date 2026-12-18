@@ -21,6 +21,7 @@ use mez_agent::messaging::MessageError;
 use mez_agent::messaging::{DeliveryCursor, FanoutBatch};
 
 mod actions;
+pub(in crate::host::async_runtime) use actions::StoredSendBudgetReader;
 mod bridge;
 mod checkpoint;
 mod native;
@@ -145,8 +146,6 @@ pub(in crate::host::async_runtime) struct ActorMessageCustody {
     root: MmpCustodyRoot,
     /// None disables polling an idle/failed root and prevents a busy loop.
     wake: Option<Wake>,
-    /// Original accounting reader, independent of the root's physical job.
-    stored_send_budget_reader: Option<actions::StoredSendBudgetReader>,
     #[cfg(test)]
     stored_send_denial_probe: Option<oneshot::Sender<(String, String)>>,
     #[cfg(test)]
@@ -395,7 +394,6 @@ impl AsyncRuntimeSessionActor {
         self.message_custody = Some(Box::new(ActorMessageCustody {
             root,
             wake: Some(Wake::Observe),
-            stored_send_budget_reader: None,
             #[cfg(test)]
             stored_send_denial_probe: None,
             #[cfg(test)]
@@ -463,9 +461,11 @@ impl AsyncRuntimeSessionActor {
 
     /// True after graceful shutdown took ownership of its original reply.
     pub(super) fn message_custody_shutdown_pending(&self) -> bool {
-        self.message_custody
-            .as_ref()
-            .is_some_and(|owner| owner.shutdown.is_some())
+        self.message_state.send_shutdown.is_some()
+            || self
+                .message_custody
+                .as_ref()
+                .is_some_and(|owner| owner.shutdown.is_some())
     }
 
     /// Builds an abortable observation without borrowing the actor across await.
@@ -499,29 +499,23 @@ impl AsyncRuntimeSessionActor {
                 && !owner.payload_reads.is_empty()
                 && owner.payload_retry_at.is_none_or(|at| at <= Instant::now())
         });
-        let stored_send_reader = self.message_custody.as_ref().and_then(|owner| {
-            owner
-                .stored_send_budget_reader
-                .as_ref()
-                .map(|reader| reader.task.clone())
-        });
-        let stored_send_ready = self.message_custody.as_ref().is_some_and(|owner| {
-            owner.pending.is_none()
-                && owner.wake.is_none()
-                && owner.failure.is_none()
-                && owner.shutdown.is_none()
-                && owner.stored_send_budget_reader.is_none()
-        });
+        let stored_send_reader = self
+            .message_state
+            .send_reader
+            .as_ref()
+            .map(|reader| reader.task.clone());
+        let stored_send_ready = self.send_admission_ready();
         let stored_send_retry = stored_send_ready
             .then(|| self.service.stored_message_budget_retry_at())
             .flatten();
-        let sources_ready = self.message_custody.as_ref().is_some_and(|owner| {
-            owner.pending.is_none()
-                && owner.wake.is_none()
-                && owner.failure.is_none()
-                && owner.shutdown.is_none()
-        }) && (self.stored_bridge_source_is_ready()
-            || (stored_send_ready && !self.service.pending_stored_message_actions().is_empty()));
+        let sources_ready = (stored_send_ready
+            && !self.service.pending_stored_message_actions().is_empty())
+            || self.message_custody.as_ref().is_some_and(|owner| {
+                owner.pending.is_none()
+                    && owner.wake.is_none()
+                    && owner.failure.is_none()
+                    && owner.shutdown.is_none()
+            }) && self.stored_bridge_source_is_ready();
         let native_input_ready = self.service.native_input_storage_required()
             && !handoff_owned
             && self.message_custody.as_ref().is_some_and(|o| {
@@ -706,7 +700,7 @@ impl AsyncRuntimeSessionActor {
     pub(super) fn message_custody_quiescent_for_restore(&self) -> bool {
         self.message_custody.as_ref().is_some_and(|owner| {
             owner.pending.is_none()
-                && owner.stored_send_budget_reader.is_none()
+                && self.message_state.send_reader.is_none()
                 && owner.parked_ack.is_none()
                 && owner.wake.is_none()
                 && owner.native_result.is_none()
@@ -734,10 +728,16 @@ impl AsyncRuntimeSessionActor {
         self.pump_message_payload_reads();
         self.pump_stored_bridge_message();
         self.pump_stored_message_actions();
+        if self.message_state.send_reader.is_none()
+            && let Some(reply) = self.message_state.send_shutdown.take()
+        {
+            let _ = reply.send(self.finish_message_shutdown());
+            return true;
+        }
         let ready = self.message_custody.as_ref().is_some_and(|owner| {
             owner.shutdown.is_some()
                 && owner.pending.is_none()
-                && owner.stored_send_budget_reader.is_none()
+                && self.message_state.send_reader.is_none()
                 && owner.parked_ack.is_none()
                 && owner.wake.is_none()
                 && owner.native_result.is_none()
@@ -1202,16 +1202,21 @@ impl AsyncRuntimeSessionActor {
                     .root
                     .retry_payload_load(self.service.message_service_mut(), Instant::now())
                     .map(|_| owner.wake = Some(Wake::Observe)),
-                Some(Pending::Action(ref admission)) => self
-                    .service
-                    .retry_stored_message_action(admission, |messages| {
-                        if owner.shutdown.is_some() {
-                            owner.root.recover_failed_stage(messages, Instant::now())
-                        } else {
-                            owner.root.retry(messages, Instant::now())
-                        }
-                    })
-                    .map(|_| owner.wake = Some(Wake::Observe)),
+                Some(Pending::Action(ref admission)) => {
+                    let reconcile = owner.shutdown.is_some()
+                        || self
+                            .service
+                            .reconcile_stored_send(admission, owner.root.joined_quota_refusal());
+                    self.service
+                        .retry_stored_message_action(admission, |messages| {
+                            if reconcile {
+                                owner.root.recover_failed_stage(messages, Instant::now())
+                            } else {
+                                owner.root.retry(messages, Instant::now())
+                            }
+                        })
+                        .map(|_| owner.wake = Some(Wake::Observe))
+                }
                 Some(Pending::Native { ref ticket, .. }) => self
                     .service
                     .validate_prepared_tracked_runtime_message(ticket)
@@ -1571,8 +1576,15 @@ impl AsyncRuntimeSessionActor {
             }
             false
         } else {
-            let result = self.finish_message_shutdown();
-            let _ = reply.send(result);
+            if let Err(error) = message_stop {
+                self.message_state.send_failure.get_or_insert(error);
+            }
+            if self.message_state.send_reader.is_some() {
+                self.sender.close();
+                self.message_state.send_shutdown = Some(reply);
+                return false;
+            }
+            let _ = reply.send(self.finish_message_shutdown());
             true
         }
     }
@@ -1583,7 +1595,8 @@ impl AsyncRuntimeSessionActor {
         let storage_error = self
             .message_custody
             .as_ref()
-            .and_then(|owner| owner.failure.clone());
+            .and_then(|owner| owner.failure.clone())
+            .or(self.message_state.send_failure.take());
         #[cfg(test)]
         let storage_error = storage_error.or(self.message_state.shutdown_storage_error.take());
         let result = self

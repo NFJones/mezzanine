@@ -827,6 +827,9 @@ impl RuntimeSessionService {
         }
         self.retire_runtime_message_transfers_for_restore()?;
         *self.control.message_service_mut() = restored;
+        if self.message_pressure_enabled() {
+            self.message_service_mut().enable_dependency_reserve();
+        }
         self.retire_unbound_external_message_identities();
         if payload.payload_version >= 6 {
             self.restore_snapshot_unsettled_received_peer_message_presentations(

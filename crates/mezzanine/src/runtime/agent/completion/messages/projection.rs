@@ -100,10 +100,11 @@ impl RuntimeSessionService {
                         "delivery_status":"accepted","queued_recipients":delivery.queued_recipients,
                         "sequence":delivery.sequence,"expect_reply":expect_reply,"protocol_error":null}).to_string())),
                 Err(error) => {
-                    let mut failed=ActionResult::failed(&turn,&action,ActionStatus::Failed,"transport_error",error.message().to_owned())?;
+                    let code = if error.kind() == mez_agent::messaging::MessageErrorKind::Capacity { "capacity" } else { "transport_error" };
+                    let mut failed=ActionResult::failed(&turn,&action,ActionStatus::Failed,code,error.message().to_owned())?;
                     failed.structured_content_json=Some(serde_json::json!({"recipient":recipient,"scope":scope,
                         "message_id":null,"delivery_status":"rejected","accepted":false,"delivery_applied":false,
-                        "protocol_error":{"code":"transport_error","message":error.message()}}).to_string());
+                        "protocol_error":{"code":code,"message":error.message()}}).to_string());
                     failed
                 }
             };

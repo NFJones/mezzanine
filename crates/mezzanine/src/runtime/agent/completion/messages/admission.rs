@@ -9,6 +9,19 @@ use super::*;
 use mez_agent::messaging::{MessageRequests, MessageService};
 
 impl RuntimeSessionService {
+    #[cfg(test)]
+    pub(crate) fn shorten_pressure_deadline_for_tests(&mut self) {
+        self.agent.completion_settlements.short_pressure_deadline = true;
+    }
+
+    fn pressure_interval(&self) -> std::time::Duration {
+        #[cfg(test)]
+        if self.agent.completion_settlements.short_pressure_deadline {
+            return std::time::Duration::from_millis(100);
+        }
+        std::time::Duration::from_secs(30)
+    }
+
     /// Exercises actual finite-TTL action acceptance without fabricating a
     /// terminal slot, action owner, context event or canonical proof. The TTL is
     /// frozen in the real lower source and revalidated by the original port.
@@ -17,13 +30,155 @@ impl RuntimeSessionService {
         self.agent.native_action_test_ttl_ms = Some(ttl_ms);
     }
 
-    /// Selects current telemetry for an original authorized source and reserves
-    /// its exact tracked/untracked lower owner. No provider or storage I/O runs.
+    #[cfg(test)]
     pub(crate) fn prepare_stored_message_action(
         &mut self,
         source: &RuntimeMessageActionSource,
         now_ms: u64,
     ) -> Result<RuntimeMessageActionAdmission> {
+        self.select_stored_message_action(source, now_ms)?
+            .ok_or_else(|| MezError::conflict("message pending admission"))
+    }
+
+    /// None retains an unissued original with no lower ticket, request edge,
+    /// worker, or provider permit. The actor can continue draining ACKs.
+    pub(crate) fn select_stored_message_action(
+        &mut self,
+        source: &RuntimeMessageActionSource,
+        now_ms: u64,
+    ) -> Result<Option<RuntimeMessageActionAdmission>> {
+        let Some((turn, envelope, scope, expect_reply)) =
+            self.select_original_send(source, now_ms)?
+        else {
+            return Ok(None);
+        };
+        let sender = envelope.sender.clone();
+        let lower = if expect_reply {
+            MessageAdmission::Tracked(
+                self.prepare_tracked_runtime_message(&turn, envelope, scope, now_ms)?,
+            )
+        } else if self.source_unblocks_wait(self.message_source(source)?) {
+            MessageAdmission::Untracked(self.message_service_mut().prepare_dependency_reply(
+                &sender.agent_id,
+                envelope,
+                scope,
+                now_ms,
+                4096,
+            )?)
+        } else {
+            MessageAdmission::Untracked(self.message_service_mut().prepare_acceptance(
+                &sender.agent_id,
+                envelope,
+                scope,
+                now_ms,
+                4096,
+                None,
+            )?)
+        };
+        let identity = Arc::new(());
+        let receipt = self
+            .agent
+            .completion_settlements
+            .messages
+            .get_mut(&(source.turn_id.clone(), source.action_id.clone()))
+            .ok_or_else(|| MezError::invalid_state("prepared message source disappeared"))?;
+        receipt.admission_identity = Some(Arc::clone(&identity));
+        receipt.prepared_lower = Some(lower.clone());
+        receipt.phase = Phase::Prepared;
+        Ok(Some(RuntimeMessageActionAdmission {
+            source: source.clone(),
+            identity,
+            lower,
+        }))
+    }
+
+    /// A full recipient must not consume accounting work. The idle lane
+    /// observes expiration even when new writer grants are unavailable.
+    /// Recheck the selection again after a potentially asynchronous grant.
+    pub(crate) fn preflight_message_source(
+        &mut self,
+        source: &RuntimeMessageActionSource,
+        now_ms: u64,
+    ) -> Result<bool> {
+        let refusal = match self.select_original_send(source, now_ms) {
+            Ok(Some(_)) => return Ok(true),
+            Err(error) => MessageError::invalid_state(error.message()),
+            Ok(None) => {
+                if let Some(wait) = &self.message_source(source)?.pressure
+                    && wait
+                        .deadline
+                        .is_none_or(|at| at > std::time::Instant::now())
+                {
+                    return Ok(false);
+                }
+                let generation = self.message_service().pending_release_generation();
+                self.agent
+                    .message_pressure_decisions
+                    .insert(source.turn_id.clone(), generation);
+                MessageError::new(
+                    mez_agent::messaging::MessageErrorKind::Capacity,
+                    "message capacity unavailable; message not accepted; inspect prior results before choosing a new action",
+                )
+            }
+        };
+        self.reject_queued_stored_message_action(source, refusal)?;
+        self.project_stored_message_action(source)?;
+        Ok(false)
+    }
+
+    /// Ordinary sessions use the same original owner but never issue a disk
+    /// ticket. Record acceptance before any fallible context or wake step.
+    pub(crate) fn resume_volatile_send(
+        &mut self,
+        source: &RuntimeMessageActionSource,
+        now_ms: u64,
+        permit: Option<crate::runtime::RuntimeBudgetStoredMessagePermit>,
+    ) -> Result<bool> {
+        if self.stored_message_actions_enabled() {
+            return Err(MezError::invalid_state(
+                "volatile admission on a stored ledger",
+            ));
+        }
+        if self.runtime_budget_assembly_enabled()
+            && !self
+                .stored_message_budget_binding(source, Phase::Queued)
+                .is_some_and(|r| {
+                    r.budget_offer.as_ref().is_some_and(|offer| {
+                        permit
+                            .as_ref()
+                            .is_some_and(|p| p.allows(offer, &r.budget_claim))
+                    })
+                })
+        {
+            return Err(MezError::conflict("message budget permit unavailable"));
+        }
+        let outcome = match self.select_original_send(source, now_ms) {
+            Ok(None) => return Ok(false),
+            Ok(Some((turn, envelope, scope, true))) => {
+                self.accept_tracked_runtime_message(&turn, envelope, scope, now_ms)
+            }
+            Ok(Some((_, envelope, scope, false))) => {
+                let sender = envelope.sender.agent_id.clone();
+                if self.source_unblocks_wait(self.message_source(source)?) {
+                    self.message_service_mut()
+                        .accept_dependency_reply(&sender, envelope, scope, now_ms)
+                } else {
+                    self.message_service_mut()
+                        .accept_at_with_scope(&sender, envelope, scope, now_ms)
+                }
+            }
+            Err(error) => Err(MessageError::invalid_state(error.message())),
+        };
+        let accepted = outcome.is_ok();
+        self.retain_message_source_outcome(source, outcome)?;
+        Ok(accepted)
+    }
+
+    fn select_original_send(
+        &mut self,
+        source: &RuntimeMessageActionSource,
+        now_ms: u64,
+    ) -> Result<Option<(AgentTurnRecord, Envelope, MessageScope, bool)>> {
         self.ensure_completion_admission_open()?;
         let receipt = self.message_source(source)?;
         if self.agent_turn_is_human_paused(&receipt.turn.turn_id) {
@@ -44,6 +199,17 @@ impl RuntimeSessionService {
                 "original message sender registration retired",
             ));
         }
+        if receipt
+            .recipients
+            .iter()
+            .zip(&receipt.native_recipients)
+            .any(|(token, expected)| {
+                self.native_send_target(token.agent_id())
+                    != expected.as_ref().map(|(id, epoch)| (id.as_str(), epoch))
+            })
+        {
+            return Err(MezError::conflict("original message recipient unavailable"));
+        }
         if receipt.phase != Phase::Queued
             || !self
                 .agent_turn_ledger()
@@ -52,13 +218,17 @@ impl RuntimeSessionService {
                     matches!(
                         turn.state,
                         AgentTurnState::Running | AgentTurnState::Blocked
-                    )
+                    ) && (turn.deadline_at_unix_millis == 0
+                        || now_ms < turn.deadline_at_unix_millis)
                 })
             || self.subagent_descendant_is_fenced(&receipt.turn.agent_id)
             || self
                 .agent_shell_store()
                 .get(&receipt.turn.pane_id)
-                .is_none_or(|shell| shell.session_id != receipt.turn.conversation_id)
+                .is_none_or(|shell| {
+                    shell.session_id != receipt.turn.conversation_id
+                        || shell.native_message_incarnation != receipt.sender_epoch
+                })
         {
             return Err(MezError::conflict(
                 "original message source retired before acceptance",
@@ -110,35 +280,53 @@ impl RuntimeSessionService {
             ..envelope
         };
         let scope = runtime_message_scope(scope.as_deref())?;
-        let lower = if expect_reply {
-            MessageAdmission::Tracked(
-                self.prepare_tracked_runtime_message(&turn, envelope, scope, now_ms)?,
-            )
-        } else {
-            MessageAdmission::Untracked(self.message_service_mut().prepare_acceptance(
-                &sender.agent_id,
-                envelope,
-                scope,
-                now_ms,
-                4096,
-                None,
-            )?)
-        };
-        let identity = Arc::new(());
-        let receipt = self
-            .agent
-            .completion_settlements
-            .messages
-            .get_mut(&(source.turn_id.clone(), source.action_id.clone()))
-            .ok_or_else(|| MezError::invalid_state("prepared message source disappeared"))?;
-        receipt.admission_identity = Some(Arc::clone(&identity));
-        receipt.prepared_lower = Some(lower.clone());
-        receipt.phase = Phase::Prepared;
-        Ok(RuntimeMessageActionAdmission {
-            source: source.clone(),
-            identity,
-            lower,
-        })
+        let receipt = self.message_source(source)?;
+        let dependency = self.source_unblocks_wait(receipt);
+        if !self.message_service().pending_admission_ready(
+            &envelope,
+            scope,
+            &receipt.recipients,
+            dependency,
+        )? {
+            if !self.pressure_wait_fits(receipt) {
+                return Ok(None);
+            }
+            let now = std::time::Instant::now();
+            let generation = self.message_service().pending_release_generation();
+            let spent =
+                self.agent.message_pressure_decisions.get(&source.turn_id) == Some(&generation);
+            let deadline = (!spent).then(|| {
+                receipt
+                    .pressure
+                    .as_ref()
+                    .and_then(|p| p.deadline)
+                    .unwrap_or_else(|| now + self.pressure_interval())
+            });
+            let receipt = self
+                .agent
+                .completion_settlements
+                .messages
+                .get_mut(&(source.turn_id.clone(), source.action_id.clone()))
+                .ok_or_else(|| MezError::invalid_state("queued message owner disappeared"))?;
+            receipt.pressure = Some(PendingAdmission {
+                generation,
+                deadline,
+            });
+            receipt.dependency = dependency;
+            receipt.budget_retry_at = None;
+            return Ok(None);
+        }
+        // Once pending space is available the accounting reader, not an old
+        // pressure deadline, owns the next wake. A denial must observe its
+        // full backoff even if the original capacity timer just expired.
+        if receipt.dependency != dependency || receipt.pressure.is_some() {
+            let key = (source.turn_id.clone(), source.action_id.clone());
+            if let Some(current) = self.agent.completion_settlements.messages.get_mut(&key) {
+                current.dependency = dependency;
+                current.pressure = None;
+            }
+        }
+        Ok(Some((turn, envelope, scope, expect_reply)))
     }
 
     /// Checks the exact original source and this preparation allocation.
@@ -205,6 +393,7 @@ impl RuntimeSessionService {
         }
         let source = admission.source();
         let key = (source.turn_id.clone(), source.action_id.clone());
+        let reconcile_at = std::time::Instant::now() + self.pressure_interval();
         let receipt = self
             .agent
             .completion_settlements
@@ -212,6 +401,7 @@ impl RuntimeSessionService {
             .get_mut(&key)
             .ok_or_else(|| MezError::invalid_state("issued message source disappeared"))?;
         receipt.phase = Phase::Issued;
+        receipt.reconcile_at = Some(reconcile_at);
         receipt.budget_offer = None;
         let attempt = receipt.owner.attempt.clone();
         self.record_completion_issued_attempt(&source.turn_id, &source.action_id, &attempt)
@@ -292,12 +482,20 @@ impl RuntimeSessionService {
                 })?,
             MessageAdmission::Untracked(_) => release(self.message_service_mut(), None)?,
         }
-        self.retain_message_source_outcome(
-            admission.source(),
-            Err(MessageError::invalid_state(
-                "message storage original did not commit",
-            )),
-        )
+        let source = admission.source();
+        let error = if self.message_source(source)?.quota_recovery {
+            let generation = self.message_service().pending_release_generation();
+            self.agent
+                .message_pressure_decisions
+                .insert(source.turn_id.clone(), generation);
+            MessageError::new(
+                mez_agent::messaging::MessageErrorKind::Capacity,
+                "message storage capacity unavailable; original message not accepted",
+            )
+        } else {
+            MessageError::invalid_state("message storage original did not commit")
+        };
+        self.retain_message_source_outcome(source, Err(error))
     }
 
     /// Retains a deterministic pre-issuance refusal without reserving a sequence.
@@ -328,6 +526,12 @@ impl RuntimeSessionService {
             .messages
             .get_mut(&key)
             .ok_or_else(|| MezError::invalid_state("message outcome source unavailable"))?;
+        if outcome.is_ok() {
+            self.agent.completion_settlements.message_rotation.accepted(
+                receipt.dependency,
+                receipt.recipients.first().map(|r| r.agent_id().clone()),
+            );
+        }
         receipt.outcome = Some(outcome);
         receipt.prepared_lower = None;
         receipt.budget_offer = None;
@@ -348,6 +552,42 @@ impl RuntimeSessionService {
 }
 
 impl RuntimeSessionService {
+    /// Recovery mode is sticky at the root. Do not turn ambiguous storage errors
+    /// into a capacity result, or repeatedly grant a turn the same decision.
+    pub(crate) fn reconcile_stored_send(
+        &mut self,
+        admission: &RuntimeMessageActionAdmission,
+        quota: bool,
+    ) -> bool {
+        let Ok(receipt) = self.message_action_admission(admission) else {
+            return false;
+        };
+        if receipt.phase != Phase::Issued
+            || receipt
+                .reconcile_at
+                .is_none_or(|at| at > std::time::Instant::now())
+        {
+            return false;
+        }
+        let source = admission.source();
+        if quota {
+            if self.agent.message_pressure_decisions.get(&source.turn_id)
+                == Some(&self.message_service().pending_release_generation())
+            {
+                return false;
+            }
+            if let Some(receipt) = self
+                .agent
+                .completion_settlements
+                .messages
+                .get_mut(&(source.turn_id.clone(), source.action_id.clone()))
+            {
+                receipt.quota_recovery = true;
+            }
+        }
+        true
+    }
+
     /// Validates original issued source/native metadata before bounded root retry.
     /// Retired senders remain valid historical owners of already-issued work.
     pub(crate) fn retry_stored_message_action(

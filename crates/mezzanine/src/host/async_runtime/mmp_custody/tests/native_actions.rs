@@ -73,10 +73,37 @@ pub(super) async fn actor_fixture_with_transcript(
     SenderIdentity,
     mez_core::ids::ClientId,
 ) {
+    actor_fixture_mode(fixture, policy, transcript, true).await
+}
+
+async fn actor_fixture_mode(
+    fixture: &Fixture,
+    policy: mez_agent::ApprovalPolicy,
+    transcript: bool,
+    stored: bool,
+) -> (
+    AsyncRuntimeSessionHandle,
+    crate::host::async_runtime::AsyncRuntimeSessionActor,
+    MmpCustodyRoot,
+    AgentTurnRecord,
+    SenderIdentity,
+    mez_core::ids::ClientId,
+) {
     use crate::config::{ConfigFormat, ConfigLayer, ConfigScope};
     let root = fixture.root();
     assert_eq!(root.observe().await.unwrap(), CustodyWorkerStatus::Idle);
     let mut service = crate::test_support::runtime::RuntimeServiceFixture::new().build();
+    if !stored {
+        *service.message_service_mut() = MessageService::with_pending_limits(
+            128,
+            65536,
+            mez_agent::messaging::PendingDeliveryLimits {
+                per_recipient: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
     if transcript {
         service.set_agent_transcript_store(crate::storage::transcript::AgentTranscriptStore::new(
             fixture.path.join("transcripts"),
@@ -132,7 +159,9 @@ pub(super) async fn actor_fixture_with_transcript(
         crate::host::async_runtime::AsyncRuntimeActorConfig::default(),
     )
     .unwrap();
-    actor.register_message_custody(root.clone()).unwrap();
+    if stored {
+        actor.register_message_custody(root.clone()).unwrap();
+    }
     (handle, actor, root, turn, target, primary)
 }
 
@@ -200,6 +229,17 @@ async fn plan_with_discovery(
                 },
             });
     }
+    run_offline(dispatch, provider).await
+}
+
+async fn run_offline(
+    dispatch: crate::runtime::RuntimeAgentProviderDispatch,
+    provider: OfflineMessage,
+) -> (
+    OfflineMessage,
+    crate::runtime::RuntimeAgentProviderDispatch,
+    AgentTurnExecution,
+) {
     let permissions = crate::security::permissions::ProductPermissionPlanning::new(
         &dispatch.permission_policy,
         &dispatch.session_approvals,
@@ -531,6 +571,304 @@ async fn hold_root(
     })
 }
 
+/// Unlike the physical lane test, this fills the logical recipient quota before
+/// any ticket can be issued. Only the original holder's ACK can free space.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_send_recovers_after_recipient_pressure_without_new_inference() {
+    for (stored, tracked, approval) in [
+        (false, false, false),
+        (false, true, false),
+        (true, false, false),
+        (true, true, false),
+        (false, true, true),
+        (true, true, true),
+    ] {
+        let fixture = Fixture::new(true);
+        let (handle, mut actor, _, turn, target, primary) = actor_fixture_mode(
+            &fixture,
+            if approval {
+                mez_agent::ApprovalPolicy::Ask
+            } else {
+                mez_agent::ApprovalPolicy::AutoAllow
+            },
+            false,
+            stored,
+        )
+        .await;
+        actor.service.configure_agent_scheduler_limit(1).unwrap();
+        if stored {
+            actor
+                .enable_message_payload_spill(mez_agent::messaging::MessageStorageLimits {
+                    per_recipient: 1,
+                    ..Default::default()
+                })
+                .unwrap();
+            actor.poll_message_custody_for_tests();
+            actor.observe_message_custody_for_tests().await.unwrap();
+        }
+        let runner = tokio::spawn(actor.run());
+        let holder = hold_root(&handle, &target).await.await.unwrap().unwrap();
+        let reply = super::raw_actor::body(&holder.output);
+        assert_eq!(reply["type"], "ack", "{reply}");
+        let batch = handle
+            .message_fanout_ready_for(target.agent_id.clone(), 20, 10)
+            .await
+            .unwrap()
+            .unwrap()
+            .batch;
+        let dispatch = handle
+            .claim_configured_agent_provider_task(
+                mez_core::ids::AgentId::opaque(turn.agent_id.clone()).unwrap(),
+                turn.turn_id.clone(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let (provider, dispatch, execution) = plan(dispatch, &target, tracked).await;
+        complete(&handle, &dispatch, execution).await;
+        if approval {
+            let list = control(
+                &handle,
+                &primary,
+                "approval/list",
+                serde_json::json!({"state":"pending"}),
+            )
+            .await;
+            let approval = list["result"]["approvals"][0]["id"].as_str().unwrap();
+            let decision = serde_json::json!({"approval_id":approval,"decision":"approve","idempotency_key":"pressure-approval"});
+            control(&handle, &primary, "approval/decide", decision.clone()).await;
+            control(&handle, &primary, "approval/decide", decision).await;
+        }
+        assert!(
+            handle
+                .pending_agent_provider_tasks()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(handle.metrics().await.is_ok());
+        let cursor = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                match handle.acknowledge_message_fanout(batch.clone()).await {
+                    Ok(cursor) => break cursor,
+                    Err(error) if error.message() == "MMP custody ACK lane busy or unavailable" => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Err(error) => panic!("unexpected ACK failure: {error}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(cursor.last_sequence, 1);
+        let arrived = source_delivery_arrived(&handle, &target).await;
+        handle.shutdown().await.unwrap();
+        let mut exited = runner.await.unwrap();
+        exited.service.terminate_all_pane_processes().unwrap();
+        assert!(
+            arrived,
+            "original lost after ACK, tracked={tracked} stored={stored}"
+        );
+        accepted(&exited, &turn, tracked);
+        assert_eq!(exited.service.message_service().next_message_sequence(), 3);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+/// A second, independently chosen action is not a fresh recovery epoch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pressure_recovery_once_then_repark_until_actual_ack() {
+    let fixture = Fixture::new(true);
+    let (handle, mut actor, _, turn, target, _) =
+        actor_fixture_mode(&fixture, mez_agent::ApprovalPolicy::AutoAllow, false, false).await;
+    actor.service.configure_agent_scheduler_limit(1).unwrap();
+    actor.service.shorten_pressure_deadline_for_tests();
+    let runner = tokio::spawn(actor.run());
+    let holder = hold_root(&handle, &target).await.await.unwrap().unwrap();
+    assert_eq!(super::raw_actor::body(&holder.output)["type"], "ack");
+    let batch = handle
+        .message_fanout_ready_for(target.agent_id.clone(), 20, 10)
+        .await
+        .unwrap()
+        .unwrap()
+        .batch;
+    let claim = || async {
+        loop {
+            if let Some(dispatch) = handle
+                .claim_configured_agent_provider_task(
+                    mez_core::ids::AgentId::opaque(turn.agent_id.clone()).unwrap(),
+                    turn.turn_id.clone(),
+                )
+                .await
+                .unwrap()
+            {
+                break dispatch;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let (mut provider, dispatch, execution) = plan(claim().await, &target, false).await;
+    complete(&handle, &dispatch, execution).await;
+    let decision = tokio::time::timeout(Duration::from_secs(5), claim())
+        .await
+        .expect("same-turn pressure decision");
+    let replacement = &mut provider.response.action_batch.as_mut().unwrap().actions[0];
+    replacement.id = "new-choice".into();
+    let AgentActionPayload::SendMessage { payload, .. } = &mut replacement.payload else {
+        unreachable!()
+    };
+    *payload = "smaller".into();
+    let (provider, dispatch, execution) = run_offline(decision, provider).await;
+    complete(&handle, &dispatch, execution).await;
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let pending = handle.pending_agent_provider_tasks().await.unwrap();
+    handle.acknowledge_message_fanout(batch).await.unwrap();
+    let arrived = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(offer) = handle
+                .message_fanout_ready_for(target.agent_id.clone(), u64::MAX, 10)
+                .await
+                .unwrap()
+            {
+                break offer.batch;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    handle.shutdown().await.unwrap();
+    let mut exited = runner.await.unwrap();
+    exited.service.terminate_all_pane_processes().unwrap();
+    assert!(pending.is_empty(), "unchanged pressure renewed recovery");
+    let arrived = arrived.unwrap();
+    assert_eq!(arrived.batch.messages.len(), 1);
+    assert_eq!(
+        arrived.batch.messages[0].envelope.id,
+        format!("{}:new-choice", turn.turn_id)
+    );
+    assert_eq!(arrived.batch.messages[0].envelope.payload, "smaller");
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(exited.service.message_service().next_message_sequence(), 3);
+}
+
+/// Three independently authorized sends share a saturated sink. With a single
+/// provider slot, a sender retaining that slot prevents the next prompt running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn three_senders_resume_original_turns_after_recipient_pressure() {
+    let fixture = Fixture::new(true);
+    let (handle, mut actor, _, _, target, primary) =
+        actor_fixture_mode(&fixture, mez_agent::ApprovalPolicy::AutoAllow, false, false).await;
+    actor.service.configure_agent_scheduler_limit(1).unwrap();
+    for pane in ["%2", "%3"] {
+        let service = &mut actor.service;
+        service
+            .create_window_with_pane_process(&primary, pane, true, Some("cat"))
+            .unwrap();
+        service.set_pane_readiness(pane, mez_agent::PaneReadinessState::Ready);
+        service
+            .agent_shell_store_mut()
+            .enter_or_resume(pane)
+            .unwrap();
+        service.set_pane_approval_policy_override(pane, Some(mez_agent::ApprovalPolicy::AutoAllow));
+        service
+            .execute_agent_shell_command(&primary, "send from another pane")
+            .unwrap();
+    }
+    let runner = tokio::spawn(actor.run());
+    let work = async {
+        let holder = hold_root(&handle, &target).await.await.unwrap().unwrap();
+        assert_eq!(super::raw_actor::body(&holder.output)["type"], "ack");
+        let mut originals = std::collections::BTreeSet::new();
+        let mut providers = std::collections::BTreeMap::new();
+        let claim = || async {
+            loop {
+                let tasks = handle.pending_agent_provider_tasks().await.unwrap();
+                assert!(tasks.len() <= 1);
+                if let Some(task) = tasks.first()
+                    && let Some(dispatch) = handle
+                        .claim_configured_agent_provider_task(
+                            mez_core::ids::AgentId::opaque(task.agent_id.clone()).unwrap(),
+                            task.turn_id.clone(),
+                        )
+                        .await
+                        .unwrap()
+                {
+                    break dispatch;
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        for _ in 0..3 {
+            let dispatch = claim().await;
+            let (provider, dispatch, execution) = plan(dispatch, &target, false).await;
+            assert!(originals.insert(dispatch.turn.turn_id.clone()));
+            providers.insert(dispatch.turn.turn_id.clone(), provider);
+            complete(&handle, &dispatch, execution).await;
+        }
+        assert!(
+            handle
+                .pending_agent_provider_tasks()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let mut sent = std::collections::BTreeSet::new();
+        for sequence in 1..=4 {
+            let batch = loop {
+                if let Some(offer) = handle
+                    .message_fanout_ready_for(target.agent_id.clone(), u64::MAX, 10)
+                    .await
+                    .unwrap()
+                {
+                    break offer.batch;
+                }
+                tokio::task::yield_now().await;
+            };
+            assert_eq!(batch.batch.messages.len(), 1);
+            let message = &batch.batch.messages[0];
+            assert_eq!(message.sequence, sequence);
+            if sequence > 1 {
+                assert!(sent.insert(message.envelope.id.clone()));
+                assert_eq!(message.envelope.payload, "original authorized action body");
+            }
+            handle.acknowledge_message_fanout(batch).await.unwrap();
+        }
+        assert_eq!(
+            sent,
+            originals
+                .iter()
+                .map(|turn| format!("{turn}:stored-action"))
+                .collect()
+        );
+        for _ in 0..3 {
+            let dispatch = claim().await;
+            let mut provider = providers.remove(&dispatch.turn.turn_id).unwrap();
+            provider.response.action_batch.as_mut().unwrap().actions = vec![AgentAction {
+                id: "finish".into(),
+                payload: AgentActionPayload::Say {
+                    status: mez_agent::SayStatus::Final,
+                    text: "done".into(),
+                    content_type: mez_agent::AGENT_OUTPUT_TEXT_PLAIN_CONTENT_TYPE.into(),
+                },
+            }];
+            let (provider, dispatch, execution) = run_offline(dispatch, provider).await;
+            assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+            complete(&handle, &dispatch, execution).await;
+        }
+        originals
+    };
+    let result = tokio::time::timeout(Duration::from_secs(15), Box::pin(work)).await;
+    handle.shutdown().await.unwrap();
+    let mut exited = runner.await.unwrap();
+    exited.service.terminate_all_pane_processes().unwrap();
+    for id in result.unwrap() {
+        assert_eq!(
+            exited.service.agent_turn_ledger().turn(&id).unwrap().state,
+            mez_agent::AgentTurnState::Completed
+        );
+    }
+}
+
 /// A full disk lane must not prevent an earlier ACK while an authorized native
 /// action retains its original lower reservation and provider result. Once a
 /// test-only capacity increase is observed, the same original succeeds once.
@@ -611,6 +949,78 @@ async fn native_capacity_ack_control(tracked: bool) {
     );
     assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
     exited.service.terminate_all_pane_processes().unwrap();
+}
+
+/// No quota increase, ACK, shutdown or new user prompt may be required for
+/// the actor to reconcile an unwritten original and offer a recovery decision.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_store_reconciles_before_offering_native_capacity_decision() {
+    let fixture = Fixture::new(true);
+    let (handle, mut actor, root, turn, target, _) =
+        actor_fixture(&fixture, mez_agent::ApprovalPolicy::AutoAllow).await;
+    actor.service.shorten_pressure_deadline_for_tests();
+    {
+        let mut state = root.0.state.lock().unwrap();
+        let State::Idle(opened) = &mut *state else {
+            panic!("root not idle")
+        };
+        opened.store.set_test_record_limit(4);
+    }
+    let runner = tokio::spawn(actor.run());
+    let holder = hold_root(&handle, &target).await.await.unwrap().unwrap();
+    assert_eq!(super::raw_actor::body(&holder.output)["type"], "ack");
+    let dispatch = handle
+        .claim_configured_agent_provider_task(
+            mez_core::ids::AgentId::opaque(turn.agent_id.clone()).unwrap(),
+            turn.turn_id.clone(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let (provider, dispatch, execution) = plan(dispatch, &target, true).await;
+    complete(&handle, &dispatch, execution).await;
+    let recovered = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if handle
+                .pending_agent_provider_tasks()
+                .await
+                .unwrap()
+                .iter()
+                .any(|t| t.turn_id == turn.turn_id)
+            {
+                break root.observe().await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    handle.shutdown().await.unwrap();
+    let mut exited = runner.await.unwrap();
+    exited.service.terminate_all_pane_processes().unwrap();
+    assert_eq!(
+        recovered.expect("live recovery decision"),
+        CustodyWorkerStatus::Idle
+    );
+    let context = &exited.service.agent_turn_contexts()[&turn.turn_id];
+    let results = context
+        .blocks()
+        .iter()
+        .filter(|block| block.content.contains("delivery_status"))
+        .collect::<Vec<_>>();
+    assert_eq!(results.len(), 1);
+    let result = results[0].content.replace('\\', "");
+    assert!(result.contains("\"code\":\"capacity\""), "{result}");
+    assert!(result.contains("\"accepted\":false"));
+    assert!(result.contains("failed"));
+    assert_eq!(exited.service.tracked_message_request_usage().0.0, 0);
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+    let mail = exited
+        .service
+        .message_service()
+        .receive_subscribed(&target.agent_id, 20, 10)
+        .unwrap();
+    assert_eq!(mail.messages.len(), 1);
+    assert_eq!(mail.messages[0].envelope.payload, "capacity holder");
 }
 
 /// A tracked native request keeps its original authorization and request owner

@@ -1201,7 +1201,7 @@ impl RuntimeSessionService {
                     ));
                 }
                 self.ensure_completion_settlement_source_current(turn, execution)?;
-            } else if self.stored_message_actions_enabled() {
+            } else if self.stored_message_actions_enabled() || self.message_pressure_enabled() {
                 self.agent_turn_executions_mut()
                     .insert(turn.turn_id.clone(), execution.clone());
             }
@@ -1214,7 +1214,9 @@ impl RuntimeSessionService {
                     return Err(error);
                 }
                 publication?;
-            } else if self.stored_message_actions_enabled() {
+            } else if self.stored_message_actions_enabled()
+                || self.message_completion_pending(&turn.turn_id)
+            {
                 self.adopt_completion_canonical_transition(turn, &expected, execution)?;
             }
             executed = executed.saturating_add(1);
@@ -1243,7 +1245,10 @@ impl RuntimeSessionService {
         );
         if guarded_prefix && &expected != execution {
             self.publish_config_phase_execution(turn, &expected, execution)?;
-        } else if !guarded_prefix && self.stored_message_actions_enabled() {
+        } else if !guarded_prefix
+            && (self.stored_message_actions_enabled()
+                || self.message_completion_pending(&turn.turn_id))
+        {
             self.adopt_completion_canonical_transition(turn, &expected, execution)?;
         }
         self.finalize_settled_outbound_message_previews(&turn.pane_id, &turn.turn_id, execution)
@@ -1388,7 +1393,9 @@ impl RuntimeSessionService {
                 return Ok(result.into());
             }
         };
-        if self.stored_message_actions_enabled() {
+        if self.stored_message_actions_enabled()
+            || (self.message_pressure_enabled() && self.has_queued_native_sends())
+        {
             return self
                 .queue_stored_message_action(turn, action_index, action, approval_id)
                 .map(Into::into);
@@ -1416,8 +1423,37 @@ impl RuntimeSessionService {
             "session" => mez_agent::messaging::MessageScope::Session,
             _ => unreachable!("message scope was normalized above"),
         };
+        let dependency = self.message_pressure_enabled()
+            && self.is_dependency_send(turn, action, &sender.agent_id);
+        if self.message_pressure_enabled()
+            && let Ok(original) = self.message_service().admission_recipients(
+                &sender.agent_id,
+                &recipient_target,
+                message_scope,
+            )
+            && matches!(
+                self.message_service().pending_admission_ready(
+                    &envelope,
+                    message_scope,
+                    &original,
+                    dependency
+                ),
+                Ok(false)
+            )
+        {
+            return self
+                .queue_stored_message_action(turn, action_index, action, approval_id)
+                .map(Into::into);
+        }
         let acceptance = if *expect_reply {
             self.accept_tracked_runtime_message(turn, envelope, message_scope, now_ms)
+        } else if dependency {
+            self.message_service_mut().accept_dependency_reply(
+                &sender.agent_id,
+                envelope,
+                message_scope,
+                now_ms,
+            )
         } else {
             self.control.message_service_mut().accept_at_with_scope(
                 &sender.agent_id,

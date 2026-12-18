@@ -506,10 +506,11 @@ impl MessageService {
     /// Removes only rows already proven complete by the caller.
     pub(super) fn release_completed_pending_sequences(&mut self, completed: Vec<MessageSequence>) {
         for sequence in completed {
-            if let Some(queued) = self.pending.remove(&sequence)
-                && !self.queue.iter().any(|row| row.sequence == sequence)
-            {
-                self.remove_queue_indexes(&queued);
+            if let Some(queued) = self.pending.remove(&sequence) {
+                self.pending_release_generation = self.pending_release_generation.saturating_add(1);
+                if !self.queue.iter().any(|row| row.sequence == sequence) {
+                    self.remove_queue_indexes(&queued);
+                }
             }
         }
         self.prune_accepted_messages_to_retained_queue();

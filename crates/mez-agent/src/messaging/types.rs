@@ -774,6 +774,10 @@ pub struct MessageService {
     /// Pending delivery references share the canonical occurrence with replay.
     /// No payload is cloned when its optional replay reference is evicted.
     pub(super) pending: BTreeMap<MessageSequence, Arc<QueuedEnvelope>>,
+    /// Local pressure wake only. Never restored or used as admission authority.
+    pub(super) pending_release_generation: u64,
+    /// Actor-owned admission policy, never selected by a frame or snapshot.
+    pub(super) reserve_dependency_capacity: bool,
     /// Destination-owned custody policy, never supplied by message snapshots.
     pub(super) pending_limits: PendingDeliveryLimits,
     /// Trusted original-root policy and allocation accounting, never serialized.

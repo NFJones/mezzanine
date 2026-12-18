@@ -9,6 +9,12 @@
 use super::*;
 
 impl MessageService {
+    /// Activate the native actor's bounded reverse-dependency reserve. This
+    /// narrows bulk admission only; existing accepted rows stay charged.
+    pub fn enable_dependency_reserve(&mut self) {
+        self.reserve_dependency_capacity = true;
+    }
+
     /// Checks exact occurrence commit evidence without inferring it from a
     /// mutable cursor. Poison preserves custody and fails closed for selection.
     pub(super) fn recipient_has_committed(
@@ -37,6 +43,7 @@ impl MessageService {
         &self,
         incoming: &[(AgentId, MessageSequence)],
         payload_bytes: usize,
+        dependency: bool,
     ) -> Result<()> {
         let mut bytes = payload_bytes;
         let mut obligations = incoming.len();
@@ -55,9 +62,21 @@ impl MessageService {
                 entry.1 = entry.1.saturating_add(queued.envelope.payload_bytes);
             }
         }
-        if self.pending.len() >= self.custody_limits().messages
-            || bytes > self.custody_limits().payload_bytes
-            || obligations > self.custody_limits().recipient_obligations
+        let mut limits = self.custody_limits();
+        if self.reserve_dependency_capacity
+            && !(dependency && incoming.len() == 1 && payload_bytes <= 16 * 1024)
+        {
+            // Scale down only on narrowed fixture policies. Never consume the
+            // final ordinary slot or make an otherwise valid lone body unfit.
+            limits.messages -= 16.min(limits.messages / 4);
+            limits.recipient_obligations -= 64.min(limits.recipient_obligations / 4);
+            if !self.pending.is_empty() {
+                limits.payload_bytes -= (256 * 1024).min(limits.payload_bytes / 8);
+            }
+        }
+        if self.pending.len() >= limits.messages
+            || bytes > limits.payload_bytes
+            || obligations > limits.recipient_obligations
             || per_recipient.values().any(|(count, bytes)| {
                 *count > self.custody_limits().per_recipient
                     || self

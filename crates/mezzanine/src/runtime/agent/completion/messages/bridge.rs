@@ -25,7 +25,7 @@ pub(in crate::runtime::agent) struct BridgeSource {
     recipient_conversation: Option<String>,
     sender_incarnation: MessageNativeIncarnation,
     recipient_incarnation: Option<MessageNativeIncarnation>,
-    sequence: u64,
+    pub(super) sequence: u64,
     pub(in crate::runtime::agent) text_bytes: usize,
 }
 

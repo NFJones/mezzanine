@@ -369,6 +369,30 @@ impl RuntimeSessionService {
     /// A new helper result gate restricts an earlier question's baseline even
     /// when both questions share the same still-live parent turn.
     fn joined_coordination_has_active_question(&self, turn_id: &str) -> bool {
+        self.joined_question_for(turn_id, None)
+    }
+
+    /// Scheduling evidence only: this response must belong to the original
+    /// parent and address the child whose question still permits dialogue.
+    pub(in crate::runtime::agent) fn unblocks_joined_question(
+        &self,
+        turn: &AgentTurnRecord,
+        target: &str,
+    ) -> bool {
+        let id = &turn.turn_id;
+        !self.agent_turn_is_human_paused(id)
+            && self.agent.joined_coordination.get(id).is_some_and(|owner| {
+                owner.turn.agent_id == turn.agent_id
+                    && owner.turn.conversation_id == turn.conversation_id
+                    && owner.turn.started_at_unix_seconds == turn.started_at_unix_seconds
+                    && owner.applying_group.as_ref().is_some_and(|group| {
+                        self.agent_turn_current_response_group(id) == Some(group)
+                    })
+            })
+            && self.joined_question_for(id, Some(target))
+    }
+
+    fn joined_question_for(&self, turn_id: &str, target: Option<&str>) -> bool {
         let Some(owner) = self.agent.joined_coordination.get(turn_id) else {
             return false;
         };
@@ -376,7 +400,10 @@ impl RuntimeSessionService {
             && !owner.end_requested
             && self.joined_coordination_parent_current(turn_id)
             && owner.questions.values().any(|question| {
-                self.joined_coordination_question_child_current(&question.dependency)
+                target.is_none_or(|id| {
+                    question.dependency.child_agent_id == id
+                        && !self.agent_turn_is_human_paused(&question.dependency.child_turn_id)
+                }) && self.joined_coordination_question_child_current(&question.dependency)
                     && self
                         .agent
                         .joined_subagent_dependencies

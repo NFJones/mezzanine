@@ -119,8 +119,14 @@ impl MessageService {
         now_ms: u64,
         reservation: MessageAcceptanceReservation,
     ) -> Result<(Delivery, MessageAcceptanceProof)> {
-        let (delivery, proof) =
-            self.accept_with_optional_proof(sender, envelope, scope, now_ms, Some(reservation))?;
+        let (delivery, proof) = self.accept_with_optional_proof(
+            sender,
+            envelope,
+            scope,
+            now_ms,
+            Some(reservation),
+            false,
+        )?;
         // The selected transaction constructs proof before enqueue and has no
         // successful duplicate path. Absence indicates a programming error.
         let proof = proof.ok_or_else(|| {

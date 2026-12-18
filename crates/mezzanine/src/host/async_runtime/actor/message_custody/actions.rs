@@ -11,11 +11,19 @@ use crate::runtime::{
     RuntimeBudgetStoredMessagePermit, RuntimeMessageActionSource,
 };
 
-pub(super) struct StoredSendBudgetReader {
+pub(in crate::host::async_runtime) struct StoredSendBudgetReader {
     source: RuntimeMessageActionSource,
     failure: RuntimeBudgetActivityFailure,
     pub(super) task:
         std::sync::Arc<tokio::sync::Mutex<tokio::task::JoinHandle<Box<RuntimeBudgetNativeClaim>>>>,
+}
+
+impl std::fmt::Debug for StoredSendBudgetReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredSendBudgetReader")
+            .field("source", &self.source)
+            .finish_non_exhaustive()
+    }
 }
 
 #[cfg(test)]
@@ -57,25 +65,31 @@ impl AsyncRuntimeSessionActor {
         receiver
     }
 
+    pub(super) fn send_admission_ready(&self) -> bool {
+        self.message_state.send_reader.is_none()
+            && self.message_state.send_shutdown.is_none()
+            && !self.service.message_restore_pending()
+            && self.message_custody.as_ref().is_none_or(|o| {
+                o.wake.is_none()
+                    && o.pending.is_none()
+                    && o.failure.is_none()
+                    && o.shutdown.is_none()
+            })
+    }
+
     /// Selects at most one queued original when the actual root lane is idle.
     /// Errors before issuance settle only an unaccepted original; issued errors
     /// remain under Pending::Action until actual positive/refusal reconciliation.
     pub(super) fn pump_stored_message_actions(&mut self) {
-        if let Err(error) = self.service.recover_stored_message_continuations()
-            && let Some(owner) = self.message_custody.as_mut()
-        {
-            owner.failure.get_or_insert(error);
+        if let Err(error) = self.service.recover_stored_message_continuations() {
+            if let Some(owner) = self.message_custody.as_mut() {
+                owner.failure.get_or_insert(error);
+            } else {
+                self.message_state.send_failure.get_or_insert(error);
+            }
         }
         self.pump_native_message_continuity();
-        let Some(owner) = self.message_custody.as_mut() else {
-            return;
-        };
-        if owner.wake.is_some()
-            || owner.pending.is_some()
-            || owner.failure.is_some()
-            || owner.shutdown.is_some()
-            || owner.stored_send_budget_reader.is_some()
-        {
+        if !self.send_admission_ready() {
             return;
         }
         let Some(source) = self
@@ -86,6 +100,18 @@ impl AsyncRuntimeSessionActor {
         else {
             return;
         };
+        let now = super::super::coalesce::async_runtime_current_unix_millis();
+        match self.service.preflight_message_source(&source, now) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.notify_event_delivery();
+                return;
+            }
+            Err(error) => {
+                self.message_state.send_failure.get_or_insert(error);
+                return;
+            }
+        }
         match self.service.prepare_budget_stored_message_claim(&source) {
             RuntimeBudgetNativeClaimPreparation::Disabled => {
                 self.issue_stored_message_action(source, None)
@@ -96,8 +122,11 @@ impl AsyncRuntimeSessionActor {
             RuntimeBudgetNativeClaimPreparation::Work(work) => {
                 let failure = work.failure_capture();
                 #[cfg(test)]
-                let gate = owner.stored_send_reader_gate.take();
-                owner.stored_send_budget_reader = Some(StoredSendBudgetReader {
+                let gate = self
+                    .message_custody
+                    .as_mut()
+                    .and_then(|o| o.stored_send_reader_gate.take());
+                self.message_state.send_reader = Some(StoredSendBudgetReader {
                     source,
                     failure,
                     task: std::sync::Arc::new(tokio::sync::Mutex::new(
@@ -121,10 +150,7 @@ impl AsyncRuntimeSessionActor {
         &mut self,
         result: std::result::Result<Box<RuntimeBudgetNativeClaim>, tokio::task::JoinError>,
     ) {
-        let Some(owner) = self.message_custody.as_mut() else {
-            return;
-        };
-        let Some(reader) = owner.stored_send_budget_reader.take() else {
+        let Some(reader) = self.message_state.send_reader.take() else {
             return;
         };
         #[cfg(test)]
@@ -144,10 +170,7 @@ impl AsyncRuntimeSessionActor {
             }
         };
         if let Some(permit) = permit
-            && owner.pending.is_none()
-            && owner.wake.is_none()
-            && owner.failure.is_none()
-            && owner.shutdown.is_none()
+            && self.send_admission_ready()
         {
             self.issue_stored_message_action(reader.source, Some(permit));
         } else {
@@ -155,6 +178,7 @@ impl AsyncRuntimeSessionActor {
                 .defer_stored_message_budget_claim(&reader.source);
             #[cfg(test)]
             if let Some(denial) = denial
+                && let Some(owner) = self.message_custody.as_mut()
                 && let Some(probe) = owner.stored_send_denial_probe.take()
             {
                 let _ = probe.send(denial);
@@ -167,12 +191,33 @@ impl AsyncRuntimeSessionActor {
         source: RuntimeMessageActionSource,
         budget: Option<RuntimeBudgetStoredMessagePermit>,
     ) {
+        let now_ms = super::super::coalesce::async_runtime_current_unix_millis();
         let Some(owner) = self.message_custody.as_mut() else {
+            match self.service.resume_volatile_send(&source, now_ms, budget) {
+                Ok(true) => {
+                    self.deliver_stored_message_action_input();
+                    self.notify_message_delivery();
+                    if let Err(error) = self.queue_peer_message_delivery_timer_if_needed(now_ms) {
+                        self.message_state.send_failure.get_or_insert(error);
+                    }
+                }
+                Ok(false) => self.notify_event_delivery(),
+                Err(error) => {
+                    self.message_state.send_failure.get_or_insert(error);
+                }
+            }
+            // A committed delivery and a sender-side projection error are
+            // independent. The exact group retains any projection failure.
+            if self.service.stored_message_action_outcome_is_owned(&source)
+                && let Err(error) = self.service.project_stored_message_action(&source)
+            {
+                self.message_state.send_failure.get_or_insert(error);
+            }
             return;
         };
-        let now_ms = super::super::coalesce::async_runtime_current_unix_millis();
-        let admission = match self.service.prepare_stored_message_action(&source, now_ms) {
-            Ok(admission) => admission,
+        let admission = match self.service.select_stored_message_action(&source, now_ms) {
+            Ok(Some(admission)) => admission,
+            Ok(None) => return,
             Err(error) => {
                 let result = self
                     .service

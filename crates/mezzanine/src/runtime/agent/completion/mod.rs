@@ -163,10 +163,16 @@ impl fmt::Debug for ExternalCompletionReceipt {
 pub(super) struct RuntimeCompletionSettlements {
     /// Internal actor root enables original native message-source deferral.
     message_storage_enabled: bool,
+    /// Only an actor with a live admission pump may retain unissued sends.
+    message_pressure_enabled: bool,
+    #[cfg(test)]
+    short_pressure_deadline: bool,
     /// Shutdown fences fresh semantic sources without revoking issued custody.
     message_storage_stopping: bool,
     /// FIFO allocation for bounded native source admission.
     next_message_source: u64,
+    /// Last recipient in each admission class, plus accepted reply burst.
+    message_rotation: messages::AdmissionRotation,
     /// Actual original group identities awaiting fair scheduler re-admission.
     message_continuations: BTreeMap<String, std::sync::Arc<()>>,
     /// Exact original message sources share group lifetime and failed backing.

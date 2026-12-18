@@ -333,6 +333,17 @@ struct Inner {
 pub(crate) struct MmpCustodyRoot(Arc<Inner>);
 
 impl MmpCustodyRoot {
+    /// Only a scheduling hint for the original actor. Even a verified untouched
+    /// plan must go through recovery and actual paired refusal before release.
+    pub(crate) fn joined_quota_refusal(&self) -> bool {
+        self.0.state.lock().is_ok_and(|state| matches!(&*state,
+            State::Joined { admission, result: Ok(written), .. }
+                if !admission.recovery && written.unwritten
+                    && matches!(&written.outcome, MessageAcceptanceWriteOutcome::Unknown(error)
+                        if error.error().kind() == mez_agent::messaging::MessageErrorKind::Capacity)
+                    && written.anchor.as_ref().is_ok_and(|anchor| anchor.same_position(&admission.plan))))
+    }
+
     /// Reports whether an actually joined uncertain original may be considered
     /// for a guarded ACK. This status alone grants neither absence nor rebase.
     pub fn can_yield_acknowledgement(&self) -> Result<bool> {

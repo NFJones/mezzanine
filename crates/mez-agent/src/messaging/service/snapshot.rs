@@ -414,6 +414,8 @@ impl MessageService {
             accepted_messages,
             queue,
             pending,
+            pending_release_generation: 0,
+            reserve_dependency_capacity: false,
             pending_limits,
             storage_custody: None,
             queued_by_sequence: Default::default(),

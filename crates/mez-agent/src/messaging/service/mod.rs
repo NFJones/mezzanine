@@ -200,6 +200,8 @@ impl MessageService {
             accepted_messages: HashMap::new(),
             queue: VecDeque::new(),
             pending: Default::default(),
+            pending_release_generation: 0,
+            reserve_dependency_capacity: false,
             pending_limits: PendingDeliveryLimits::default(),
             storage_custody: None,
             queued_by_sequence: Default::default(),
@@ -263,7 +265,20 @@ impl MessageService {
         scope: MessageScope,
         now_ms: u64,
     ) -> Result<Delivery> {
-        self.accept_with_optional_proof(connection_agent, envelope, scope, now_ms, None)
+        self.accept_with_optional_proof(connection_agent, envelope, scope, now_ms, None, false)
+            .map(|(delivery, _)| delivery)
+    }
+
+    /// Trusted native adapter only, after checking the exact waiting owner.
+    /// A frame or an envelope correlation alone cannot select this route.
+    pub fn accept_dependency_reply(
+        &mut self,
+        sender: &AgentId,
+        envelope: Envelope,
+        scope: MessageScope,
+        now_ms: u64,
+    ) -> Result<Delivery> {
+        self.accept_with_optional_proof(sender, envelope, scope, now_ms, None, true)
             .map(|(delivery, _)| delivery)
     }
 
@@ -278,6 +293,7 @@ impl MessageService {
         scope: MessageScope,
         now_ms: u64,
         proof_budget: Option<MessageAcceptanceReservation>,
+        dependency: bool,
     ) -> Result<(Delivery, Option<MessageAcceptanceProof>)> {
         self.require_storage_scope(None)?;
         validate_protocol(envelope.protocol)?;
@@ -345,7 +361,13 @@ impl MessageService {
         let proof = proof_budget
             .map(|budget| self.reserve_acceptance_proof(&envelope, &recipient_bindings, budget))
             .transpose()?;
-        let source = self.enqueue(Arc::new(envelope), audience, recipient_bindings, now_ms)?;
+        let source = self.enqueue(
+            Arc::new(envelope),
+            audience,
+            recipient_bindings,
+            now_ms,
+            dependency,
+        )?;
 
         let sequence = source.sequence;
         let message_id = source.envelope.id.clone();

@@ -1827,6 +1827,24 @@ impl RuntimeSessionService {
                 runtime_agent_turn_state_name(execution.terminal_state)
             ),
         )?;
+        if execution.terminal_state == AgentTurnState::Running
+            && execution.action_results[result_index].action_type == "send_message"
+            && self.message_completion_pending(&turn.turn_id)
+        {
+            // Both direct and writer-ordered approvals arrive here after the
+            // original grant was consumed. Never keep a provider slot for mail.
+            self.agent_turn_executions_mut()
+                .insert(turn.turn_id.clone(), execution);
+            self.agent.agent_scheduler.wait_running(&turn.turn_id)?;
+            self.agent
+                .pending_agent_provider_tasks
+                .remove(&turn.turn_id);
+            self.agent_turn_ledger_mut()
+                .finish_turn(&turn.turn_id, AgentTurnState::Blocked)?;
+            self.reconcile_active_turn_sleep_inhibition();
+            self.start_ready_agent_turns()?;
+            return Ok(Some(1));
+        }
         if self.runtime_budget_assembly_enabled()
             && execution.terminal_state == AgentTurnState::Blocked
             && (execution.action_results[result_index].action_type == "config_change"

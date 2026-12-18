@@ -238,6 +238,7 @@ impl AsyncRuntimeSessionActor {
         // Lane-local queues make every accepted request visible to the fair
         // scheduler immediately. Their fixed reservations sum exactly to the
         // configured bound while preserving urgent and interactive admission.
+        service.enable_message_pressure_admission();
         let request_ingress = Arc::new(std::sync::Mutex::new(Default::default()));
         let request_ingress_notify = Arc::new(Notify::new());
         let sender = crate::host::async_runtime::config::AsyncRuntimeRequestSender {
@@ -313,6 +314,9 @@ impl AsyncRuntimeSessionActor {
                 crate::host::async_runtime::config::AsyncRuntimeMessageState {
                     raw_identities: Default::default(),
                     leases: Default::default(),
+                    send_reader: None,
+                    send_failure: None,
+                    send_shutdown: None,
                     delivery_notify: message_delivery_notify,
                     shutdown_result: None,
                     #[cfg(test)]

@@ -145,7 +145,9 @@ impl MessageService {
         // original can leave pending custody, while optional replay may retain
         // it. The positive identity continues charging source metadata itself.
         if complete {
-            self.pending.remove(&row.sequence);
+            if self.pending.remove(&row.sequence).is_some() {
+                self.pending_release_generation = self.pending_release_generation.saturating_add(1);
+            }
             if !self
                 .queue
                 .iter()

@@ -544,6 +544,64 @@ impl RuntimeSessionService {
         Ok(())
     }
 
+    /// The reserve is for a small direct answer to the exact live selected
+    /// recipient edge. This is admission only, never a reply or wake receipt.
+    pub(in crate::runtime) fn unblocks_message_wait(
+        &self,
+        sender: &mez_core::ids::AgentId,
+        target: &mez_core::ids::AgentId,
+        correlation: &str,
+    ) -> bool {
+        let waits = &self.agent.request_waits;
+        let ledger = self.message_service();
+        waits.edges.iter().any(|(id, edge)| {
+            let Some(receipt) = waits.requests.receipt(edge.generation) else {
+                return false;
+            };
+            let proof = receipt.proof();
+            if proof.message_id() != correlation
+                || &receipt.origin().agent_id != target
+                || proof.recipients().nth(edge.recipient) != Some(sender)
+                || !ledger.acceptance_sender_is_current(proof)
+                || !ledger.acceptance_recipient_is_current(proof, sender)
+                || waits
+                    .recipients
+                    .get(&edge.generation)
+                    .and_then(|slots| slots.get(edge.recipient))
+                    .is_none_or(|slot| slot.outcome.is_some())
+            {
+                return false;
+            }
+            let Some(turn) = self.agent_turn_ledger().turn(id) else {
+                return false;
+            };
+            turn.state == AgentTurnState::Blocked
+                && turn.started_at_unix_seconds == edge.started
+                && target.as_str() == turn.agent_id
+                && turn.conversation_id == receipt.origin().conversation_id
+                && !self.agent_turn_is_human_paused(id)
+                && self
+                    .agent_shell_store()
+                    .get(&turn.pane_id)
+                    .is_some_and(|s| s.session_id == turn.conversation_id)
+                && waits
+                    .anchors
+                    .get(&edge.generation)
+                    .is_some_and(|a| self.request_parent_anchor_is_current(turn, a))
+                && self.agent_turn_executions().get(id).is_some_and(|e| {
+                    e.action_results
+                        .iter()
+                        .any(|r| r.action_type == "wait" && r.status == ActionStatus::Running)
+                })
+                && !ledger.has_pending_acceptance_reply(
+                    proof,
+                    sender,
+                    super::current_unix_millis(),
+                    |mail| !crate::runtime::control::runtime_owned_bridge_message(mail),
+                )
+        })
+    }
+
     /// Records only genuinely committed ordinary send occurrences. Correlation
     /// is compared after exact original sender/recipient interval authentication.
     pub(super) fn record_request_reply_commit(

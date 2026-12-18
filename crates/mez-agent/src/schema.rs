@@ -810,7 +810,7 @@ fn maap_send_message_action_schema() -> serde_json::Value {
         [
             (
                 "expect_reply",
-                serde_json::json!({"type":"boolean", "default":false, "description":"Reserve bounded local request evidence at send acceptance for a later targeted wait. Default false keeps ordinary message behavior. Tracking capacity rejection applies before sending."}),
+                serde_json::json!({"type":"boolean", "default":false, "description":"Reserve bounded local request evidence at send acceptance for a later targeted wait. Default false keeps ordinary message behavior. Tracking capacity rejection applies before sending. Pending sends retain the original action. Do not resend for pressure or a missing reply; inspect prior results after an explicit unaccepted capacity refusal."}),
             ),
             (
                 "recipient",

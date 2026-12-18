@@ -390,6 +390,13 @@ window ids are accepted compatibility forms. Delivery is one-way: a reply
 arrives as injected peer-message context in the recipient's own turn, never as
 another action result for the sender.
 
+A native send can remain pending under queue pressure. The actor retains the
+original action and releases the provider slot. Do not issue a duplicate. If
+pressure persists for 30 seconds, a proven refusal can return `capacity` with
+`accepted: false` for a same-turn decision. Inspect earlier results before
+choosing independent work or a new authorized message. A successful acceptance
+is not a delivery receipt or evidence that the recipient finished its task.
+
 The action's top-level `scope` selects the delivery audience independently of
 the `recipient` selector. Omitted or `null` scope means `project`: delivery is
 limited to the authenticated sender's trusted project membership. A sender

@@ -24,6 +24,84 @@ fn binding_bytes<'a>(ids: impl Iterator<Item = &'a str>) -> usize {
 }
 
 impl MessageService {
+    /// Monotonic same-ledger release signal. A changed value only permits a
+    /// fresh capacity check, never acceptance or a recipient substitution.
+    pub fn pending_release_generation(&self) -> u64 {
+        self.pending_release_generation
+    }
+
+    /// Capture bounded, opaque selection evidence before parking a native
+    /// action. The actual reservation still resolves policy independently.
+    pub fn admission_recipients(
+        &self,
+        sender: &AgentId,
+        recipient: &Recipient,
+        scope: MessageScope,
+    ) -> Result<Vec<MessageSenderRegistration>> {
+        let identity = self
+            .registered
+            .get(sender)
+            .filter(|_| !self.lease_registrations.contains(sender))
+            .ok_or_else(|| MessageError::forbidden("unregistered agent connection"))?;
+        let audience = resolve_message_audience(identity, scope)?;
+        self.selected_recipient_bindings(recipient, &audience)?
+            .into_iter()
+            .map(|(id, _)| {
+                self.capture_sender_registration(&id)
+                    .ok_or_else(|| MessageError::invalid_state("missing recipient registration"))
+            })
+            .collect()
+    }
+
+    /// Refuse changed fanout, including re-registration at an equal sequence
+    /// floor. False is temporary pending pressure, not an issued reservation.
+    pub fn pending_admission_ready(
+        &self,
+        envelope: &Envelope,
+        scope: MessageScope,
+        original: &[MessageSenderRegistration],
+        dependency: bool,
+    ) -> Result<bool> {
+        let audience = resolve_message_audience(&envelope.sender, scope)?;
+        let bindings = self.capture_recipient_bindings(envelope, &audience)?;
+        if bindings.is_empty()
+            || bindings.len() != original.len()
+            || bindings.iter().zip(original).any(|((id, _), token)| {
+                id != token.agent_id() || !self.sender_registration_is_current(token)
+            })
+        {
+            return Err(MessageError::new(
+                MessageErrorKind::NotFound,
+                MMP_UNDELIVERABLE_MESSAGE,
+            ));
+        }
+        // A release can never enlarge a hard ceiling. Leave these cases to
+        // ordinary admission for their precise, non-retryable refusal.
+        let limits = self.custody_limits();
+        let size = envelope.payload.len();
+        let bulk_reserve = if self.reserve_dependency_capacity && !dependency {
+            64.min(limits.recipient_obligations / 4)
+        } else {
+            0
+        };
+        if size > limits.payload_bytes
+            || bindings.len() > limits.recipient_obligations - bulk_reserve
+            || self
+                .storage_custody
+                .as_ref()
+                .map_or(size > self.retention_bytes, |policy| {
+                    size > policy.limits.per_recipient_payload_bytes
+                })
+        {
+            return Ok(true);
+        }
+        match self.reserve_pending_delivery(&bindings, size, dependency) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == MessageErrorKind::Capacity => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Uses larger retained-slot ceilings only under an original-root policy;
     /// combined metadata reservations still bound header and binding totals.
     fn recipient_binding_limits(&self) -> (usize, usize) {
@@ -46,11 +124,19 @@ impl MessageService {
         envelope: &Envelope,
         audience: &ResolvedMessageAudience,
     ) -> Result<Vec<(AgentId, MessageSequence)>> {
+        self.selected_recipient_bindings(&envelope.recipient, audience)
+    }
+
+    fn selected_recipient_bindings(
+        &self,
+        recipient: &Recipient,
+        audience: &ResolvedMessageAudience,
+    ) -> Result<Vec<(AgentId, MessageSequence)>> {
         let mut bindings = Vec::new();
         let mut bytes = 0usize;
         for identity in self.registered.values().filter(|identity| {
             self.recipient_is_available(&identity.agent_id)
-                && recipient_matches(identity, &envelope.recipient)
+                && recipient_matches(identity, recipient)
                 && audience_matches(identity, audience)
         }) {
             bytes =

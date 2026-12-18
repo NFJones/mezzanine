@@ -18679,6 +18679,36 @@ identity/discovery/presence/receive requests keep their existing audited adapter
 These internal raw paths do not enable durable native/bridge ingress, native
 context/dedup/restore, supervisory abort retention or complete quotas/control.
 
+Native actor admission under pending-delivery pressure MUST retain the original
+authorized action, turn, approval, and exact registration and conversation
+bindings, without occupying a provider slot. This is an unaccepted source, not
+an ACK, request edge, accepted sequence or permission to rerun an effect. A
+capacity wake MUST recheck current ownership, pause, deadlines, audience and
+execution gates. A changed target MUST NOT inherit the send. Only one pressure
+waiter per turn may advance; other staged actions remain in their original group.
+Pressure waiters share the stricter semantic-source ceiling below and charge at
+most 4 MiB payload and 1 MiB metadata in aggregate. Ordinary waiters leave two
+waiter positions, 32 KiB payload and 8 KiB metadata for dependency replies.
+
+Only a direct untracked reply of at most 16 KiB to a current reverse request
+edge or eligible original joined question MAY use dependency headroom. Text,
+priority, correlation alone and bridge traffic confer no such right. Within the
+pending limits, ordinary admission leaves up to 16 occurrences, 64 obligations
+and 256 KiB for these replies (at most one quarter of count limits and one
+eighth of payload capacity; the first body may use the full byte limit).
+Per-recipient limits remain absolute. Rotate eligible destinations within each
+class; when both classes remain eligible, at most three dependency admissions
+may precede an ordinary admission. Selection alone does not spend a rotation.
+
+After 30 seconds of pending pressure the actor MUST recheck the original before
+offering bounded same-turn correction. Actual capacity takes precedence. A
+proven refusal records failed, capacity, accepted=false; a replacement action
+does not renew the pressure timer in the same release generation. Storage
+backoff uses the original worker lane (1–30 seconds); once due for recovery,
+reconcile on the next retry. A diagnostic or timeout MUST NOT release issued
+ownership. A matching commit wins; only verified absence or complete abort can
+settle noncommit. No timeout grants automatic replay or bypasses a sibling gate.
+
 With an explicitly registered internal actor root, runtime-authored initial
 spawn status, later task status and terminal-result references MUST use that
 same lower acceptance lane, never successful memory-only fallback. One optional

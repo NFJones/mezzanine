@@ -604,6 +604,7 @@ impl RuntimeSessionService {
 
     /// Removes all request-recovery attempt counters owned by one turn.
     pub(crate) fn clear_agent_failure_feedback_attempts_for_turn(&mut self, turn_id: &str) {
+        self.agent.message_pressure_decisions.remove(turn_id);
         let scoped_prefix = format!("{turn_id}:");
         self.agent
             .agent_turn_failure_feedback_attempts

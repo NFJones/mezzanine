@@ -31,6 +31,10 @@ pub(super) struct AsyncRuntimeMessageState {
     /// retained for critical final shutdown reporting.
     pub(super) raw_identities: HashSet<AgentId>,
     pub(super) leases: super::actor::delivery_lease::DeliveryLeases,
+    /// Admission accounting belongs to the actor even without a disk root.
+    pub(super) send_reader: Option<super::actor::message_custody::StoredSendBudgetReader>,
+    pub(super) send_failure: Option<MezError>,
+    pub(super) send_shutdown: Option<tokio::sync::oneshot::Sender<Result<RuntimeLifecycleState>>>,
     /// Shared signal for all message-delivery waiters; never replaced on hello.
     pub(super) delivery_notify: Arc<Notify>,
     /// Final cleanup evidence survives a dropped shutdown reply.

@@ -209,7 +209,12 @@ fn request_bound_matching_reply_before_and_after_park_completes_same_turn() {
                     .state,
                 AgentTurnState::Blocked
             );
+            let requester = mez_core::ids::AgentId::opaque(parent.agent_id.clone()).unwrap();
+            assert!(service.unblocks_message_wait(&peer.agent_id, &requester, &message));
+            assert!(!service.unblocks_message_wait(&peer.agent_id, &requester, "other"));
+            assert!(!service.unblocks_message_wait(&requester, &requester, &message));
             reply(&mut service, &parent, &peer, "late-reply", Some(&message));
+            assert!(!service.unblocks_message_wait(&peer.agent_id, &requester, &message));
         }
         assert_eq!(
             service
@@ -229,6 +234,102 @@ fn request_bound_matching_reply_before_and_after_park_completes_same_turn() {
         );
         finish(&mut service, &parent);
     }
+}
+
+/// The ordinary pool is saturated with real unacknowledged deliveries. A raw
+/// send with the correct correlation still cannot consume the reserved slot.
+#[test]
+fn request_bound_reverse_reply_uses_last_reserved_slot_only_for_live_wait() {
+    let (mut service, parent, peer, _) =
+        fixture_with_primary_pending_limits(Some(mez_agent::messaging::PendingDeliveryLimits {
+            messages: 4,
+            per_recipient: 4,
+            ..Default::default()
+        }));
+    service.enable_message_pressure_admission();
+    let request = send(&mut service, &parent, peer.agent_id.as_str(), true);
+    wait(&mut service, &parent, &request, None);
+    let requester = AgentId::opaque(parent.agent_id.clone()).unwrap();
+    let sink = service
+        .message_service_mut()
+        .register_agent(None, None, "bulk", vec![]);
+    let envelope = |id: &str, target: &AgentId| Envelope {
+        protocol: "mmp/1",
+        id: id.into(),
+        message_type: "send".into(),
+        time: "fixture:competition".into(),
+        sender: peer.clone(),
+        recipient: mez_agent::messaging::Recipient::Agent(target.clone()),
+        correlation_id: Some(request.clone()),
+        ttl_ms: None,
+        content_type: "text/plain; charset=utf-8".into(),
+        payload: "answer".into(),
+        extension_fields: vec![],
+    };
+    for id in ["bulk-1", "bulk-2"] {
+        service
+            .message_service_mut()
+            .accept_at_with_scope(
+                &peer.agent_id,
+                envelope(id, &sink.agent_id),
+                MessageScope::Session,
+                current_unix_millis(),
+            )
+            .unwrap();
+    }
+    let refusal = service
+        .message_service_mut()
+        .accept_at_with_scope(
+            &peer.agent_id,
+            envelope("raw", &requester),
+            MessageScope::Session,
+            current_unix_millis(),
+        )
+        .unwrap_err();
+    assert_eq!(
+        refusal.kind(),
+        mez_agent::messaging::MessageErrorKind::Capacity
+    );
+    assert!(service.unblocks_message_wait(&peer.agent_id, &requester, &request));
+    let mut oversized = envelope("oversize", &requester);
+    oversized.payload = "x".repeat(16 * 1024 + 1);
+    assert!(
+        service
+            .message_service_mut()
+            .accept_dependency_reply(
+                &peer.agent_id,
+                oversized,
+                MessageScope::Session,
+                current_unix_millis()
+            )
+            .is_err()
+    );
+    service
+        .message_service_mut()
+        .accept_dependency_reply(
+            &peer.agent_id,
+            envelope("answer", &requester),
+            MessageScope::Session,
+            current_unix_millis(),
+        )
+        .unwrap();
+    assert!(!service.unblocks_message_wait(&peer.agent_id, &requester, &request));
+    assert!(
+        service
+            .message_service_mut()
+            .accept_dependency_reply(
+                &peer.agent_id,
+                envelope("overflow", &requester),
+                MessageScope::Session,
+                current_unix_millis()
+            )
+            .is_err()
+    );
+    service
+        .deliver_pending_runtime_agent_messages(current_unix_millis())
+        .unwrap();
+    assert_eq!(service.tracked_message_request_usage(), ((0, 0, 0), 0));
+    finish(&mut service, &parent);
 }
 
 /// Unrelated mail and a foreign sender's exact correlation may resume inference

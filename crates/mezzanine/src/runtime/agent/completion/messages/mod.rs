@@ -15,6 +15,8 @@ use std::sync::Arc;
 mod admission;
 pub(super) mod bridge;
 mod continuation;
+mod pressure;
+pub(super) use pressure::AdmissionRotation;
 mod projection;
 
 /// Same-runtime source identity; tuple labels alone never authorize completion.
@@ -85,6 +87,9 @@ pub(super) struct MessageCompletionReceipt {
     source: RuntimeMessageActionSource,
     // Admission order only; never part of the source or its completion identity.
     sequence: u64,
+    original_order: u64,
+    payload_bytes: usize,
+    dependency: bool,
     group_identity: Arc<()>,
     pub(super) owner: ExternalCompletionOwner,
     turn: AgentTurnRecord,
@@ -97,6 +102,14 @@ pub(super) struct MessageCompletionReceipt {
     budget_offer: Option<Arc<()>>,
     budget_claim: RuntimeBudgetEffectClaim,
     budget_retry_at: Option<std::time::Instant>,
+    /// Opaque, same-runtime selection. Equal public IDs cannot replace it.
+    recipients: Vec<mez_agent::messaging::MessageSenderRegistration>,
+    native_recipients: Vec<Option<(String, mez_agent::messaging::MessageNativeIncarnation)>>,
+    sender_epoch: mez_agent::messaging::MessageNativeIncarnation,
+    pressure: Option<PendingAdmission>,
+    /// Time to switch from retrying this original to exact reconciliation.
+    reconcile_at: Option<std::time::Instant>,
+    quota_recovery: bool,
     /// Exact preparation revision remains as inert duplicate provenance.
     admission_identity: Option<Arc<()>>,
     /// Payload-free lower cancellation ownership until an outcome transfers.
@@ -107,6 +120,12 @@ pub(super) struct MessageCompletionReceipt {
     result: Option<ActionResult>,
     failure: Option<MezError>,
 }
+struct PendingAdmission {
+    generation: u64,
+    // No further timer after this turn already chose how to recover.
+    deadline: Option<std::time::Instant>,
+}
+
 impl fmt::Debug for MessageCompletionReceipt {
     /// Generic diagnostics reveal ownership and stages without source text.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -119,6 +138,58 @@ impl fmt::Debug for MessageCompletionReceipt {
 }
 
 impl RuntimeSessionService {
+    pub(crate) fn enable_message_pressure_admission(&mut self) {
+        self.agent.completion_settlements.message_pressure_enabled = true;
+        self.message_service_mut().enable_dependency_reserve();
+    }
+
+    pub(in crate::runtime::agent) fn is_dependency_send(
+        &self,
+        turn: &AgentTurnRecord,
+        action: &AgentAction,
+        sender: &AgentId,
+    ) -> bool {
+        let AgentActionPayload::SendMessage {
+            recipient,
+            correlation_id,
+            payload,
+            expect_reply: false,
+            ..
+        } = &action.payload
+        else {
+            return false;
+        };
+        let Ok(mez_agent::messaging::Recipient::Agent(target)) =
+            runtime_message_recipient(recipient)
+        else {
+            return false;
+        };
+        payload.len() <= 16 * 1024
+            && sender.as_str() == turn.agent_id
+            && (correlation_id
+                .as_deref()
+                .is_some_and(|id| self.unblocks_message_wait(sender, &target, id))
+                || self.unblocks_joined_question(turn, target.as_str()))
+    }
+
+    fn source_unblocks_wait(&self, r: &MessageCompletionReceipt) -> bool {
+        self.is_dependency_send(&r.turn, &r.action, r.registration.agent_id())
+    }
+
+    pub(in crate::runtime) fn message_pressure_enabled(&self) -> bool {
+        self.agent.completion_settlements.message_pressure_enabled
+    }
+
+    fn native_send_target(
+        &self,
+        id: &AgentId,
+    ) -> Option<(&str, &mez_agent::messaging::MessageNativeIncarnation)> {
+        let pane = id.as_str().strip_prefix("agent-")?;
+        self.agent_shell_store()
+            .get(pane)
+            .map(|s| (s.session_id.as_str(), &s.native_message_incarnation))
+    }
+
     /// Enables source deferral only for an internally registered actor root.
     pub(crate) fn enable_stored_message_actions(&mut self) -> Result<()> {
         if self.has_pending_stored_message_actions() {
@@ -273,6 +344,26 @@ impl RuntimeSessionService {
         .into_iter()
         .try_fold(0usize, usize::checked_add)
         .ok_or_else(|| MezError::conflict("message source text budget overflow"))?;
+        let sender_id = AgentId::opaque(turn.agent_id.clone())
+            .ok_or_else(|| MezError::invalid_state("message source sender ID invalid"))?;
+        self.runtime_message_sender_identity(turn)?;
+        self.refresh_native_message_bindings()?;
+        let recipients = self.message_service().admission_recipients(
+            &sender_id,
+            &runtime_message_recipient(recipient)?,
+            runtime_message_scope(scope.as_deref())?,
+        )?;
+        let text_bytes = recipients.iter().fold(text_bytes, |n, r| {
+            n.saturating_add(192)
+                .saturating_add(r.agent_id().as_str().len())
+        });
+        let text_bytes = recipients
+            .iter()
+            .filter_map(|r| self.native_send_target(r.agent_id()))
+            .fold(text_bytes, |n, (session, _)| {
+                n.saturating_add(session.len())
+            });
+        let dependency = self.is_dependency_send(turn, action, &sender_id);
         if !self.message_source_capacity_available(text_bytes) {
             let code = if *expect_reply {
                 "request_tracking_capacity"
@@ -291,8 +382,20 @@ impl RuntimeSessionService {
                 "accepted":false,"delivery_applied":false,"protocol_error":{"code":code,"message":"message source capacity unavailable"}}).to_string());
             return Ok(failed);
         }
-        let sender_id = AgentId::opaque(turn.agent_id.clone())
-            .ok_or_else(|| MezError::invalid_state("message source sender ID invalid"))?;
+        let native_recipients = recipients
+            .iter()
+            .map(|r| {
+                self.native_send_target(r.agent_id())
+                    .map(|(session, epoch)| (session.to_owned(), epoch.clone()))
+            })
+            .collect();
+        let sender_epoch = self
+            .agent_shell_store()
+            .get(&turn.pane_id)
+            .filter(|s| s.session_id == turn.conversation_id)
+            .ok_or_else(|| MezError::conflict("message sender conversation unavailable"))?
+            .native_message_incarnation
+            .clone();
         if sender_id.as_str() == format!("agent-{}", turn.pane_id) {
             // Complete the trusted native pane binding before freezing its
             // registration revision. Ordinary objective publication uses the
@@ -357,6 +460,9 @@ impl RuntimeSessionService {
             Box::new(MessageCompletionReceipt {
                 source,
                 sequence,
+                original_order: sequence,
+                payload_bytes: payload.len(),
+                dependency,
                 group_identity,
                 owner,
                 turn: turn.clone(),
@@ -368,6 +474,12 @@ impl RuntimeSessionService {
                 budget_offer: Some(Arc::new(())),
                 budget_claim: RuntimeBudgetEffectClaim::new(),
                 budget_retry_at: None,
+                recipients,
+                native_recipients,
+                sender_epoch,
+                pressure: None,
+                reconcile_at: None,
+                quota_recovery: false,
                 admission_identity: None,
                 prepared_lower: None,
                 text_bytes,
@@ -485,6 +597,7 @@ impl RuntimeSessionService {
 
     fn stored_message_dispatch_candidate(&self, receipt: &MessageCompletionReceipt) -> bool {
         receipt.phase == Phase::Queued
+            && !self.earlier_pressured_send(receipt)
             && !self.agent_turn_is_human_paused(&receipt.owner.turn_id)
             && !self
                 .agent
@@ -498,7 +611,13 @@ impl RuntimeSessionService {
             .messages
             .values()
             .filter(|receipt| self.stored_message_dispatch_candidate(receipt))
-            .filter_map(|receipt| receipt.budget_retry_at)
+            .filter_map(|receipt| {
+                receipt
+                    .budget_retry_at
+                    .into_iter()
+                    .chain(receipt.pressure.as_ref().and_then(|p| p.deadline))
+                    .min()
+            })
             .min()
     }
 
@@ -519,9 +638,30 @@ impl RuntimeSessionService {
             .filter(|r| {
                 self.stored_message_dispatch_candidate(r)
                     && r.budget_retry_at.is_none_or(|at| at <= now)
+                    && r.pressure.as_ref().is_none_or(|p| {
+                        p.generation != self.message_service().pending_release_generation()
+                            || p.deadline.is_some_and(|at| at <= now)
+                            || r.dependency != self.source_unblocks_wait(r)
+                            || r.recipients.iter().any(|token| {
+                                !self.message_service().sender_registration_is_current(token)
+                            })
+                    })
             })
+            .map(Box::as_ref)
             .collect::<Vec<_>>();
         sources.sort_by_key(|r| r.sequence);
+        let state = &self.agent.completion_settlements;
+        // A bridge partitions FIFO order. Only rotate among eligible actions
+        // on the same side, never across an older bridge or native source.
+        let before = state
+            .bridge_source
+            .as_ref()
+            .map_or(sources.len(), |bridge| {
+                sources.partition_point(|r| r.sequence < bridge.sequence)
+            });
+        state
+            .message_rotation
+            .select(&mut sources[..before], |r| self.source_unblocks_wait(r));
         sources.into_iter().map(|r| r.source.clone()).collect()
     }
 
