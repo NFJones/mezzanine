@@ -18637,6 +18637,11 @@ store before serving. An unavailable original MUST NOT become an empty session.
 An explicit target MUST NOT fall through to another assignment; untargeted
 selection MAY try each remaining recoverable candidate once. Private checkpoints
 MUST NOT participate in portable resume-latest selection.
+Each private refresh MUST distinguish its capture from unassigned payloads and
+manifests left by earlier attempts at the same assignment generation. Observer
+cancellation MUST NOT release refresh serialization before assignment settlement.
+The prior checkpoint MUST remain intact until the assignment advances. An
+assignment write error alone MUST NOT authorize deleting the candidate.
 
 Before accepting a raw MMP socket the concurrent listener MUST reserve one
 slot and the configured maximum body length. Each listener admits at most

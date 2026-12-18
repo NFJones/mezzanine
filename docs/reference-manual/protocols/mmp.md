@@ -1372,6 +1372,10 @@ and reopen the original store on restart. A failed discovery write leaves an
 existing checkpoint available for retry. These checkpoints are not portable
 layouts. Neither importing a snapshot nor starting a new session enables this
 mode, and restoring message state does not resume a task or provider call.
+Private refreshes use a fresh capture ID, so an interrupted attempt cannot
+block a later refresh or supply its contents. Once issued, a refresh continues
+through the assignment update even if its caller disconnects. Recovery uses the
+assigned checkpoint, not the latest file in the directory.
 If the layout lacks a still-current registered native recipient, recovery stops
 before replacing the private session metadata. A corrected layout can then
 recover the original mail without resending it.

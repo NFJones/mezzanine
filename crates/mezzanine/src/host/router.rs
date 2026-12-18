@@ -1267,7 +1267,7 @@ impl HostSessionRouter {
         &self,
         session_id: &str,
     ) -> Result<LocalSessionAssignment> {
-        let _creation = self.creation_lock.lock().await;
+        let creation = self.creation_lock.clone().lock_owned().await;
         let assignment = self
             .local_assignments
             .get(session_id)?
@@ -1277,22 +1277,50 @@ impl HostSessionRouter {
                 "only an active local assignment can be checkpointed",
             ));
         }
-        let runtime = self.supervisor.lookup(&assignment.session_id)?;
-        let prefix = if assignment
+        let private = assignment
             .checkpoint
             .as_ref()
-            .is_some_and(|checkpoint| checkpoint.snapshot_id.starts_with("host-mmp-"))
-        {
+            .is_some_and(|checkpoint| checkpoint.snapshot_id.starts_with("host-mmp-"));
+        if !private {
+            return self.publish_local_checkpoint(assignment, false).await;
+        }
+        // The actor's writer outlives the requesting future. Keep serialization
+        // and assignment settlement with the issued operation, not its observer.
+        let router = self.clone();
+        tokio::spawn(async move {
+            let _creation = creation;
+            router.publish_local_checkpoint(assignment, true).await
+        })
+        .await
+        .map_err(|error| {
+            MezError::invalid_state(format!("local checkpoint task failed: {error}"))
+        })?
+    }
+
+    /// Called under the creation lock. A generation fences assignment updates,
+    /// but cannot identify a capture after an interrupted publication.
+    async fn publish_local_checkpoint(
+        &self,
+        assignment: LocalSessionAssignment,
+        private: bool,
+    ) -> Result<LocalSessionAssignment> {
+        let runtime = self.supervisor.lookup(&assignment.session_id)?;
+        let prefix = if private {
             "host-mmp"
         } else {
             "local-checkpoint"
         };
-        let snapshot_id = format!(
+        let mut snapshot_id = format!(
             "{prefix}-{}-{}-{}",
             assignment.session_id.trim_start_matches('$'),
             assignment.boot_generation,
             assignment.assignment_generation
         );
+        if private {
+            // A same-name manifest is idempotent in the snapshot repository,
+            // even when its payload predates this actor capture. Never reuse it.
+            snapshot_id.push_str(&format!("-{:032x}", rand::random::<u128>()));
+        }
         let snapshots = local_checkpoint_repository(&self.config.config_root, &snapshot_id);
         // A recovered root may still be folding recipient retirement. Only a
         // refusal before issuance permits another capture, never a lost reply.
@@ -1345,7 +1373,19 @@ impl HostSessionRouter {
                 Ok(updated)
             }
             Err(error) => {
-                let _ = snapshots.delete_async(&snapshot.id).await;
+                // A commit error alone cannot prove the candidate is unassigned.
+                // Preserve both checkpoints if the authoritative read fails.
+                if self
+                    .local_assignments
+                    .get(&assignment.session_id)
+                    .is_ok_and(|current| {
+                        current
+                            .and_then(|value| value.checkpoint)
+                            .is_none_or(|checkpoint| checkpoint.snapshot_id != snapshot.id)
+                    })
+                {
+                    let _ = snapshots.delete_async(&snapshot.id).await;
+                }
                 Err(error)
             }
         }
@@ -2534,6 +2574,122 @@ mod tests {
         let mut router = HostSessionRouter::new(config);
         router.supervisor.qualify_local_custody_for_tests();
         router
+    }
+
+    /// Simulate a lost refresh observer after payload or manifest publication
+    /// but before the router advances the assignment. Neither artifact proves
+    /// that the next capture was published, even with matching session/name.
+    async fn interrupted_private_refresh(manifest: bool) {
+        let root = test_root(if manifest {
+            "lost-manifest-reply"
+        } else {
+            "lost-payload-reply"
+        });
+        let config = test_config(&root);
+        let router = offline_custody_router(config.clone());
+        let created = router
+            .create_local(None, Size::new(80, 24).unwrap())
+            .await
+            .unwrap();
+        let id = &created.session_id;
+        let assignment = router.local_assignments.get(id).unwrap().unwrap();
+        let prior = assignment.checkpoint.unwrap();
+        let snapshots = local_checkpoint_repository(&config.config_root, &prior.snapshot_id);
+        let original = snapshots
+            .inspect_payload_async(&prior.snapshot_id)
+            .await
+            .unwrap();
+        let interrupted = format!(
+            "host-mmp-{}-{}-{}",
+            id.trim_start_matches('$'),
+            assignment.boot_generation,
+            assignment.assignment_generation
+        );
+        assert_ne!(interrupted, prior.snapshot_id);
+        if manifest {
+            snapshots
+                .publish_async(
+                    &interrupted,
+                    Some(format!("local checkpoint {id}")),
+                    id,
+                    || original,
+                )
+                .await
+                .unwrap();
+        } else {
+            snapshots
+                .write_payload_async(&interrupted, &original)
+                .await
+                .unwrap();
+        }
+        let refreshed = router.checkpoint_local_assignment(id).await;
+        router
+            .shutdown_all(true, Duration::from_secs(3))
+            .await
+            .unwrap();
+        let evidence = refreshed.as_ref().ok().map(|next| {
+            let checkpoint = next.checkpoint.as_ref().unwrap();
+            assert_eq!(
+                next.assignment_generation,
+                assignment.assignment_generation + 1
+            );
+            let payload = snapshots.inspect_payload(&checkpoint.snapshot_id).unwrap();
+            assert_eq!(payload.session_id, *id);
+            assert_eq!(payload.message_state.unwrap().schema_version, 10);
+            checkpoint.snapshot_id.clone()
+        });
+        fs::remove_dir_all(root).unwrap();
+        refreshed.unwrap();
+        assert_ne!(evidence.as_deref(), Some(interrupted.as_str()));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn hosted_local_interrupted_payload_does_not_block_refresh() {
+        interrupted_private_refresh(false).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn hosted_local_interrupted_manifest_is_not_a_fresh_capture() {
+        interrupted_private_refresh(true).await;
+    }
+
+    /// On this executor the spawned owner cannot run until the first poll
+    /// yields. Drop only the observer before allowing the owner to proceed.
+    #[tokio::test(flavor = "current_thread")]
+    async fn hosted_local_cancelled_refresh_keeps_assignment_serialized() {
+        let root = test_root("cancelled-private-refresh");
+        let config = test_config(&root);
+        let router = offline_custody_router(config.clone());
+        let created = router
+            .create_local(None, Size::new(80, 24).unwrap())
+            .await
+            .unwrap();
+        let id = &created.session_id;
+        let initial = router.local_assignments.get(id).unwrap().unwrap();
+        tokio::select! {
+            biased;
+            result = router.checkpoint_local_assignment(id) => panic!("unexpected inline refresh: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        assert!(router.creation_lock.try_lock().is_err());
+        let next = router.checkpoint_local_assignment(id).await.unwrap();
+        assert_eq!(
+            next.assignment_generation,
+            initial.assignment_generation + 2
+        );
+        let checkpoint = next.checkpoint.unwrap();
+        let snapshots = local_checkpoint_repository(&config.config_root, &checkpoint.snapshot_id);
+        let payload = snapshots
+            .inspect_payload_async(&checkpoint.snapshot_id)
+            .await
+            .unwrap();
+        assert_eq!(payload.session_id, *id);
+        assert_eq!(payload.message_state.unwrap().schema_version, 10);
+        router
+            .shutdown_all(true, Duration::from_secs(3))
+            .await
+            .unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// Fail the actual upsert after the supervisor has taken the generation.
