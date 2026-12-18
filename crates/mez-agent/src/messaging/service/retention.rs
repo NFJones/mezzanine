@@ -105,13 +105,25 @@ impl MessageService {
 
     /// Removes an evicted occurrence and any empty recipient index.
     pub(super) fn remove_queue_indexes(&mut self, queued: &QueuedEnvelope) {
-        self.queued_by_sequence.remove(&queued.sequence);
+        if self.queued_by_sequence.remove(&queued.sequence).is_some()
+            && let Some(policy) = &mut self.storage_custody
+            && policy.retirement_hints.len() < 64
+        {
+            policy.retirement_hints.push_back(queued.sequence);
+        }
         if let Some(sequences) = self.queued_by_recipient.get_mut(&queued.envelope.recipient) {
             sequences.remove(&queued.sequence);
             if sequences.is_empty() {
                 self.queued_by_recipient.remove(&queued.envelope.recipient);
             }
         }
+    }
+
+    /// Consume one optional hint, never a source or an ACK. The original root
+    /// must independently prove absence and settlement under its own fence.
+    pub fn take_retirement_hint(&mut self, scope: &MessageStorageScope) -> Option<u64> {
+        self.require_storage_scope(Some(scope)).ok()?;
+        self.storage_custody.as_mut()?.retirement_hints.pop_front()
     }
 
     /// Retires idempotency records once their canonical envelopes are evicted.

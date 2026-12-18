@@ -319,6 +319,72 @@ async fn acknowledged_reclamation_native_and_large_sources_refuse() {
     }
 }
 
+/// An idle actor must consume the final-index-release hint without a new send.
+/// The later unread source and its journals must remain byte for byte intact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_actor_reclaims_only_the_acknowledged_evicted_source() {
+    idle_reclamation(false).await;
+}
+
+/// After actual worker loss the actor must join the reopen and inspect the
+/// original, not issue another rewrite or leave the root permanently fenced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_actor_reclaims_once_across_worker_loss() {
+    idle_reclamation(true).await;
+}
+
+async fn idle_reclamation(lost: bool) {
+    use crate::host::async_runtime::{AsyncRuntimeActorConfig, AsyncRuntimeSessionActor};
+    let fixture = Fixture::new(true);
+    let (root, service, _) = setup(&fixture, false, false).await;
+    fixture
+        .probe
+        .panic_after_commit
+        .store(lost, Ordering::SeqCst);
+    let attempts = fixture.probe.attempts.load(Ordering::SeqCst);
+    let untouched = rows(&fixture, "key NOT GLOB 'a1:0000000000000001:*'");
+    let mut runtime = crate::test_support::runtime::RuntimeServiceFixture::new().build();
+    *runtime.message_service_mut() = service;
+    let (handle, mut actor) =
+        AsyncRuntimeSessionActor::new(runtime, AsyncRuntimeActorConfig::default()).unwrap();
+    actor.register_message_custody(root.clone()).unwrap();
+    let runner = tokio::spawn(actor.run());
+    let reclaimed = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if rows(&fixture, "key='a1:0000000000000001:retired'").len() == 1
+                && root.observe().await.unwrap() == CustodyWorkerStatus::Idle
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    handle.shutdown().await.unwrap();
+    let exited = runner.await.unwrap();
+    assert_eq!(
+        exited
+            .service
+            .message_service()
+            .storage_usage()
+            .unwrap()
+            .unwrap()
+            .pending_messages,
+        1
+    );
+    assert_eq!(
+        rows(&fixture, "key NOT GLOB 'a1:0000000000000001:*'"),
+        untouched
+    );
+    drop((handle, exited));
+    cleanup(&fixture, root).await;
+    reclaimed.expect("settled payload still occupies the idle root");
+    assert_eq!(
+        fixture.probe.attempts.load(Ordering::SeqCst) - attempts,
+        1 + usize::from(lost)
+    );
+}
+
 /// The real worker panics after atomic commit. Only a fresh inspection of the
 /// exact retired source can clear the live gate. Cold recovery still works.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

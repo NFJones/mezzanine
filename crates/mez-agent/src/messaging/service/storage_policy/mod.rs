@@ -138,6 +138,8 @@ pub(in crate::messaging) struct StorageCustody {
     pub(super) source_retirement_metadata_loan: Arc<std::sync::atomic::AtomicBool>,
     /// Weak actual source allocations, including owners beyond canonical indexes.
     pub(super) source_lifetimes: super::source_lifetimes::SourceLifetimes,
+    /// Best-effort, payload-free maintenance hints, not settlement authority.
+    pub(super) retirement_hints: std::collections::VecDeque<u64>,
     /// Trusted product admission barrier; never selected by saved/wire data.
     pub(super) native_continuity_required: bool,
     /// Actual original-root elapsed clock, never installed by saved bytes.
@@ -249,6 +251,7 @@ impl MessageService {
             acknowledgement_metadata_loan: Arc::default(),
             source_retirement_metadata_loan: Arc::default(),
             source_lifetimes: Default::default(),
+            retirement_hints: Default::default(),
             native_continuity_required: false,
             elapsed_clock: None,
             decoded_clock: None,

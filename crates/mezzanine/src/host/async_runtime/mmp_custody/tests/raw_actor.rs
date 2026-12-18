@@ -516,7 +516,15 @@ async fn durable_actor_reloads_spilled_originals_and_persists_delivery_acks() {
     assert!(measured.cache.live_payload_bytes <= 1024 * 1024);
     assert_eq!(measured.cache.reserved_payload_bytes, 0);
     let sql = rusqlite::Connection::open(fixture.path.join("custody.sqlite")).unwrap();
-    for (pattern, count) in [("a1:%:commit", 2), ("k1:%", 2)] {
+    // The first occurrence left replay before its ACK. Its bodyless evidence
+    // replaces the whole payload prefix; the second remains replay-live.
+    for (pattern, count) in [
+        ("a1:0000000000000001:%", 1),
+        ("a1:0000000000000001:retired", 1),
+        ("a1:0000000000000002:commit", 1),
+        ("a1:%:retired", 1),
+        ("k1:%", 2),
+    ] {
         let actual: i64 = sql
             .query_row(
                 "SELECT COUNT(*) FROM records WHERE key LIKE ?1",

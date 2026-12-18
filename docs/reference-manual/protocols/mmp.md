@@ -480,8 +480,12 @@ gated until explicit fresh charged inspection. For an atomic payload rewrite,
 the root can also recognize the exact committed successor using its retained
 transaction state and digest of all records. A changed sibling record or a
 matching generation alone cannot qualify. Reopening alone proves no source
-integrity and repeats no candidate analysis, sends, ACKs or native effects. No ordinary actor cleanup timer
-or deletion path calls this entrypoint yet.
+integrity and repeats no sends, ACKs or native effects. The registered actor
+keeps up to 64 sequence hints from final index removal. On an idle lane it can
+try one guarded single-source rewrite, with 128 KiB for preservation and 256 KiB
+of rewrite capacity. Only a verified committed successor after worker loss
+permits one fresh read-only inspection. Live pins, insufficient space and
+unsupported sources may prevent reclamation; no timer repeats the rewrite.
 
 Storage-policy sources preserve immutable schema2 native attribution. Guarded sources retain schema3 recipient attribution; clock-qualified sources use schema4, additionally recording the original store allocation as a descriptive elapsed domain. Each source records one original registration namespace per recipient without a reconnect credential or live end marker. Legacy sources remain unknown for this added attribution. Each source records the
 original native sender/recipient conversation and opaque incarnation (or explicit

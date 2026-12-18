@@ -39,6 +39,7 @@ pub(super) struct Admission {
 
 pub(super) struct RepairGate {
     sequence: u64,
+    lost_position: Option<AcceptancePlan>,
     pub(super) error: MezError,
 }
 
@@ -50,6 +51,17 @@ pub(super) struct Written {
 }
 
 impl MmpCustodyRoot {
+    /// A changed position can reach this gate only through the exact rewrite
+    /// witness check. Plain refusal or a rollback must not trigger a rescan.
+    pub(crate) fn reopened_rewrite(&self, sequence: u64) -> bool {
+        self.0.state.lock().is_ok_and(|state| {
+            matches!(&*state,
+            State::RetirementInspectionRefused { opened, gate }
+                if gate.sequence == sequence && gate.lost_position.as_ref()
+                    .is_some_and(|before| !before.same_position(&opened.anchor)))
+        })
+    }
+
     /// Captures charged source-absence evidence only after securing an idle or
     /// explicitly refused lane. Live/future seeds, Stop and foreign roots issue
     /// no I/O. Repair inspection is explicit and has the ordinary scratch cap.
@@ -372,6 +384,7 @@ impl MmpCustodyRoot {
                             opened,
                             gate: RepairGate {
                                 sequence: failure.sequence,
+                                lost_position: None,
                                 error: error.clone(),
                             },
                         };
@@ -408,6 +421,7 @@ impl MmpCustodyRoot {
             Err(error) => {
                 let gate = admission.repair.unwrap_or_else(|| RepairGate {
                     sequence: admission.sequence,
+                    lost_position: Some(admission.plan.clone()),
                     error: error.clone(),
                 });
                 let plan = admission.plan;

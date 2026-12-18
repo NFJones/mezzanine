@@ -87,6 +87,10 @@ pub(super) enum CustodyEvent {
 
 /// Original actor continuation paired with the root's one exclusive job.
 enum Pending {
+    /// One optional original-source rewrite, never a delivery or ACK.
+    Reclamation(u64),
+    /// One charged inspection after a verified, joined rewrite loss.
+    ReclamationCheck,
     /// The root owns exact original expiry source/slot/clock and worker escrow.
     TerminalWrite,
     /// Exact canonical sender proof remains in the runtime through lower adoption.
@@ -717,6 +721,35 @@ impl AsyncRuntimeSessionActor {
         self.pump_message_custody()
     }
 
+    /// Only take an idle lane. Selection is bounded and non-authoritative:
+    /// live pins and insufficient scratch issue no work and arm no timer.
+    fn pump_source_reclamation(&mut self) {
+        if !self.send_admission_ready() {
+            return;
+        }
+        let Some(owner) = self.message_custody.as_mut() else {
+            return;
+        };
+        if owner.parked_ack.is_some()
+            || owner.native_result.is_some()
+            || !owner.payload_reads.is_empty()
+            || self.service.has_pending_native_input()
+            || self.service.has_pending_terminal_handoff()
+        {
+            return;
+        }
+        let ledger = self.service.message_service_mut();
+        if let Some(sequence) = ledger.take_retirement_hint(owner.root.storage_scope())
+            && owner
+                .root
+                .start_settled_source_reclamation(ledger, sequence, 128 * 1024, 256 * 1024)
+                .is_ok()
+        {
+            owner.pending = Some(Pending::Reclamation(sequence));
+            owner.wake = Some(Wake::Observe);
+        }
+    }
+
     fn pump_message_custody(&mut self) -> bool {
         self.pump_native_message_applications();
         self.pump_terminal_handoff_application();
@@ -728,6 +761,7 @@ impl AsyncRuntimeSessionActor {
         self.pump_message_payload_reads();
         self.pump_stored_bridge_message();
         self.pump_stored_message_actions();
+        self.pump_source_reclamation();
         if self.message_state.send_reader.is_none()
             && let Some(reply) = self.message_state.send_shutdown.take()
         {
@@ -908,6 +942,37 @@ impl AsyncRuntimeSessionActor {
             )),
             CustodyEvent::Observed(Ok(
                 CustodyWorkerStatus::RetirementInspectionAwaitingAdoption,
+            )) if matches!(
+                owner.pending,
+                Some(Pending::Reclamation(_) | Pending::ReclamationCheck)
+            ) =>
+            {
+                let pending = owner.pending.take();
+                owner.wake = None;
+                match owner
+                    .root
+                    .finish_retirement_inspection(self.service.message_service())
+                {
+                    Ok(candidate) => {
+                        capacity_ready = candidate.is_some();
+                        if matches!(pending, Some(Pending::ReclamationCheck)) {
+                            owner.failure = None;
+                        }
+                    }
+                    Err(error) => {
+                        // Join any one-shot reopen. A failed inspection stays
+                        // fenced; never retry the rewrite as a delivery effect.
+                        if matches!(pending, Some(Pending::Reclamation(_))) {
+                            owner.pending = pending;
+                        }
+                        owner.failure = Some(error);
+                        owner.wake = Some(Wake::Observe);
+                    }
+                }
+                Ok(())
+            }
+            CustodyEvent::Observed(Ok(
+                CustodyWorkerStatus::RetirementInspectionAwaitingAdoption,
             )) => Err(MezError::invalid_state(
                 "MMP retirement inspection has no matching actor continuation",
             )),
@@ -959,6 +1024,20 @@ impl AsyncRuntimeSessionActor {
                 "MMP payload reload has no matching actor continuation",
             )),
             CustodyEvent::Observed(Ok(CustodyWorkerStatus::Unavailable)) => {
+                if let Some(Pending::Reclamation(sequence)) = owner.pending {
+                    owner.pending = None;
+                    if owner.shutdown.is_none()
+                        && owner.root.reopened_rewrite(sequence)
+                        && owner
+                            .root
+                            .start_retirement_inspection(self.service.message_service(), sequence)
+                            .is_ok()
+                    {
+                        owner.pending = Some(Pending::ReclamationCheck);
+                        owner.wake = Some(Wake::Observe);
+                        return;
+                    }
+                }
                 owner.failure =
                     owner.root.failure().ok().flatten().or_else(|| {
                         Some(MezError::invalid_state("MMP custody opening unavailable"))

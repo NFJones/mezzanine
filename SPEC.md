@@ -19035,10 +19035,14 @@ Before commit the worker MUST escrow the validated source sequence, original
 position, resulting generation, batch, trusted watermark, clock and complete
 record inventory digest outside its own handle. All must match on the original
 fenced allocation. This does not authorize replay of the rewrite or bypass the
-fresh inspection gate. There is no automatic
-candidate rescan or effect replay. Stop MUST deny new analysis while permitting
-issued read settlement. This lane supplies no normal actor cleanup scheduling,
-native dependency closure, durable cleanup intent or default activation.
+fresh inspection gate. A registered actor MAY retain up to 64 payload-free
+sequence hints from actual final index removal and select one on an idle root
+after delivery and send work. A hint grants no deletion authority. The single
+source transaction still requires charged absence and settlement inspection,
+128 KiB preservation and 256 KiB rewrite reservations. Only an exact committed
+successor after worker loss permits one new charged read of that seed, never
+another rewrite. Stop MUST deny new analysis while permitting issued settlement.
+This provides neither complete reclamation at capacity nor default activation.
 Admission MUST check the combined native attribution, registration namespaces,
 elapsed-clock metadata and any newly required source-only end intents against
 that same metadata ceiling before copying source bindings or reserving its
