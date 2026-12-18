@@ -179,6 +179,15 @@ impl MmpCustodyRoot {
                     if !owned.store_mut().acceptance_plan(0)?.same_position(&anchor) {
                         return Err(ownership_error());
                     }
+                    // A pre-journal capacity refusal must release the lane for
+                    // the very recipients whose headroom it protects.
+                    if !owned.store_mut().native_continuity_fits(&write)? {
+                        owned.revalidate()?;
+                        return Ok(Written {
+                            opened: Opened { store, anchor },
+                            verified: None,
+                        });
+                    }
                     if let Some(layout) = layout {
                         match layout.publish(&mut owned, write.snapshot()) {
                             Ok(()) => layout_ready.store(true, Ordering::Release),

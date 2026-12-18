@@ -818,11 +818,15 @@ impl MessageService {
     /// A guarded ACK can release older custody between attempts. Recompute
     /// from the bounded live ledger, not the replay queue or a stale ticket.
     fn settlement_slots(&self, identity: &AdmissionIdentity) -> usize {
-        self.pending
-            .values()
-            .fold(identity.delivery.queued_recipients, |slots, row| {
-                slots.saturating_add(row.recipient_bindings.len())
-            })
+        self.pending_settlement_slots()
+            .saturating_add(identity.delivery.queued_recipients)
+    }
+
+    /// Includes every frozen slot until the final recipient releases its row.
+    pub(super) fn pending_settlement_slots(&self) -> usize {
+        self.pending.values().fold(0usize, |slots, row| {
+            slots.saturating_add(row.recipient_bindings.len())
+        })
     }
 
     /// Shares issuance validation; an already-issued original cannot change root.

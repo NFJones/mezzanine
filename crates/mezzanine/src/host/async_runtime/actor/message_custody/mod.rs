@@ -150,6 +150,8 @@ pub(in crate::host::async_runtime) struct ActorMessageCustody {
     root: MmpCustodyRoot,
     /// Present only for an assigned private hosted session.
     hosted_layout: Option<crate::host::async_runtime::mmp_custody::HostedLayout>,
+    /// No journal issued. Keep the physical lane available for older mail.
+    continuity_retry_at: Option<Instant>,
     /// None disables polling an idle/failed root and prevents a busy loop.
     wake: Option<Wake>,
     #[cfg(test)]
@@ -412,6 +414,7 @@ impl AsyncRuntimeSessionActor {
         self.message_custody = Some(Box::new(ActorMessageCustody {
             root,
             hosted_layout: None,
+            continuity_retry_at: None,
             wake: Some(Wake::Observe),
             #[cfg(test)]
             stored_send_denial_probe: None,
@@ -527,7 +530,7 @@ impl AsyncRuntimeSessionActor {
         let stored_send_ready = self.send_admission_ready();
         let reclamation_release = self.message_custody.as_ref().and_then(|owner| {
             let (held, _) = owner.reclamation_wait?;
-            (stored_send_ready && self.reclamation_lane_clear(owner) && held != 0)
+            (self.storage_lane_ready() && self.reclamation_lane_clear(owner) && held != 0)
                 .then(|| self.service.message_service().storage_metadata_below(held))
         });
         let pressure_at = self.service.next_pressure_check().map(|(at, _)| at);
@@ -594,6 +597,11 @@ impl AsyncRuntimeSessionActor {
                 .map(Instant::from_std)
                 .into_iter()
                 .chain(
+                    owner
+                        .continuity_retry_at
+                        .filter(|_| root_idle && !restoring && owner.shutdown.is_none()),
+                )
+                .chain(
                     self.service
                         .terminal_handoff_completion_at(root_idle)
                         .map(Instant::from_std),
@@ -621,6 +629,7 @@ impl AsyncRuntimeSessionActor {
         let native_ready = !restoring
             && self.message_custody.as_ref().is_some_and(|owner| {
                 owner.pending.is_none()
+                    && owner.continuity_retry_at.is_none()
                     && owner.wake.is_none()
                     && owner.failure.is_none()
                     && owner.shutdown.is_none()
@@ -762,7 +771,7 @@ impl AsyncRuntimeSessionActor {
     /// Reconsider only unissued captures after a real capacity change. Never
     /// use a timer or the release of this attempt's own scratch as a grant.
     fn pump_source_reclamation(&mut self) {
-        if !self.send_admission_ready()
+        if !self.storage_lane_ready()
             || !self
                 .message_custody
                 .as_ref()
@@ -1305,6 +1314,9 @@ impl AsyncRuntimeSessionActor {
                             owner.request_native_scan();
                             owner.request_handoff_scan();
                             owner.failure = None;
+                            // A committed ACK can release pending settlement space.
+                            // Recheck the unissued registration on the next idle turn.
+                            owner.continuity_retry_at = None;
                             owner.wake = Some(Wake::Observe);
                         })
                 } else {
@@ -1491,13 +1503,9 @@ impl AsyncRuntimeSessionActor {
                     .adopt_native_continuity(self.service.message_service_mut())
                     .map(|current| {
                         owner.pending.take();
-                        owner.wake =
-                            (!current && owner.hosted_layout.is_some() && owner.shutdown.is_none())
-                                .then(|| {
-                                    Wake::MetadataCaptureRetry(
-                                        Instant::now() + std::time::Duration::from_secs(1),
-                                    )
-                                });
+                        owner.wake = None;
+                        owner.continuity_retry_at = (!current && owner.shutdown.is_none())
+                            .then(|| Instant::now() + std::time::Duration::from_secs(1));
                         owner.failure = None;
                         capacity_ready = current;
                     })

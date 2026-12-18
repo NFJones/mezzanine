@@ -62,6 +62,8 @@ struct Capture {
     registration: MessageSenderRegistration,
     incarnation: MessageNativeIncarnation,
     snapshot: MessageNativeContinuitySnapshot,
+    /// Live pending charge at issuance; not a durable registration field.
+    settlement_slots: usize,
     lease: MessageStorageSnapshotLease,
 }
 /// Original actor-owned input, retained independently of its actual worker.
@@ -185,6 +187,7 @@ impl MessageService {
             registration: binding.registration().clone(),
             incarnation: binding.continuity_incarnation(),
             snapshot,
+            settlement_slots: self.pending_settlement_slots(),
             lease,
         })))
     }
@@ -256,6 +259,11 @@ impl MessageNativeContinuityRequest {
     }
 }
 impl MessageNativeContinuityWrite {
+    /// Frozen slots whose settlement headroom this new interval must preserve.
+    pub fn settlement_slots(&self) -> usize {
+        self.0.settlement_slots
+    }
+
     /// Requires the actual original root scope; equal labels are insufficient.
     pub fn belongs_to(&self, scope: &MessageStorageScope) -> bool {
         self.0.scope == *scope

@@ -180,6 +180,7 @@ impl AsyncRuntimeSessionActor {
         if !yielding
             && !capture_ack
             && (owner.wake.is_some()
+                || (!request.is_acknowledgement() && owner.continuity_retry_at.is_some())
                 || owner.pending.is_some()
                 || owner.failure.is_some()
                 || owner.shutdown.is_some())

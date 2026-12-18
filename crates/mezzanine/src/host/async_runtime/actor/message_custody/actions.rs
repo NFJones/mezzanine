@@ -66,6 +66,16 @@ impl AsyncRuntimeSessionActor {
     }
 
     pub(super) fn send_admission_ready(&self) -> bool {
+        self.storage_lane_ready()
+            && self
+                .message_custody
+                .as_ref()
+                .is_none_or(|o| o.continuity_retry_at.is_none())
+    }
+
+    /// Unissued registration backoff fences new sends, not the reclamation
+    /// that can release enough storage to publish the registration itself.
+    pub(super) fn storage_lane_ready(&self) -> bool {
         self.message_state.send_reader.is_none()
             && self.message_state.send_shutdown.is_none()
             && !self.service.message_restore_pending()

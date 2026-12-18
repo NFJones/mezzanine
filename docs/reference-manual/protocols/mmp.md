@@ -434,6 +434,9 @@ recipient settles. These checks can stop new sends below the nominal limits;
 they do not preallocate space. An earlier ACK can let the same waiting send
 fit. Existing writes are reconciled by their original identity, not treated as
 unsent because capacity is now low.
+New native registrations also leave this space available, budgeting three rows
+and 256 KiB for the registration batch. While a registration waits for space,
+the writer remains available to deliver and acknowledge earlier mail.
 Qualified boundaries validate footprint and pager settings;
 unsafe paths, WAL, oversized or excessive files refuse without deleting them.
 The lease retains the actual root lock and original store position through worker

@@ -624,7 +624,17 @@ async fn hosted_window_registration(inject: bool) {
                 .pending_native_continuity()
                 .is_some()
         );
+        // The initial native and handoff scans can now run during backoff.
+        // Neither may issue another registration or leave an immediate loop.
+        for _ in 0..4 {
+            if !actor.message_custody_wake_is_ready_for_tests() {
+                break;
+            }
+            actor.poll_message_custody_for_tests();
+        }
         assert!(!actor.message_custody_wake_is_ready_for_tests());
+        assert_eq!(fixture.disk(), before);
+        assert_eq!(sessions.get(&id).unwrap().unwrap(), active);
         std::fs::remove_file(&path).unwrap();
         std::fs::rename(&retained, &path).unwrap();
         assert!(snapshots.inspect_payload("host-mmp-initial").is_ok());

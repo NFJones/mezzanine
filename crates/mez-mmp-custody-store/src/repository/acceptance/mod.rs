@@ -647,14 +647,14 @@ impl MessageAcceptanceStore for PlannedAcceptanceStore<'_> {
     }
 }
 
-impl PlannedAcceptanceStore<'_> {
+impl MmpCustodyStore {
     /// Keep room inside the existing limits for delivery or terminal settlement.
     /// p1 -> c1 and u1 -> h1 replace rather than accumulate. Charge both paths,
     /// an ACK, terminal observation, release/consumption and registration end.
     /// 32 KiB native input + 4 KiB handoff + 4 KiB registration leave 8 KiB
     /// for fixed records, per-entry shares of batched records and row framing.
     /// This is admission policy, not preallocation or a filesystem guarantee.
-    fn settlement_fits(
+    pub(super) fn settlement_fits(
         &self,
         slots: usize,
         projected_rows: usize,
@@ -662,7 +662,7 @@ impl PlannedAcceptanceStore<'_> {
         new_rows: usize,
         new_bytes: usize,
     ) -> Result<bool> {
-        let limits = self.store.limits;
+        let limits = self.limits;
         let rows = slots.saturating_mul(6);
         let bytes = slots.saturating_mul(48 * 1024);
         if projected_rows.saturating_add(rows) > limits.records
@@ -677,7 +677,6 @@ impl PlannedAcceptanceStore<'_> {
         // pages inside a file already at max_page_count. Allow overflow-page
         // framing, table/index growth and splits beyond the encoded bodies.
         let used: i64 = self
-            .store
             .connection
             .query_row(
                 "SELECT page_count - freelist_count FROM pragma_page_count, pragma_freelist_count",
@@ -689,7 +688,9 @@ impl PlannedAcceptanceStore<'_> {
             checked_count(used)? + (new_bytes + bytes).div_ceil(4092) + 3 * (new_rows + rows) + 8;
         Ok(pages <= limits.database_pages)
     }
+}
 
+impl PlannedAcceptanceStore<'_> {
     /// Preflights the full finite projection, then streams and commits its marker.
     fn commit_record(&mut self, record: &MessageAcceptanceWrite) -> Result<()> {
         if record.custody_clock_domain()
@@ -770,7 +771,7 @@ impl PlannedAcceptanceStore<'_> {
             || projected_bytes > self.store.limits.logical_bytes
             || (count == 0
                 && record.custody_clock_domain().is_some()
-                && !self.settlement_fits(
+                && !self.store.settlement_fits(
                     record.settlement_slots(),
                     projected_rows,
                     projected_bytes,

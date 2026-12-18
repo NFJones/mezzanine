@@ -66,6 +66,91 @@ async fn registered_acceptance_leaves_room_for_recipient_settlement() {
     );
 }
 
+/// A later registration must not spend the space promised to a pending
+/// recipient. After its real ACK the same registration can proceed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn registered_native_interval_preserves_existing_settlement_space() {
+    let fixture = Fixture::new(true);
+    let root = registered_root(
+        &fixture,
+        CustodyStoreLimits {
+            records: 9,
+            ..Default::default()
+        },
+    );
+    assert_eq!(root.observe().await.unwrap(), CustodyWorkerStatus::Idle);
+    let (mut service, sender, target, _) = fixture_service();
+    root.configure_payload_spill(&mut service, Default::default())
+        .unwrap();
+    service
+        .require_native_continuity(root.storage_scope())
+        .unwrap();
+    service.subscribe(&target.agent_id).unwrap();
+    let mut original = envelope(&sender, &target, "reserved");
+    original.payload = "holder".into();
+    original.ttl_ms = None;
+    let ticket = service
+        .prepare_acceptance(
+            &sender.agent_id,
+            original,
+            MessageScope::Session,
+            0,
+            4096,
+            None,
+        )
+        .unwrap();
+    root.start(&mut service, &ticket, None).unwrap();
+    assert_eq!(
+        root.observe().await.unwrap(),
+        CustodyWorkerStatus::AwaitingAdoption
+    );
+    root.adopt(&mut service, None).unwrap();
+    assert_eq!(
+        service
+            .receive_subscribed(&target.agent_id, 0, 1)
+            .unwrap()
+            .messages
+            .len(),
+        1
+    );
+    let peer = service.register_agent(None, None, "later", vec![]);
+    let registration = service.capture_sender_registration(&peer.agent_id).unwrap();
+    service
+        .bind_native_conversation(&registration, "later", &Default::default())
+        .unwrap();
+    let before = fixture.disk();
+    root.start_native_continuity(&service, &peer.agent_id)
+        .unwrap();
+    assert_eq!(
+        root.observe().await.unwrap(),
+        CustodyWorkerStatus::NativeContinuityAwaitingAdoption
+    );
+    assert!(
+        !root.adopt_native_continuity(&mut service).unwrap(),
+        "registration spent reserved settlement space"
+    );
+    assert_eq!(fixture.disk(), before);
+    assert_eq!(root.observe().await.unwrap(), CustodyWorkerStatus::Idle);
+    let ack = service
+        .prepare_acknowledgement(&target.agent_id, 1, 512 * 1024)
+        .unwrap()
+        .unwrap();
+    root.start_acknowledgement(&mut service, &ack).unwrap();
+    assert_eq!(
+        root.observe().await.unwrap(),
+        CustodyWorkerStatus::AcknowledgementAwaitingAdoption
+    );
+    root.adopt_acknowledgement(&mut service).unwrap();
+    root.start_native_continuity(&service, &peer.agent_id)
+        .unwrap();
+    assert_eq!(
+        root.observe().await.unwrap(),
+        CustodyWorkerStatus::NativeContinuityAwaitingAdoption
+    );
+    assert!(root.adopt_native_continuity(&mut service).unwrap());
+    assert_eq!(fixture.disk().1, 6);
+}
+
 /// A single-recipient charge would fit the row case. The full audience does
 /// not. Separately constrain logical and pager space with spare row capacity.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

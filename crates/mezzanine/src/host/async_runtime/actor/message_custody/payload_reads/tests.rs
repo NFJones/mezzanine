@@ -189,7 +189,10 @@ async fn refused_native_capture_allows_actual_ack_to_release_custody() {
     scene.actor.poll_message_custody();
     let owner = scene.actor.message_custody.as_ref().unwrap();
     assert!(owner.pending.is_none());
-    assert!(matches!(owner.wake, Some(Wake::MetadataCaptureRetry(_))));
+    assert!(owner.wake.is_none());
+    assert!(owner.continuity_retry_at.is_some());
+    assert!(scene.actor.storage_lane_ready());
+    assert!(!scene.actor.send_admission_ready());
     assert_eq!(
         scene.root.observe().await.unwrap(),
         CustodyWorkerStatus::Idle
@@ -202,6 +205,15 @@ async fn refused_native_capture_allows_actual_ack_to_release_custody() {
     ));
     scene.settle().await;
     assert_eq!(receive.await.unwrap().unwrap().last_sequence, 1);
+    assert!(
+        scene
+            .actor
+            .message_custody
+            .as_ref()
+            .unwrap()
+            .continuity_retry_at
+            .is_none()
+    );
     assert!(
         !scene
             .actor

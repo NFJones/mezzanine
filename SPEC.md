@@ -19041,6 +19041,12 @@ space after other writes. Refusal MUST precede staging, MUST NOT by itself prove
 noncommit and MUST NOT apply this extra charge to prefix reconciliation, ACKs
 or terminal settlement. A guarded ACK may free pending capacity for the same
 original without changing its serialized identity.
+Fresh clocked native registration MUST preserve the same pending-slot budget
+before layout publication or journal issuance. Charge three rows and 256 KiB
+for the registration and both possible lifetime records. A pre-journal refusal
+MUST leave the interval unconfirmed without holding the writer during backoff:
+older canonical input and ACK work must remain runnable. Already issued journal
+plans MUST reconcile against their original position without this fresh check.
 Once qualified, the actual
 owner MUST retain that policy through worker loss/reopen and enforce it at every
 owned boundary. These boundaries MUST charge the complete 64 MiB main-file

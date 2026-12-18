@@ -42,6 +42,9 @@ impl AsyncRuntimeSessionActor {
         };
         if owner.wake.is_some()
             || owner.pending.is_some()
+            || owner
+                .continuity_retry_at
+                .is_some_and(|at| at > Instant::now())
             || owner.failure.is_some()
             || owner.shutdown.is_some()
             || self.service.message_restore_pending()
@@ -52,6 +55,7 @@ impl AsyncRuntimeSessionActor {
         let Some(owner) = self.message_custody.as_mut() else {
             return;
         };
+        owner.continuity_retry_at = None;
         if refreshed.is_err() {
             owner.wake = Some(Wake::MetadataCaptureRetry(
                 Instant::now() + std::time::Duration::from_secs(1),
@@ -86,9 +90,8 @@ impl AsyncRuntimeSessionActor {
         };
         if started.is_err() {
             owner.pending.take();
-            owner.wake = Some(Wake::MetadataCaptureRetry(
-                Instant::now() + std::time::Duration::from_secs(1),
-            ));
+            owner.wake = None;
+            owner.continuity_retry_at = Some(Instant::now() + std::time::Duration::from_secs(1));
         }
     }
 }

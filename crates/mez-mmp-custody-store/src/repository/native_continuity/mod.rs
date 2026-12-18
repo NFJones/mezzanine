@@ -96,6 +96,29 @@ pub struct NativeContinuityPort<'a> {
 }
 
 impl MmpCustodyStore {
+    /// Preflight only a fresh registration on the exclusive worker lane, never
+    /// a possibly issued plan. Allow a full n1 and both previous/current b1
+    /// rows even if the final batch can reuse some existing cells. The batch
+    /// ceiling covers the 240 KiB + 2 * 4 KiB values, keys and row framing.
+    pub fn native_continuity_fits(&self, write: &MessageNativeContinuityWrite) -> Result<bool> {
+        if self.clock_anchor.is_none() {
+            return Ok(true);
+        }
+        let (rows, bytes): (i64, i64) = self.connection.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(length(CAST(key AS BLOB))+length(value)+length(digest)+64),0) FROM records",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).map_err(database_error)?;
+        let rows = usize::try_from(rows).map_err(|_| invalid("row count"))?;
+        let bytes = usize::try_from(bytes).map_err(|_| invalid("logical byte count"))?;
+        self.settlement_fits(
+            write.settlement_slots(),
+            rows.saturating_add(3),
+            bytes.saturating_add(MAX_BATCH_BYTES),
+            3,
+            MAX_BATCH_BYTES,
+        )
+    }
+
     /// Captures the exact row preimage under the original settled position.
     /// Corrupt or cross-allocation prior facts cannot be silently overwritten.
     pub fn native_continuity_plan(&self, agent_id: &str) -> Result<NativeContinuityPlan> {
