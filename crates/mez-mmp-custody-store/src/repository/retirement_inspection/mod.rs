@@ -18,7 +18,7 @@ use super::ownership::OwnedCustodyStore;
 use super::*;
 
 pub(crate) mod acknowledged;
-pub use acknowledged::WRITE_BUFFER_BYTES;
+pub use acknowledged::{RewriteWitness, WRITE_BUFFER_BYTES};
 mod commitment;
 pub(crate) use commitment::JournalCommitment;
 use commitment::JournalHasher;

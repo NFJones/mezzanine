@@ -12,7 +12,7 @@
 
 use super::*;
 use crate::storage::mmp_custody::retirement_inspection::{
-    SourceRetirementCandidate, SourceRetirementFailure,
+    RewriteWitness, SourceRetirementCandidate, SourceRetirementFailure,
 };
 use std::task::Context;
 
@@ -28,6 +28,7 @@ enum Mode {
 pub(super) struct Admission {
     plan: AcceptancePlan,
     sequence: u64,
+    witness: Arc<RewriteWitness>,
     repair: Option<RepairGate>,
     /// Root escrow keeps the reservation through actual join and adoption/loss.
     _staging: Option<Arc<mez_agent::messaging::MessageSourcePreservationReservation>>,
@@ -218,9 +219,11 @@ impl MmpCustodyRoot {
             State::RetirementInspectionRefused { opened, gate } => (opened, Some(gate)),
             _ => return Err(ownership_error()),
         };
+        let witness = Arc::new(RewriteWitness::default());
         let admission = Admission {
             plan,
             sequence,
+            witness: witness.clone(),
             repair,
             _staging: staging.clone(),
             _encoding: encoding.clone(),
@@ -295,11 +298,13 @@ impl MmpCustodyRoot {
                             prepared,
                             sequence,
                             encoding.as_deref().ok_or_else(ownership_error)?,
+                            &witness,
                         )?,
                         Mode::ReclaimSettled => owned.reclaim_settled_source(
                             prepared,
                             sequence,
                             encoding.as_deref().ok_or_else(ownership_error)?,
+                            &witness,
                         )?,
                         Mode::Inspect => return Err(ownership_error()),
                     };
@@ -406,6 +411,8 @@ impl MmpCustodyRoot {
                     error: error.clone(),
                 });
                 let plan = admission.plan;
+                let witness = admission.witness;
+                let sequence = admission.sequence;
                 let destination = self.0.destination.clone();
                 let ownership = self.0.ownership.clone();
                 let worker = self.0.runtime.spawn_blocking(move || {
@@ -422,14 +429,16 @@ impl MmpCustodyRoot {
                         destination.limits,
                     )?;
                     let mut owned = fence.bind_store(&mut store)?;
-                    if !owned.store_mut().acceptance_plan(0)?.same_position(&plan) {
+                    let anchor = owned.store_mut().acceptance_plan(0)?;
+                    if !anchor.same_position(&plan)
+                        && !owned
+                            .verify_rewrite_postimage(&plan, sequence, &witness)?
+                            .same_position(&anchor)
+                    {
                         return Err(ownership_error());
                     }
                     owned.revalidate()?;
-                    Ok(Opened {
-                        store,
-                        anchor: plan,
-                    })
+                    Ok(Opened { store, anchor })
                 });
                 *state = State::ReopeningRetirement { worker, gate };
                 Err(error)

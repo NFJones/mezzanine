@@ -319,8 +319,8 @@ async fn acknowledged_reclamation_native_and_large_sources_refuse() {
     }
 }
 
-/// The real worker panics after atomic commit. Its original live-position
-/// reopen cannot succeed; cold recovery uses the committed retired form once.
+/// The real worker panics after atomic commit. Only a fresh inspection of the
+/// exact retired source can clear the live gate. Cold recovery still works.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn acknowledged_reclamation_commit_before_worker_loss_is_cold_safe() {
     let fixture = Fixture::new(true);
@@ -338,6 +338,17 @@ async fn acknowledged_reclamation_commit_before_worker_loss_is_cold_safe() {
         CustodyWorkerStatus::Unavailable
     );
     assert_eq!(rows(&fixture, "key GLOB 'a1:0000000000000001:*'").len(), 1);
+    let committed = rows(&fixture, "1");
+    assert!(root.start_retirement_inspection(&service, 2).is_err());
+    root.start_retirement_inspection(&service, 1).unwrap();
+    root.observe().await.unwrap();
+    assert!(
+        root.finish_retirement_inspection(&service)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(root.observe().await.unwrap(), CustodyWorkerStatus::Idle);
+    assert_eq!(rows(&fixture, "1"), committed);
     drop((root, service));
     wait_until_unlocked(&fixture.path).await;
     let root = recover(&fixture, checkpoint);
@@ -347,6 +358,41 @@ async fn acknowledged_reclamation_commit_before_worker_loss_is_cold_safe() {
     );
     drop(root.adopt_recovery().unwrap().into_service());
     cleanup(&fixture, root).await;
+}
+
+/// A matching generation and intact retired row do not prove that an unrelated
+/// pending occurrence survived. The exact inventory must match at reopen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acknowledged_reclamation_lost_worker_rejects_changed_sibling() {
+    let fixture = Fixture::new(true);
+    let (root, service, _) = setup(&fixture, false, false).await;
+    fixture
+        .probe
+        .panic_after_commit
+        .store(true, Ordering::SeqCst);
+    root.start_acknowledged_source_reclamation(&service, 1, 128 * 1024, 256 * 1024)
+        .unwrap();
+    root.observe().await.unwrap();
+    assert_eq!(
+        fixture
+            .connection()
+            .execute(
+                "DELETE FROM records WHERE key='a1:0000000000000002:commit'",
+                []
+            )
+            .unwrap(),
+        1
+    );
+    let before = rows(&fixture, "1");
+    assert!(root.finish_retirement_inspection(&service).is_err());
+    assert_eq!(
+        root.observe().await.unwrap(),
+        CustodyWorkerStatus::Unavailable
+    );
+    assert!(root.start_retirement_inspection(&service, 1).is_err());
+    assert_eq!(rows(&fixture, "1"), before);
+    drop((root, service));
+    wait_until_unlocked(&fixture.path).await;
 }
 
 /// Live originals are rejected before I/O; insufficient funded evidence or

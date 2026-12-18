@@ -23,6 +23,56 @@ const WRITE_INDEX_BYTES: usize = 32 * 1024;
 /// Scratch reservation for encoding one bounded retired source.
 pub const WRITE_BUFFER_BYTES: usize = MAX_RETIRED_RECORD_BYTES + WRITE_INDEX_BYTES;
 
+/// One original worker's proposed postimage, retained by the issuing root.
+/// A staged witness alone proves neither commit nor successful inspection.
+#[derive(Default)]
+pub struct RewriteWitness(std::sync::OnceLock<RewritePostimage>);
+
+struct RewritePostimage {
+    original: crate::repository::acceptance::AcceptancePlan,
+    sequence: u64,
+    state: CustodyState,
+    inventory: [u8; 32],
+}
+
+impl OwnedCustodyStore<'_> {
+    /// Requalify only this exact validated transaction after actual join loss.
+    /// The caller must retain its original repair gate for fresh inspection.
+    pub fn verify_rewrite_postimage(
+        &mut self,
+        original: &crate::repository::acceptance::AcceptancePlan,
+        sequence: u64,
+        witness: &RewriteWitness,
+    ) -> Result<crate::repository::acceptance::AcceptancePlan> {
+        self.revalidate()?;
+        let expected = witness.0.get().ok_or_else(unavailable)?;
+        let store = self.store_mut();
+        if !original.matches_store(store)
+            || !expected.original.same_position(original)
+            || expected.sequence != sequence
+        {
+            return Err(unavailable());
+        }
+        let transaction = store
+            .connection
+            .unchecked_transaction()
+            .map_err(database_error)?;
+        let actual = store.checked_state(&transaction)?;
+        if actual.generation != expected.state.generation
+            || actual.batch != expected.state.batch
+            || actual.watermark != expected.state.watermark
+            || !actual.watermark_origin_trusted
+            || actual.clock != expected.state.clock
+            || preserved_rows(store, &transaction, "")? != expected.inventory
+        {
+            return Err(unavailable());
+        }
+        store.finish_transaction(transaction)?;
+        self.revalidate()?;
+        Ok(original.at_generation(actual.generation as u64))
+    }
+}
+
 fn key(sequence: u64) -> String {
     format!("a1:{sequence:016x}:retired")
 }
@@ -116,8 +166,9 @@ impl OwnedCustodyStore<'_> {
         candidate: &SourceRetirementCandidate,
         sequence: u64,
         encoding: &MessageSourcePreservationReservation,
+        witness: &RewriteWitness,
     ) -> Result<bool> {
-        self.reclaim_source(candidate, sequence, encoding, false)
+        self.reclaim_source(candidate, sequence, encoding, false, witness)
     }
 
     /// Shares every transactional preservation check, but permits exact released
@@ -127,8 +178,9 @@ impl OwnedCustodyStore<'_> {
         candidate: &SourceRetirementCandidate,
         sequence: u64,
         encoding: &MessageSourcePreservationReservation,
+        witness: &RewriteWitness,
     ) -> Result<bool> {
-        self.reclaim_source(candidate, sequence, encoding, true)
+        self.reclaim_source(candidate, sequence, encoding, true, witness)
     }
 
     fn reclaim_source(
@@ -137,6 +189,7 @@ impl OwnedCustodyStore<'_> {
         sequence: u64,
         encoding: &MessageSourcePreservationReservation,
         allow_terminal: bool,
+        witness: &RewriteWitness,
     ) -> Result<bool> {
         self.revalidate()?;
         let reservation = candidate.rewrite.as_ref().ok_or_else(unavailable)?;
@@ -326,6 +379,22 @@ impl OwnedCustodyStore<'_> {
         {
             return Err(unavailable());
         }
+        let post = store.checked_state(&transaction)?;
+        if state.generation.checked_add(1) != Some(post.generation)
+            || state.watermark != post.watermark
+            || !post.watermark_origin_trusted
+        {
+            return Err(unavailable());
+        }
+        witness
+            .0
+            .set(RewritePostimage {
+                original: plan,
+                sequence,
+                state: post,
+                inventory: preserved_rows(store, &transaction, "")?,
+            })
+            .map_err(|_| unavailable())?;
         store.finish_transaction(transaction)?;
         self.revalidate()?;
         Ok(true)

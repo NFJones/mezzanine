@@ -476,7 +476,10 @@ completely covers the exact failed source and proves repair. Unrelated seeds and
 partial dependency refusals cannot clear that retained gate, including after
 worker loss. Corruption is never treated as an empty store or successful candidate.
 Actual worker loss allows one exact-position connection reopen after join, still
-gated until explicit fresh charged inspection. Reopening alone proves no source
+gated until explicit fresh charged inspection. For an atomic payload rewrite,
+the root can also recognize the exact committed successor using its retained
+transaction state and digest of all records. A changed sibling record or a
+matching generation alone cannot qualify. Reopening alone proves no source
 integrity and repeats no candidate analysis, sends, ACKs or native effects. No ordinary actor cleanup timer
 or deletion path calls this entrypoint yet.
 

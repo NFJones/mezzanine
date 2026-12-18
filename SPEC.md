@@ -19029,7 +19029,13 @@ repair of the exact failed source. The failed source and original read seed MUST
 survive refusal/worker loss; unrelated seeds and partial expected refusals MUST
 NOT clear an existing gate. Actual worker loss MAY issue one exact-allocation/position connection
 reopen after join, but MUST remain admission-gated until explicit fresh charged
-inspection; reopening alone proves no source integrity. There is no automatic
+inspection; reopening alone proves no source integrity. For atomic single-source
+reclamation only, the original root MAY also reopen its exact next postimage.
+Before commit the worker MUST escrow the validated source sequence, original
+position, resulting generation, batch, trusted watermark, clock and complete
+record inventory digest outside its own handle. All must match on the original
+fenced allocation. This does not authorize replay of the rewrite or bypass the
+fresh inspection gate. There is no automatic
 candidate rescan or effect replay. Stop MUST deny new analysis while permitting
 issued read settlement. This lane supplies no normal actor cleanup scheduling,
 native dependency closure, durable cleanup intent or default activation.
