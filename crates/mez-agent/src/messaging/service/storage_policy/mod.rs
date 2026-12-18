@@ -34,6 +34,14 @@ pub const MESSAGE_PAYLOAD_DEMAND_RECIPIENTS: usize = 64;
 /// Conservative ledger node/weak-token/index charge per possible cache slot.
 const CACHE_SLOT_METADATA: usize = 256;
 
+/// Budget the inventory reference, two possible expiry clocks and ID framing,
+/// plus a folded ACK or terminal slot and up to six settlement journal keys.
+/// This mirrors the store's 256-byte inventory/fold charges. No body or
+/// recipient identity is retained to account for historical fanout.
+pub(super) fn history_charge(slots: usize) -> usize {
+    1024usize.saturating_add(slots.saturating_mul(7 * 256))
+}
+
 /// Independent destination-owned ceilings for storage-backed custody.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MessageStorageLimits {
@@ -144,6 +152,9 @@ pub(in crate::messaging) struct StorageCustody {
     pub(super) receipts: std::collections::BTreeMap<[u8; 32], Option<admission::Receipt>>,
     /// Sorted verified history, without payloads or authority to return an ACK.
     pub(super) recovered_ids: Vec<[u8; 32]>,
+    /// Admission-only projection of cumulative inventory and fold work, not a
+    /// resident allocation. Rebuilt from originals, never from checkpoint hints.
+    pub(super) history_charge: usize,
     /// Trusted product admission barrier; never selected by saved/wire data.
     pub(super) native_continuity_required: bool,
     /// Actual original-root elapsed clock, never installed by saved bytes.
@@ -258,6 +269,7 @@ impl MessageService {
             retirement_hints: Default::default(),
             receipts: Default::default(),
             recovered_ids: Vec::new(),
+            history_charge: 0,
             native_continuity_required: false,
             elapsed_clock: None,
             decoded_clock: None,
@@ -439,6 +451,14 @@ impl MessageService {
         bytes = message_metadata_bytes(bytes, incoming).saturating_add(native_bytes);
         for row in self.pending.values() {
             bytes = bytes.saturating_add(source_metadata_bytes(row));
+        }
+        // The restart worker holds the inventory and folded history while it
+        // reconstructs pending rows. Settled fanout is absent from that ledger
+        // but still has durable settlement evidence, even after body retirement.
+        if policy.elapsed_clock.is_some() {
+            bytes = bytes
+                .saturating_add(policy.history_charge)
+                .saturating_add(history_charge(incoming.len()));
         }
         let fits = || -> Result<bool> {
             let orphan = policy.cache.orphan_metadata(|sequence| {

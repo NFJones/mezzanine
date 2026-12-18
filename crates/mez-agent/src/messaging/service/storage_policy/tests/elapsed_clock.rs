@@ -114,7 +114,17 @@ fn elapsed_admission_reserves_combined_source_metadata_before_sequence() {
             &mut store,
             candidate(&sender, &target, fanout),
         );
-        let exact = reference.storage_usage().unwrap().unwrap().metadata_bytes;
+        let resident = reference.storage_usage().unwrap().unwrap().metadata_bytes;
+        // The recovery projection is not resident memory. Count the five
+        // single-recipient native seeds and candidate independently of replay.
+        let originals = if native { 6 } else { 1 };
+        let slots = originals + usize::from(fanout);
+        let history = originals * 1024 + slots * 1792;
+        assert_eq!(
+            reference.storage_custody.as_ref().unwrap().history_charge,
+            history
+        );
+        let exact = resident + history;
         for (budget, accepted) in [(exact - 1, false), (exact, true)] {
             let mut policy = limits();
             policy.metadata_bytes = budget;
@@ -131,7 +141,7 @@ fn elapsed_admission_reserves_combined_source_metadata_before_sequence() {
                 assert_eq!(delivery.queued_recipients, if fanout { 2 } else { 1 });
                 assert_eq!(
                     service.storage_usage().unwrap().unwrap().metadata_bytes,
-                    exact
+                    resident
                 );
                 assert_eq!(store.originals.len(), originals.len() + 1);
             } else {

@@ -434,6 +434,11 @@ recipient settles. These checks can stop new sends below the nominal limits;
 they do not preallocate space. An earlier ACK can let the same waiting send
 fit. Existing writes are reconciled by their original identity, not treated as
 unsent because capacity is now low.
+Restart still needs the settlement journals after delivery. Clocked admission
+therefore counts 1,024 bytes per original plus 1,792 bytes per recipient against
+the metadata ceiling for historical records. These charges survive release,
+replay eviction, payload retirement and restart. A store can refuse new mail
+even with an empty pending queue; an ACK does not erase history.
 New native registrations also leave this space available, budgeting three rows
 and 256 KiB for the registration batch. While a registration waits for space,
 the writer remains available to deliver and acknowledge earlier mail.

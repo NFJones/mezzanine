@@ -263,7 +263,7 @@ impl MessageStorageRecovery {
 
     /// Preserve the ID even when the source has no replay row. A verified
     /// historical occurrence cannot authorize a new live sender's retry.
-    fn fence_recovered_id(&mut self, id: &str) -> Result<()> {
+    fn fence_recovered_id(&mut self, id: &str, slots: usize) -> Result<()> {
         // A legacy writer could drop settled replay before the physical
         // rewrite. Remove only that optional projection, never unread mail.
         if let Some(previous) = self.service.accepted_messages.remove(id) {
@@ -300,6 +300,16 @@ impl MessageStorageRecovery {
             .try_reserve_exact(1)
             .map_err(|_| capacity())?;
         self.recovered_ids.push(admission::receipt_key(id));
+        // Count each verified occurrence, not just distinct IDs. A bodyless
+        // original still has its exact ACK or terminal history in the fold.
+        let policy = self
+            .service
+            .storage_custody
+            .as_mut()
+            .ok_or_else(unavailable)?;
+        policy.history_charge = policy
+            .history_charge
+            .saturating_add(storage_policy::history_charge(slots));
         Ok(())
     }
 
@@ -483,7 +493,7 @@ impl MessageStorageRecovery {
                 }
                 policy.decoded_clock = Some(domain);
             }
-            self.fence_recovered_id(&source.envelope().id)?;
+            self.fence_recovered_id(&source.envelope().id, count)?;
             self.last_sequence = sequence;
             Ok(())
         })();
@@ -539,7 +549,7 @@ impl MessageStorageRecovery {
         } = slots;
         let domain = source.custody_clock_domain();
         let scope = policy.scope.clone();
-        self.fence_recovered_id(&source.envelope().id)?;
+        self.fence_recovered_id(&source.envelope().id, count)?;
         if let Some(domain) = domain {
             let policy = self
                 .service

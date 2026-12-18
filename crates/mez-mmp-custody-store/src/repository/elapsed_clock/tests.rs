@@ -331,6 +331,171 @@ fn custody_clock_process_child() {
     std::process::exit(0);
 }
 
+/// Replay eviction and horizon release do not remove the journal entries that
+/// cold recovery must fold. Stop before the next original would strand them.
+#[test]
+fn clocked_settled_fanout_reopens_with_the_same_metadata_policy() {
+    use crate::repository::ownership::RootOwnership;
+    use mez_agent::messaging::{
+        Envelope, MESSAGE_TERMINAL_HANDOFF_MS, MessageAcceptanceWriteOutcome, MessageErrorKind,
+        MessageScope, MessageService, MessageStorageLimits, MessageStorageScope,
+        MessageTerminalWriteOutcome, Recipient,
+    };
+    let fixture = Fixture::new();
+    let owner = RootOwnership::acquire(&fixture.0).unwrap();
+    let mut store = MmpCustodyStore::open(&fixture.0, "session").unwrap();
+    let native = ManualClock::new(BOOT, 100);
+    owner.retain_elapsed_clock_for_tests(store.qualify_elapsed_clock(native.clone()).unwrap());
+    let limits = MessageStorageLimits {
+        metadata_bytes: 5 * 1024 * 1024,
+        ..Default::default()
+    };
+    let mut service = MessageService::with_limits(1, 1024);
+    let sender = service.register_agent(None, None, "sender", vec![]);
+    // Session fanout includes the sender.
+    for _ in 0..63 {
+        service.register_agent(None, None, "peer", vec![]);
+    }
+    let scope = MessageStorageScope::default();
+    service.enable_storage_custody(&scope, limits).unwrap();
+    store.install_elapsed_clock(&mut service, &scope).unwrap();
+    let request = service.prepare_storage_snapshot(&scope).unwrap();
+    let verified = request
+        .write()
+        .verify(&mut owner.bind_store(&mut store).unwrap())
+        .unwrap();
+    let checkpoint = Arc::new(request.finish(verified).unwrap().0);
+    let mut accepted = 0;
+    for index in 0..64 {
+        let now = 100 + index * (MESSAGE_TERMINAL_HANDOFF_MS + 10);
+        native.advance(now);
+        let envelope = Envelope {
+            protocol: "mmp/1",
+            id: format!("fanout-{index}"),
+            message_type: "send".into(),
+            time: "original".into(),
+            sender: sender.clone(),
+            recipient: Recipient::Session,
+            correlation_id: None,
+            ttl_ms: Some(5),
+            content_type: "text/plain".into(),
+            payload: "x".into(),
+            extension_fields: vec![],
+        };
+        let before = store.acceptance_plan(0).unwrap();
+        let ticket = match service.prepare_acceptance(
+            &sender.agent_id,
+            envelope,
+            MessageScope::Session,
+            0,
+            4096,
+            None,
+        ) {
+            Ok(ticket) => ticket,
+            Err(error) if error.kind() == MessageErrorKind::Capacity => {
+                assert!(before.same_position(&store.acceptance_plan(0).unwrap()));
+                break;
+            }
+            Err(error) => panic!("unexpected admission error: {error}"),
+        };
+        let plan = store.acceptance_plan(ticket.sequence()).unwrap();
+        let write = service
+            .begin_storage_acceptance_write(&ticket, &scope)
+            .unwrap();
+        let MessageAcceptanceWriteOutcome::Committed(commit) =
+            write.persist(&mut store.acceptance_port(&plan))
+        else {
+            panic!("original must fit")
+        };
+        let (delivery, _) = service.publish_acceptance(&commit).unwrap();
+        assert_eq!(delivery.queued_recipients, 64);
+        accepted += 1;
+        for release in [false, true] {
+            native.advance(
+                now + 6
+                    + if release {
+                        MESSAGE_TERMINAL_HANDOFF_MS
+                    } else {
+                        0
+                    },
+            );
+            let ticket = if release {
+                service.prepare_storage_horizon_release(&scope, 0, usize::MAX)
+            } else {
+                service.prepare_storage_expiry(&scope, 0, usize::MAX)
+            }
+            .unwrap()
+            .unwrap();
+            let write = service
+                .begin_storage_terminal_write(&ticket, &scope)
+                .unwrap();
+            let plan = store.acceptance_plan(0).unwrap().for_terminal();
+            let mut owned = owner.bind_store(&mut store).unwrap();
+            let MessageTerminalWriteOutcome::Committed(commit) =
+                write.persist(&mut owned.terminal_port(&plan, &scope))
+            else {
+                panic!("settlement must fit")
+            };
+            service.publish_terminal(&commit).unwrap();
+        }
+        assert_eq!(
+            service.storage_usage().unwrap().unwrap().pending_messages,
+            0
+        );
+    }
+    assert!((2..64).contains(&accepted));
+    assert_eq!(service.next_message_sequence(), accepted + 1);
+    drop((service, store, owner));
+    let owner = RootOwnership::acquire_existing(&fixture.0).unwrap();
+    let mut store =
+        MmpCustodyStore::open_existing(&fixture.0, "session", Default::default()).unwrap();
+    owner.retain_elapsed_clock_for_tests(store.qualify_elapsed_clock(native).unwrap());
+    let scope = MessageStorageScope::default();
+    let (mut restored, lease) = owner
+        .bind_store(&mut store)
+        .unwrap()
+        .reconstruct_cold_service(checkpoint, &scope, limits, 1, 1024)
+        .unwrap();
+    drop(lease);
+    assert_eq!(restored.next_message_sequence(), accepted + 1);
+    assert_eq!(
+        restored.storage_usage().unwrap().unwrap().pending_messages,
+        0
+    );
+    // No old endpoint is revived. A new audience of the same size must still
+    // pay for the original history even though the checkpoint predated it.
+    store.install_elapsed_clock(&mut restored, &scope).unwrap();
+    let sender = restored.register_agent(None, None, "sender", vec![]);
+    for _ in 0..63 {
+        restored.register_agent(None, None, "peer", vec![]);
+    }
+    let before = store.acceptance_plan(0).unwrap();
+    let result = restored.prepare_acceptance(
+        &sender.agent_id,
+        Envelope {
+            protocol: "mmp/1",
+            id: "after-restart".into(),
+            message_type: "send".into(),
+            time: "original".into(),
+            sender: sender.clone(),
+            recipient: Recipient::Session,
+            correlation_id: None,
+            ttl_ms: Some(5),
+            content_type: "text/plain".into(),
+            payload: "x".into(),
+            extension_fields: vec![],
+        },
+        MessageScope::Session,
+        0,
+        4096,
+        None,
+    );
+    assert!(matches!(result, Err(error) if error.kind() == MessageErrorKind::Capacity));
+    assert_eq!(restored.next_message_sequence(), accepted + 1);
+    assert!(!restored.has_unpublished_acceptance());
+    assert!(before.same_position(&store.acceptance_plan(0).unwrap()));
+}
+
 /// Actual source4, t1, schema10 capture and original-store cold reconstruction
 /// share the same logical clock. Same-boot downtime and a separately qualified
 /// reboot retain original TTL/horizon boundaries. Decoded clock domains alone

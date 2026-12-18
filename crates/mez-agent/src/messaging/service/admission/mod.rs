@@ -960,6 +960,12 @@ impl MessageService {
         let pending = self.admission.take().ok_or_else(admission_changed)?;
         let row = pending.row;
         if let Some(policy) = &mut self.storage_custody {
+            policy.history_charge =
+                policy
+                    .history_charge
+                    .saturating_add(super::storage_policy::history_charge(
+                        row.recipient_bindings.len(),
+                    ));
             let receipt = pending
                 .receipt
                 .filter(|_| pending.storage_scope.as_ref() == Some(&policy.scope));

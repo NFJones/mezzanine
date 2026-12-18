@@ -19041,6 +19041,14 @@ space after other writes. Refusal MUST precede staging, MUST NOT by itself prove
 noncommit and MUST NOT apply this extra charge to prefix reconciliation, ACKs
 or terminal settlement. A guarded ACK may free pending capacity for the same
 original without changing its serialized identity.
+Fresh clocked admission MUST also budget cumulative history against the lower
+metadata limit before sequence reservation. Charge 1,024 bytes per original
+and 1,792 bytes per frozen recipient for inventory and folded settlement facts,
+including the candidate. Count each committed occurrence once, not each retry.
+Replay eviction, ACK, horizon release and payload retirement MUST NOT reset this
+charge. Cold recovery MUST rebuild it from verified originals, including retired
+ones, independently of checkpoint age. This projection is not resident memory
+or a substitute for checking the actual checkpoint and private native context.
 Fresh clocked native registration MUST preserve the same pending-slot budget
 before layout publication or journal issuance. Charge three rows and 256 KiB
 for the registration and both possible lifetime records. A pre-journal refusal
