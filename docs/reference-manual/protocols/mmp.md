@@ -426,6 +426,14 @@ qualification rather than escaping accounting. Registered creation and native
 restart check the directory before opening SQLite. If it is over budget, no
 session is published; retry uses the same original after capacity returns.
 General storage-only roots keep their prior layout contract until qualification.
+For a new clocked send, the store also checks space for the entire original,
+clock metadata and recipient settlement before staging anything. It holds back
+six rows and 48 KiB per pending recipient slot, including the new audience, and
+checks SQLite page headroom. Partial fanout stays fully charged until the last
+recipient settles. These checks can stop new sends below the nominal limits;
+they do not preallocate space. An earlier ACK can let the same waiting send
+fit. Existing writes are reconciled by their original identity, not treated as
+unsent because capacity is now low.
 Qualified boundaries validate footprint and pager settings;
 unsafe paths, WAL, oversized or excessive files refuse without deleting them.
 The lease retains the actual root lock and original store position through worker

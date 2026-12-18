@@ -648,6 +648,48 @@ impl MessageAcceptanceStore for PlannedAcceptanceStore<'_> {
 }
 
 impl PlannedAcceptanceStore<'_> {
+    /// Keep room inside the existing limits for delivery or terminal settlement.
+    /// p1 -> c1 and u1 -> h1 replace rather than accumulate. Charge both paths,
+    /// an ACK, terminal observation, release/consumption and registration end.
+    /// 32 KiB native input + 4 KiB handoff + 4 KiB registration leave 8 KiB
+    /// for fixed records, per-entry shares of batched records and row framing.
+    /// This is admission policy, not preallocation or a filesystem guarantee.
+    fn settlement_fits(
+        &self,
+        slots: usize,
+        projected_rows: usize,
+        projected_bytes: usize,
+        new_rows: usize,
+        new_bytes: usize,
+    ) -> Result<bool> {
+        let limits = self.store.limits;
+        let rows = slots.saturating_mul(6);
+        let bytes = slots.saturating_mul(48 * 1024);
+        if projected_rows.saturating_add(rows) > limits.records
+            || projected_bytes
+                .saturating_add(elapsed_clock::ENCODED_BYTES + ROW_METADATA_BYTES)
+                .saturating_add(bytes)
+                > limits.logical_bytes
+        {
+            return Ok(false);
+        }
+        // Count allocated pages only once: deleted rows can leave reusable
+        // pages inside a file already at max_page_count. Allow overflow-page
+        // framing, table/index growth and splits beyond the encoded bodies.
+        let used: i64 = self
+            .store
+            .connection
+            .query_row(
+                "SELECT page_count - freelist_count FROM pragma_page_count, pragma_freelist_count",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(database_error)?;
+        let pages =
+            checked_count(used)? + (new_bytes + bytes).div_ceil(4092) + 3 * (new_rows + rows) + 8;
+        Ok(pages <= limits.database_pages)
+    }
+
     /// Preflights the full finite projection, then streams and commits its marker.
     fn commit_record(&mut self, record: &MessageAcceptanceWrite) -> Result<()> {
         if record.custody_clock_domain()
@@ -712,8 +754,23 @@ impl PlannedAcceptanceStore<'_> {
             + (0..header.chunks)
                 .map(|index| chunk_key(&prefix, index).len() + 32 + ROW_METADATA_BYTES)
                 .sum::<usize>();
-        if all_count - count + header.chunks + 2 > self.store.limits.records
-            || all_bytes - own_bytes + required_bytes > self.store.limits.logical_bytes
+        let required_rows = header.chunks + 2;
+        let projected_rows = all_count - count + required_rows;
+        let projected_bytes = all_bytes - own_bytes + required_bytes;
+        // Only fresh clocked originals compete for new settlement capacity.
+        // Neither a staged prefix nor a committed occurrence may be refused
+        // as unwritten because a later projection no longer fits.
+        if projected_rows > self.store.limits.records
+            || projected_bytes > self.store.limits.logical_bytes
+            || (count == 0
+                && record.custody_clock_domain().is_some()
+                && !self.settlement_fits(
+                    record.settlement_slots(),
+                    projected_rows,
+                    projected_bytes,
+                    required_rows,
+                    required_bytes,
+                )?)
         {
             self.quota_refused = count == 0;
             return Err(MezError::invalid_state(

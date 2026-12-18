@@ -140,6 +140,8 @@ pub struct MessageAcceptanceTicket {
 pub struct MessageAcceptanceWrite {
     /// Exact original allocation shared with the actor's retained reservation.
     identity: Arc<AdmissionIdentity>,
+    /// Attempt-local projection, never part of the serialized source or receipt.
+    settlement_slots: usize,
     /// Exact issued attempt, preventing late refusals from releasing another one.
     attempt: Arc<()>,
     /// Shared immutable bytes; serialization borrows them without payload copies.
@@ -304,6 +306,13 @@ impl MessageAcceptanceAttempt {
 }
 
 impl MessageAcceptanceWrite {
+    /// Frozen recipient slots of all pending occurrences plus this candidate.
+    /// Fully released rows leave this charge on the next issuance. Partial
+    /// fanout retains the whole charge, including after cold reconstruction.
+    pub fn settlement_slots(&self) -> usize {
+        self.settlement_slots
+    }
+
     /// Descriptive immutable clock domain; this is not a clock capability.
     pub fn custody_clock_domain(&self) -> Option<[u8; 16]> {
         self.row.custody_clock
@@ -806,6 +815,16 @@ impl MessageService {
         self.issue_acceptance_write(ticket, Some(storage_scope))
     }
 
+    /// A guarded ACK can release older custody between attempts. Recompute
+    /// from the bounded live ledger, not the replay queue or a stale ticket.
+    fn settlement_slots(&self, identity: &AdmissionIdentity) -> usize {
+        self.pending
+            .values()
+            .fold(identity.delivery.queued_recipients, |slots, row| {
+                slots.saturating_add(row.recipient_bindings.len())
+            })
+    }
+
     /// Shares issuance validation; an already-issued original cannot change root.
     fn issue_acceptance_write(
         &mut self,
@@ -814,6 +833,7 @@ impl MessageService {
     ) -> Result<MessageAcceptanceWrite> {
         self.require_storage_scope(storage_scope)?;
         self.require_admission_owner(&ticket.identity)?;
+        let settlement_slots = self.settlement_slots(&ticket.identity);
         let pending = self.admission.as_mut().ok_or_else(admission_changed)?;
         if !Arc::ptr_eq(&pending.identity, &ticket.identity) || pending.attempt.is_some() {
             return Err(admission_changed());
@@ -825,6 +845,7 @@ impl MessageService {
         pending.attempt = Some(attempt.clone());
         pending.storage_scope = storage_scope.cloned();
         Ok(MessageAcceptanceWrite {
+            settlement_slots,
             identity: pending.identity.clone(),
             attempt,
             row: pending.row.clone(),
@@ -866,6 +887,7 @@ impl MessageService {
         unknown: MessageAcceptanceUncertain,
     ) -> Result<MessageAcceptanceWrite> {
         self.require_admission_attempt(&unknown.write.identity, &unknown.write.attempt)?;
+        let settlement_slots = self.settlement_slots(&unknown.write.identity);
         let pending = self.admission.as_mut().ok_or_else(admission_changed)?;
         // Pin bytes before changing issuance state: an unavailable source must
         // leave the original reservation/attempt available for recovery.
@@ -873,6 +895,7 @@ impl MessageService {
         let attempt = Arc::new(());
         pending.attempt = Some(attempt.clone());
         Ok(MessageAcceptanceWrite {
+            settlement_slots,
             identity: pending.identity.clone(),
             attempt,
             row: pending.row.clone(),
@@ -890,6 +913,7 @@ impl MessageService {
     ) -> Result<MessageAcceptanceWrite> {
         self.require_admission_attempt(&previous.identity, &previous.attempt)?;
         joined.qualify_joined(previous)?;
+        let settlement_slots = self.settlement_slots(&previous.identity);
         let pending = self.admission.as_mut().ok_or_else(admission_changed)?;
         // Pin bytes before changing issuance state: an unavailable source must
         // leave the original reservation/attempt available for recovery.
@@ -897,6 +921,7 @@ impl MessageService {
         let attempt = Arc::new(());
         pending.attempt = Some(attempt.clone());
         Ok(MessageAcceptanceWrite {
+            settlement_slots,
             identity: pending.identity.clone(),
             attempt,
             row: pending.row.clone(),

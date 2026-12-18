@@ -2,6 +2,209 @@
 
 use super::*;
 
+fn registered_root(fixture: &Fixture, limits: CustodyStoreLimits) -> MmpCustodyRoot {
+    MmpCustodyRoot::construct_policy(
+        Destination {
+            clock_source: Default::default(),
+            root: fixture.path.clone(),
+            owner: "original-session".into(),
+            limits,
+        },
+        Handle::current(),
+        true,
+        Some(fixture.probe.clone()),
+        None,
+    )
+}
+
+/// The stage, one chunk and commit marker fit exactly, but even the first
+/// recipient journal would be impossible. Refuse before staging instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn registered_acceptance_leaves_room_for_recipient_settlement() {
+    let fixture = Fixture::new(true);
+    let root = registered_root(
+        &fixture,
+        CustodyStoreLimits {
+            records: 3,
+            ..Default::default()
+        },
+    );
+    assert_eq!(root.observe().await.unwrap(), CustodyWorkerStatus::Idle);
+    let (mut service, sender, target, _) = fixture_service();
+    root.configure_payload_spill(&mut service, Default::default())
+        .unwrap();
+    let mut original = envelope(&sender, &target, "last-row");
+    original.payload = "pending".into();
+    let ticket = service
+        .prepare_acceptance(
+            &sender.agent_id,
+            original,
+            MessageScope::Session,
+            0,
+            4096,
+            None,
+        )
+        .unwrap();
+    let before = fixture.disk();
+    root.start(&mut service, &ticket, None).unwrap();
+    let status = root.observe().await.unwrap();
+    let CustodyWorkerStatus::RetryAt(due) = status else {
+        panic!("accepted without settlement headroom: {status:?}");
+    };
+    assert!(root.joined_quota_refusal());
+    assert_eq!(fixture.disk(), before);
+    provide_record_capacity(&root, 9).await;
+    assert!(root.retry(&mut service, due).unwrap());
+    assert_eq!(
+        root.observe().await.unwrap(),
+        CustodyWorkerStatus::AwaitingAdoption
+    );
+    root.adopt(&mut service, None).unwrap();
+    assert_eq!(
+        service.storage_usage().unwrap().unwrap().pending_messages,
+        1
+    );
+}
+
+/// A single-recipient charge would fit the row case. The full audience does
+/// not. Separately constrain logical and pager space with spare row capacity.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn registered_settlement_checks_fanout_bytes_and_pages_before_staging() {
+    for limits in [
+        CustodyStoreLimits {
+            records: 14,
+            ..Default::default()
+        },
+        CustodyStoreLimits {
+            logical_bytes: 48 * 1024,
+            ..Default::default()
+        },
+        CustodyStoreLimits {
+            database_pages: 32,
+            ..Default::default()
+        },
+    ] {
+        let fixture = Fixture::new(true);
+        let root = registered_root(&fixture, limits);
+        assert_eq!(root.observe().await.unwrap(), CustodyWorkerStatus::Idle);
+        let (mut service, sender, target, _) = fixture_service();
+        service.register_agent(None, None, "other", vec![]);
+        root.configure_payload_spill(&mut service, Default::default())
+            .unwrap();
+        let mut original = envelope(&sender, &target, "fanout");
+        original.payload = "pending".into();
+        original.recipient = Recipient::Session;
+        let ticket = service
+            .prepare_acceptance(
+                &sender.agent_id,
+                original,
+                MessageScope::Session,
+                0,
+                4096,
+                None,
+            )
+            .unwrap();
+        let before = fixture.disk();
+        root.start(&mut service, &ticket, None).unwrap();
+        assert!(matches!(
+            root.observe().await.unwrap(),
+            CustodyWorkerStatus::RetryAt(_)
+        ));
+        assert!(root.joined_quota_refusal());
+        assert_eq!(fixture.disk(), before);
+        drop(root);
+        wait_until_unlocked(&fixture.path).await;
+    }
+}
+
+/// Two originals plus two charges need 18 rows. The first ACK leaves seven
+/// stored rows including the second original and six for its sole recipient.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn registered_settlement_recomputes_pending_charge_after_guarded_ack() {
+    let fixture = Fixture::new(true);
+    let root = registered_root(
+        &fixture,
+        CustodyStoreLimits {
+            records: 13,
+            ..Default::default()
+        },
+    );
+    assert_eq!(root.observe().await.unwrap(), CustodyWorkerStatus::Idle);
+    let (mut service, sender, target, _) = fixture_service();
+    root.configure_payload_spill(&mut service, Default::default())
+        .unwrap();
+    service.subscribe(&target.agent_id).unwrap();
+    let mut original = envelope(&sender, &target, "first");
+    original.payload = "holder".into();
+    original.ttl_ms = None;
+    let first = service
+        .prepare_acceptance(
+            &sender.agent_id,
+            original.clone(),
+            MessageScope::Session,
+            0,
+            4096,
+            None,
+        )
+        .unwrap();
+    root.start(&mut service, &first, None).unwrap();
+    assert_eq!(
+        root.observe().await.unwrap(),
+        CustodyWorkerStatus::AwaitingAdoption
+    );
+    root.adopt(&mut service, None).unwrap();
+    assert_eq!(
+        service
+            .receive_subscribed(&target.agent_id, 0, 1)
+            .unwrap()
+            .messages
+            .len(),
+        1
+    );
+    original.id = "second".into();
+    let second = service
+        .prepare_acceptance(
+            &sender.agent_id,
+            original,
+            MessageScope::Session,
+            0,
+            4096,
+            None,
+        )
+        .unwrap();
+    let before = fixture.disk();
+    root.start(&mut service, &second, None).unwrap();
+    assert!(matches!(
+        root.observe().await.unwrap(),
+        CustodyWorkerStatus::RetryAt(_)
+    ));
+    assert!(root.joined_quota_refusal());
+    assert_eq!(fixture.disk(), before);
+    let ack = service
+        .prepare_acknowledgement(&target.agent_id, 1, 512 * 1024)
+        .unwrap()
+        .unwrap();
+    root.start_acknowledgement(&mut service, &ack).unwrap();
+    assert_eq!(
+        root.observe().await.unwrap(),
+        CustodyWorkerStatus::AcknowledgementAwaitingAdoption
+    );
+    root.adopt_acknowledgement(&mut service).unwrap();
+    let CustodyWorkerStatus::RetryAt(due) = root.observe().await.unwrap() else {
+        panic!("original not retained")
+    };
+    assert!(root.retry(&mut service, due).unwrap());
+    assert_eq!(
+        root.observe().await.unwrap(),
+        CustodyWorkerStatus::AwaitingAdoption
+    );
+    root.adopt(&mut service, None).unwrap();
+    assert_eq!(fixture.disk().1, 7);
+    let delivery = service.receive_subscribed(&target.agent_id, 0, 2).unwrap();
+    assert_eq!(delivery.messages.len(), 1);
+    assert_eq!(delivery.messages[0].envelope.id, "second");
+}
+
 /// Normal registered setup installs actual native elapsed time. Extreme wall
 /// values cannot expire its source. An actual postcommit worker panic then
 /// reconciles the same source after native clock failure: the root must retain

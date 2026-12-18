@@ -19007,6 +19007,19 @@ startup and whole-session native recovery MUST require this envelope before
 opening SQLite, including recovery from an optional checkpoint. Refusal MUST
 precede registration, restart-tail reconciliation and listener publication.
 General storage-only roots retain their layout until explicit qualification.
+Before staging a fresh elapsed-clock original, admission MUST budget the entire
+encoded projection including the clock and keep six rows and 48 KiB per frozen
+recipient slot inside the store limits for settlement. Count the candidate and
+all pending occurrences, including partially settled fanout, independently of
+replay retention. Recompute on each issuance from the live or reconstructed
+pending ledger. The pager check MUST count in-use pages plus the projected new
+source and settlement bytes rounded up in 4092-byte units, three pages per new
+or reserved row and eight additional pages for growth. These conservative limits
+can bind before the nominal pending quotas. They do not allocate files or promise
+space after other writes. Refusal MUST precede staging, MUST NOT by itself prove
+noncommit and MUST NOT apply this extra charge to prefix reconciliation, ACKs
+or terminal settlement. A guarded ACK may free pending capacity for the same
+original without changing its serialized identity.
 Once qualified, the actual
 owner MUST retain that policy through worker loss/reopen and enforce it at every
 owned boundary. These boundaries MUST charge the complete 64 MiB main-file
