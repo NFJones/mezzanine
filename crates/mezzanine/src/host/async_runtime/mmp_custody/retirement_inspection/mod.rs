@@ -161,8 +161,8 @@ impl MmpCustodyRoot {
         )
     }
 
-    /// Extends the atomic boundary to fully released NON-native terminal
-    /// sources. ACK-only/native entrypoints retain their narrower contracts.
+    /// Also permits released terminal slots. Native terminal sources require
+    /// complete horizon release without canonical input or handoff journals.
     pub(crate) fn start_settled_source_reclamation(
         &self,
         service: &MessageService,

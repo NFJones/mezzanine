@@ -19069,6 +19069,14 @@ Neither retired format restores mail, a native endpoint or canonical capability.
 Version one remains explicitly non-native, and unknown versions/classification
 mismatches refuse. This extension does not reclaim journals or terminal sources,
 provide resumable cleanup, relax trusted native restoration or activate storage.
+The separate settled-source operation MAY write `MMPRET03` for non-native
+sources with at least one released terminal and all other slots positively
+acknowledged or released. `MMPRET04` requires native attribution, a validated
+terminal observation and horizon release for every slot, no positive ACKs and
+no native input or sender handoff journals. Mixed native histories MUST retain
+their payload. The writer MUST verify the exact installed row before commit;
+cold recovery MUST recheck the format, attribution and settlement evidence.
+Neither representation grants a new delivery, ACK or endpoint registration.
 Optional analysis MAY use the existing serialized root blocking-worker lane.
 Its charged capture and actual handle MUST survive observer cancellation; only
 an actual join permits adoption, and adoption MUST check the issuing lower

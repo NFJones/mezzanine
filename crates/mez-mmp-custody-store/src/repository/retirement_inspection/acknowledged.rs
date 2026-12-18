@@ -1,4 +1,4 @@
-//! Atomic positive-ACK-only payload retirement with preserved native proofs.
+//! Atomic payload retirement with preserved ACK and terminal evidence.
 //!
 //! The original lower absence loan and complete inspection remain live through
 //! one transaction. Every original chunk/marker preimage is deleted together
@@ -15,6 +15,7 @@ use mez_agent::messaging::{
 const MAGIC: &[u8; 8] = b"MMPRET01";
 const NATIVE_MAGIC: &[u8; 8] = b"MMPRET02";
 const TERMINAL_MAGIC: &[u8; 8] = b"MMPRET03";
+const NATIVE_TERMINAL_MAGIC: &[u8; 8] = b"MMPRET04";
 const HEADER: usize = 80;
 const MAX_RETIRED_RECORD_BYTES: usize = 128 * 1024 + HEADER;
 // Includes <=64 bounded keys, digest vectors and CustodyWrite descriptors that
@@ -171,8 +172,8 @@ impl OwnedCustodyStore<'_> {
         self.reclaim_source(candidate, sequence, encoding, false, witness)
     }
 
-    /// Shares every transactional preservation check, but permits exact released
-    /// terminal slots in an explicitly NON-native source. Journals remain intact.
+    /// Shares every transactional preservation check. Native terminal sources
+    /// require all slots released and no canonical dependencies. Journals stay intact.
     pub fn reclaim_settled_source(
         &mut self,
         candidate: &SourceRetirementCandidate,
@@ -259,16 +260,19 @@ impl OwnedCustodyStore<'_> {
             return Ok(false);
         }
         let native = !non_native(&metadata);
-        if terminal && native {
-            return Ok(false);
-        }
         let native_count = (0..metadata.recipient_bindings().len())
             .filter(|index| metadata.native_recipient(*index).is_some())
             .count();
-        if source.native_journal_references != native_count {
+        // No ACK or canonical input may be inferred from a released terminal.
+        // Mixed native histories need independent per-slot canonical proof.
+        if terminal && native {
+            if source.acknowledged_recipients != 0 || source.native_journal_references != 0 {
+                return Ok(false);
+            }
+        } else if source.native_journal_references != native_count {
             return Ok(false);
         }
-        let clocks = if native {
+        let clocks = if native && !terminal {
             let Some(clocks) = store.native_retirement_clocks(&transaction, &metadata, digest)?
             else {
                 return Ok(false);
@@ -319,7 +323,9 @@ impl OwnedCustodyStore<'_> {
         }
         let preserved = preserved_rows(store, &transaction, &prefix)?;
         let mut value = Vec::with_capacity(bytes);
-        value.extend_from_slice(if terminal {
+        value.extend_from_slice(if terminal && native {
+            NATIVE_TERMINAL_MAGIC
+        } else if terminal {
             TERMINAL_MAGIC
         } else if native {
             NATIVE_MAGIC
@@ -357,6 +363,19 @@ impl OwnedCustodyStore<'_> {
         store.commit_in_transaction(&transaction, state.generation as u64, &writes)?;
         // Triggers run inside the transaction too. Revalidate the installed
         // representation and every original dependency before losing rollback.
+        // Decoded evidence alone cannot distinguish an ACK header from a
+        // terminal header with identical attribution. Compare in SQLite so
+        // the bounded encoder need not hold another copy of the record.
+        let exact: bool = transaction
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM records WHERE key=?1 AND value=?2)",
+                rusqlite::params![retired_key, value],
+                |row| row.get(0),
+            )
+            .map_err(database_error)?;
+        if !exact {
+            return Err(unavailable());
+        }
         let after = inspect_in_snapshot(
             store,
             &transaction,
@@ -417,7 +436,7 @@ impl MmpCustodyStore {
             )
             .optional()
             .map_err(database_error)?;
-        Ok(magic.as_deref() == Some(TERMINAL_MAGIC.as_slice()))
+        Ok(magic.is_some_and(|value| value == TERMINAL_MAGIC || value == NATIVE_TERMINAL_MAGIC))
     }
 
     /// Reads only the sealed retired representation under one original snapshot.
@@ -438,6 +457,7 @@ impl MmpCustodyStore {
             || value.len() > MAX_RETIRED_RECORD_BYTES
             || (&value[..8] != MAGIC
                 && &value[..8] != NATIVE_MAGIC
+                && &value[..8] != NATIVE_TERMINAL_MAGIC
                 && &value[..8] != TERMINAL_MAGIC)
             || value[8..24] != self.store_id
         {
@@ -483,9 +503,8 @@ impl MmpCustodyStore {
         let original = evidence.original_encoded_bytes();
         let metadata = evidence.into_metadata();
         self.validate_decoded_source(transaction, sequence, &metadata)?;
-        if !metadata.has_native_binding_record()
-            || (non_native(&metadata) != (&value[..8] != NATIVE_MAGIC))
-        {
+        let native = &value[..8] == NATIVE_MAGIC || &value[..8] == NATIVE_TERMINAL_MAGIC;
+        if !metadata.has_native_binding_record() || non_native(&metadata) == native {
             return Err(unavailable());
         }
         Ok(Some((metadata, digest, original)))

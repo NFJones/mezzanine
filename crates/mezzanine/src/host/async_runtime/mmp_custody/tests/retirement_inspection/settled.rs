@@ -20,6 +20,14 @@ fn rows(fixture: &Fixture, predicate: &str) -> Rows {
 }
 
 async fn scene(fixture: &Fixture) -> (MmpCustodyRoot, MessageService, MessageServiceSnapshot) {
+    attributed_scene(fixture, false, false).await
+}
+
+async fn attributed_scene(
+    fixture: &Fixture,
+    native_sender: bool,
+    native_recipient: bool,
+) -> (MmpCustodyRoot, MessageService, MessageServiceSnapshot) {
     let root = fixture.root();
     root.observe().await.unwrap();
     let mut service = MessageService::with_limits(1, 4 * 1024 * 1024);
@@ -27,6 +35,19 @@ async fn scene(fixture: &Fixture) -> (MmpCustodyRoot, MessageService, MessageSer
     let target = service.register_agent(None, None, "target", vec![]);
     root.configure_payload_spill(&mut service, Default::default())
         .unwrap();
+    for (identity, native, conversation) in [
+        (&sender, native_sender, "native-sender"),
+        (&target, native_recipient, "native-recipient"),
+    ] {
+        if native {
+            let registration = service
+                .capture_sender_registration(&identity.agent_id)
+                .unwrap();
+            service
+                .bind_native_conversation(&registration, conversation, &Default::default())
+                .unwrap();
+        }
+    }
     let mut checkpoint = None;
     for first in [true, false] {
         let mut input = envelope(&sender, &target, if first { "expired" } else { "pending" });
@@ -137,6 +158,64 @@ async fn terminal_settled_reclamation_preserves_release_and_cold_pending_mail() 
     assert_eq!(sources[0].sequence, 2);
     drop(service);
     cleanup(&fixture, root).await;
+}
+
+/// A native terminal slot never had canonical input. Retirement must prove its
+/// actual release rather than inventing a c1 or ACK; cold recovery repeats the
+/// check even with a lagging checkpoint and preserves the unread sibling.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_settled_terminal_reclaims_only_payload_and_rechecks_release() {
+    for (sender, recipient) in [(false, true), (true, false), (true, true)] {
+        let fixture = Fixture::new(true);
+        let (root, service, checkpoint) = attributed_scene(&fixture, sender, recipient).await;
+        let other = rows(&fixture, "key NOT GLOB 'a1:0000000000000001:*'");
+        root.start_settled_source_reclamation(&service, 1, 128 * 1024, 256 * 1024)
+            .unwrap();
+        root.observe().await.unwrap();
+        assert!(
+            root.finish_retirement_inspection(&service)
+                .unwrap()
+                .is_some()
+        );
+        drop((root, service));
+        wait_until_unlocked(&fixture.path).await;
+        assert_eq!(
+            rows(&fixture, "key NOT GLOB 'a1:0000000000000001:*'"),
+            other
+        );
+        let retired = rows(&fixture, "key GLOB 'a1:0000000000000001:*'");
+        assert_eq!(retired.len(), 1);
+        assert_eq!(&retired[0].1[..8], b"MMPRET04");
+        let root = recover(&fixture, checkpoint.clone());
+        assert_eq!(
+            root.observe().await.unwrap(),
+            CustodyWorkerStatus::RecoveryAwaitingAdoption,
+            "{:?}",
+            root.failure()
+        );
+        let service = root.adopt_recovery().unwrap().into_service();
+        assert_eq!(
+            service.storage_usage().unwrap().unwrap().pending_messages,
+            1
+        );
+        assert!(service.discover_agents().is_empty());
+        drop((root, service));
+        wait_until_unlocked(&fixture.path).await;
+        assert_eq!(
+            fixture
+                .connection()
+                .execute("DELETE FROM records WHERE key GLOB 'r1:*'", [])
+                .unwrap(),
+            1
+        );
+        let root = recover(&fixture, checkpoint);
+        assert_ne!(
+            root.observe().await.unwrap(),
+            CustodyWorkerStatus::RecoveryAwaitingAdoption
+        );
+        assert!(root.adopt_recovery().is_err());
+        cleanup(&fixture, root).await;
+    }
 }
 
 /// Physically committed retirement survives a lost worker result without live

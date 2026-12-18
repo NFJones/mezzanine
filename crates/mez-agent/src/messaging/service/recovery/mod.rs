@@ -395,6 +395,22 @@ impl MessageStorageRecovery {
         )
     }
 
+    /// Version four requires only horizon-released terminal slots. The trusted
+    /// store also checks absence of canonical input and handoff journals.
+    pub fn restore_retired_native_terminal(
+        &mut self,
+        record: MessageStorageRecoveredRecord,
+        read: impl FnOnce(MessageAcceptanceDecodeLimits) -> Result<MessageAcceptanceMetadata>,
+    ) -> Result<()> {
+        self.restore_retired_acknowledged_inner(
+            record.sequence,
+            std::iter::empty(),
+            read,
+            true,
+            Some(&record),
+        )
+    }
+
     fn restore_retired_acknowledged_inner(
         &mut self,
         sequence: MessageSequence,
@@ -425,6 +441,9 @@ impl MessageStorageRecovery {
                 return Err(unavailable());
             }
             if let Some(record) = terminal_record {
+                if native && !record.terminal_consumptions.is_empty() {
+                    return Err(unavailable());
+                }
                 let slots = settlement::validate(
                     record,
                     count,

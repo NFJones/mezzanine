@@ -440,8 +440,15 @@ impl MmpCustodyStore {
                                 pending,
                             )?;
                         }
-                        self.read_native_input_in_snapshot(transaction, key, limits)?
+                        let journal = self
+                            .read_native_input_in_snapshot(transaction, key, limits)?
                             .ok_or_else(|| invalid("native input journal is missing"))?;
+                        if self.retired_source_has_terminals(
+                            transaction,
+                            journal.original_sequence(),
+                        )? {
+                            return Err(invalid("retired terminal source has native input"));
+                        }
                         let other = if let Some(rest) = key.strip_prefix("p1:") {
                             format!("c1:{rest}")
                         } else {
@@ -465,8 +472,15 @@ impl MmpCustodyStore {
                                 pending,
                             )?;
                         }
-                        self.read_handoff_in_snapshot(transaction, key, limits)?
+                        let journal = self
+                            .read_handoff_in_snapshot(transaction, key, limits)?
                             .ok_or_else(|| invalid("terminal handoff journal is missing"))?;
+                        if self.retired_source_has_terminals(
+                            transaction,
+                            journal.original_sequence(),
+                        )? {
+                            return Err(invalid("retired terminal source has native handoff"));
+                        }
                         let other = if let Some(rest) = key.strip_prefix("u1:") {
                             format!("h1:{rest}")
                         } else {

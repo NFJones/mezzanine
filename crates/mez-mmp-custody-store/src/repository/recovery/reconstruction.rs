@@ -265,6 +265,18 @@ impl<'a> Port<'a> {
                     if digest != occurrence.digest {
                         return Err(invalid("retired terminal source changed"));
                     }
+                    if source.native_sender().is_some()
+                        || (0..source.recipient_bindings().len())
+                            .any(|i| source.native_recipient(i).is_some())
+                    {
+                        if start != end {
+                            return Err(invalid("retired native terminal source has an ACK"));
+                        }
+                        target
+                            .restore_retired_native_terminal(record, |_| Ok(source))
+                            .map_err(lower_error)?;
+                        continue;
+                    }
                     target
                         .restore_retired_terminal(
                             record,

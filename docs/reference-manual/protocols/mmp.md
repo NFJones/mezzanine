@@ -468,6 +468,11 @@ Cold recovery checks those commits independently before accepting bodyless
 history; a missing proof refuses rather than recreating native mail/endpoints.
 Version one remains non-native. This does not reclaim native journals, resume
 destructive multi-batch cleanup or turn metadata into live native authority.
+For terminal outcomes, `MMPRET03` records settled non-native sources. A native
+source can use `MMPRET04` only when every recipient has a terminal outcome
+released after the handoff interval, with no positive ACK, native input or
+sender handoff journal. Mixed native histories keep their bodies. Recovery
+checks the original journals again. Release is not delivery.
 Optional analysis now has an owned blocking-worker entrypoint on the existing
 serialized root lane. It retains capture/handle ownership across observer
 cancellation, checks the actual lower service at adoption, and permits settlement
