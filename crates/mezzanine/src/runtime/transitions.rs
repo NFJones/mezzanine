@@ -33,6 +33,16 @@ pub struct PresentationFailureEvidence {
 }
 
 impl PresentationFailureEvidence {
+    pub(crate) fn recorded(
+        attempts: &[u64],
+        pending: mez_transcript_store::store::PendingRecordedPresentation,
+    ) -> Self {
+        Self {
+            attempts: attempts.into(),
+            evidence: mez_transcript_store::store::PresentationRecoveryEvidence::Recorded(pending),
+        }
+    }
+
     /// Capture the attempt order at the physical writer's result boundary.
     pub(crate) fn capture(
         attempts: &[u64],
@@ -741,7 +751,8 @@ impl From<&mez_transcript_store::store::PresentationAppendFailure>
     fn from(failure: &mez_transcript_store::store::PresentationAppendFailure) -> Self {
         use mez_transcript_store::store::PresentationAppendFailure;
         match failure {
-            PresentationAppendFailure::NotIssued(_) => Self::NotIssued,
+            PresentationAppendFailure::NotIssued(_)
+            | PresentationAppendFailure::Unpublished(..) => Self::NotIssued,
             PresentationAppendFailure::Uncertain {
                 assigned: Some(range),
                 placement,

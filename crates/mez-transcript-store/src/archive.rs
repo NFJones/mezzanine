@@ -525,6 +525,7 @@ impl AgentTranscriptStore {
         }
         let _lock = self.acquire_conversation_lock(conversation_id)?;
         self.require_no_pending_presentation_append_locked(conversation_id)?;
+        self.prepare_presentation_archive(conversation_id)?;
         crate::store::raw_frontier::verify_directory(
             &self.session_dir_path(conversation_id)?,
             conversation_id,
@@ -577,13 +578,35 @@ impl AgentTranscriptStore {
         remove_if_exists(&temporary_archive)?;
         build_archive(&source, conversation_id, &manifest, &temporary_archive)?;
         let (compressed_bytes, sha256) = archive_digest(&temporary_archive)?;
-        validate_archive(
-            &temporary_archive,
-            conversation_id,
-            Some(&manifest),
-            false,
-            None,
-        )?;
+        // Verify the packed bytes, not just the input tree inspected before
+        // packing. Keep the original until extraction and validation succeed.
+        let verification = restore_temporary_path(self, conversation_id);
+        fs::create_dir(&verification)?;
+        let checked = (|| -> Result<()> {
+            set_private_dir_permissions(&verification)?;
+            validate_archive(
+                &temporary_archive,
+                conversation_id,
+                Some(&manifest),
+                true,
+                Some(&verification),
+            )?;
+            let extracted = verification.join(conversation_id);
+            crate::store::raw_frontier::verify_directory(&extracted, conversation_id)?;
+            crate::store::restore_presentation_generation(&extracted, conversation_id)?;
+            for name in ["presentation.head", "presentation.owner"] {
+                if source.join(name).try_exists()?
+                    && fs::read(source.join(name))? != fs::read(extracted.join(name))?
+                {
+                    return Err(TranscriptStoreError::conflict(
+                        "packed presentation authority changed",
+                    ));
+                }
+            }
+            Ok(())
+        })();
+        fs::remove_dir_all(&verification)?;
+        checked?;
         let sidecar = ArchiveSidecar {
             version: ARCHIVE_FORMAT_VERSION,
             archive_compressed_bytes: compressed_bytes,
@@ -666,8 +689,12 @@ impl AgentTranscriptStore {
             ));
         }
         crate::store::raw_frontier::verify_directory(&extracted, conversation_id)?;
+        crate::store::restore_presentation_generation(&extracted, conversation_id)?;
+        sync_extracted_directories(&extracted)?;
         fs::rename(&extracted, &active)?;
         set_private_dir_permissions(&active)?;
+        File::open(&extraction_root)?.sync_all()?;
+        File::open(&self.root)?.sync_all()?;
         let _ = fs::remove_dir_all(&extraction_root);
         self.upsert_catalog_from_active_files(conversation_id)?;
         remove_if_exists(&archive_path(self, conversation_id))?;
@@ -829,6 +856,7 @@ impl AgentTranscriptStore {
                 }
                 remove_if_exists(&temporary_archive_path(self, conversation_id))?;
                 remove_if_exists(&temporary_sidecar_path(self, conversation_id))?;
+                remove_if_exists(&restore_temporary_path(self, conversation_id))?;
                 remove_if_exists(&self.root.join(format!(".archive-source-{conversation_id}")))?;
             }
             ArchiveRecoveryOperation::Restore => {
@@ -839,6 +867,11 @@ impl AgentTranscriptStore {
                         &self.session_dir_path(conversation_id)?,
                         conversation_id,
                     )?;
+                    self.require_no_pending_presentation_append_locked(conversation_id)?;
+                    // The restore journal still owns this destination. A restored
+                    // image must already be settled, not acquire a new writer.
+                    self.verify_restored_presentation(conversation_id)?;
+                    File::open(&self.root)?.sync_all()?;
                     self.upsert_catalog_from_active_files(conversation_id)?;
                     let archive = archive_path(self, conversation_id);
                     let sidecar = archive_sidecar_path(self, conversation_id);
@@ -1638,6 +1671,19 @@ fn archive_payload_manifests_match(left: &ArchiveManifest, right: &ArchiveManife
     right.name = None;
     right.named_at_unix_seconds = None;
     left == right
+}
+
+/// Extracted files have already been synced. Persist every containing name
+/// before the active replacement can displace the only retained archive.
+fn sync_extracted_directories(directory: &Path) -> Result<()> {
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            sync_extracted_directories(&entry.path())?;
+        }
+    }
+    File::open(directory)?.sync_all()?;
+    Ok(())
 }
 
 fn install_archive_entry<R: Read>(

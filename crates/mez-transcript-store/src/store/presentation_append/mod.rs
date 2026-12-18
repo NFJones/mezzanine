@@ -15,6 +15,9 @@ use crate::error::{Result, TranscriptStoreError, TranscriptStoreErrorKind};
 
 use super::{AgentPresentationEntry, AgentTranscriptStore, PresentationPrefixObservation};
 
+pub(super) mod head;
+use head::Head;
+
 #[cfg(test)]
 mod tests;
 
@@ -50,7 +53,7 @@ pub(super) const MAX_ENCODED_ROW_BYTES: usize = 1024 * 1024;
 pub(super) const MAX_ROWS: usize = 1024;
 
 // The generation belongs to the file, not its reusable name or the receipt.
-// This prototype requires descriptor attributes on the backing filesystem.
+// Recorded destinations require descriptor attributes on the backing filesystem.
 #[cfg(target_os = "linux")]
 const TAIL_GENERATION: &str = "user.mez.presentation-generation";
 #[cfg(target_os = "macos")]
@@ -118,7 +121,7 @@ struct Header {
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct CompressedPrefix {
+pub(super) struct CompressedPrefix {
     bytes: u64,
     digest: [u8; 32],
 }
@@ -145,14 +148,173 @@ pub(super) struct PublishedRecord {
 #[derive(Clone)]
 pub struct PendingRecordedPresentation(Arc<PendingRecordedPresentationInner>);
 
+/// Shared with the physical owner before dispatch. The writer installs a
+/// descriptor-bound receipt before publication, independently of its return.
+#[derive(Clone, Debug, Default)]
+pub struct PresentationAttempt(
+    Arc<std::sync::OnceLock<PendingRecordedPresentation>>,
+    Arc<std::sync::OnceLock<UnpublishedPresentation>>,
+    bool,
+);
+
+#[derive(Clone, Debug)]
+pub struct UnpublishedPresentation(Arc<FirstIssue>);
+
+#[derive(Debug)]
+struct FirstIssue {
+    directory: File,
+    tail: File,
+    path: PathBuf,
+    generation: [u8; 16],
+    rows: [u8; 32],
+    receipt: Arc<std::sync::OnceLock<PendingRecordedPresentation>>,
+}
+
+impl PartialEq for UnpublishedPresentation {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for UnpublishedPresentation {}
+
+fn row_digest(entries: &[AgentPresentationEntry]) -> Result<[u8; 32]> {
+    let mut hash = Sha256::new();
+    for row in entries {
+        let mut row = row.normalize_recorded_append(MAX_ENCODED_ROW_BYTES)?;
+        row.sequence = 1;
+        hash.update(row.encode()?.as_bytes());
+        hash.update(b"\n");
+    }
+    Ok(hash.finalize().into())
+}
+
+impl UnpublishedPresentation {
+    /// While holding the lease, recheck the original destination. Once any
+    /// publication was possible, even a lost recovery return is proof-only.
+    pub(super) fn settle(
+        &self,
+        store: &AgentTranscriptStore,
+        entries: &[AgentPresentationEntry],
+    ) -> Result<bool> {
+        let first = entries.first().ok_or_else(head::changed)?;
+        let cid = &first.conversation_id;
+        let original = &self.0;
+        if !store.records_presentation_batch(entries)
+            || store.presentation_path_for(cid)? != original.path
+            || row_digest(entries)? != original.rows
+        {
+            return Err(head::changed());
+        }
+        let lease = store.acquire_conversation_lock_without_recovery(cid)?;
+        if let Some(pending) = original.receipt.get() {
+            drop(lease);
+            return store.settle_recorded_presentation(pending, entries);
+        }
+        let directory = store.session_dir_for(cid)?;
+        check_directory_selection(&directory, &original.directory)?;
+        AgentTranscriptStore::check_selected_presentation_tail(&original.path, &original.tail)?;
+        if tail_generation(&original.tail)? != Some(original.generation)
+            || Head::read(&directory, cid)?.is_none()
+            || store.startup_refusal_is_retained(cid)?
+            || store.fork_target_recovery_artifacts_exist(cid)?
+        {
+            return Err(head::changed());
+        }
+        store.check_public_presentation_append_locked(cid)?;
+        if path_present(&store.presentation_compaction_witness_path_for(cid)?)? {
+            store.recover_presentation_compaction(cid)?;
+        }
+        let mut writer = store.clone();
+        writer.presentation_attempt = Some(PresentationAttempt(
+            original.receipt.clone(),
+            Default::default(),
+            false,
+        ));
+        writer
+            .append_presentation_many_locked_observed(entries, Some(MAX_BATCH_BYTES as u64))
+            .map(|_| true)
+            .map_err(super::PresentationAppendFailure::into_error)
+    }
+}
+
+impl PresentationAttempt {
+    pub fn parked() -> Self {
+        Self(Default::default(), Default::default(), true)
+    }
+    pub(super) fn is_parked(&self) -> bool {
+        self.2
+    }
+
+    pub(super) fn bind_if_needed(
+        &self,
+        store: &AgentTranscriptStore,
+        entries: &[AgentPresentationEntry],
+    ) -> Result<()> {
+        if self.1.get().is_none() {
+            self.bind(store, entries)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn bind(
+        &self,
+        store: &AgentTranscriptStore,
+        entries: &[AgentPresentationEntry],
+    ) -> Result<()> {
+        let cid = &entries.first().ok_or_else(head::changed)?.conversation_id;
+        let directory = store.session_dir_for(cid)?;
+        if Head::read(&directory, cid)?.is_none() {
+            return Ok(());
+        }
+        let path = store.presentation_path_for(cid)?;
+        let tail = AgentTranscriptStore::open_checked_presentation_tail(
+            &path,
+            OpenOptions::new().read(true),
+        )?;
+        let generation = tail_generation(&tail)?.ok_or_else(head::changed)?;
+        let proof = FirstIssue {
+            directory: File::open(directory)?,
+            tail,
+            path,
+            generation,
+            rows: row_digest(entries)?,
+            receipt: self.0.clone(),
+        };
+        self.1
+            .set(UnpublishedPresentation(Arc::new(proof)))
+            .map_err(|_| head::changed())
+    }
+
+    pub(super) fn unpublished(
+        &self,
+        error: TranscriptStoreError,
+    ) -> super::PresentationAppendFailure {
+        match self.1.get() {
+            Some(original) => {
+                super::PresentationAppendFailure::Unpublished(error, original.clone())
+            }
+            None => super::PresentationAppendFailure::NotIssued(error),
+        }
+    }
+
+    pub fn pending(&self) -> Option<PendingRecordedPresentation> {
+        self.0.get().cloned()
+    }
+}
+
 struct PendingRecordedPresentationInner {
     record: PublishedRecord,
     tail: File,
+    captured: bool,
 }
 
 impl PendingRecordedPresentation {
     pub(super) fn new(record: PublishedRecord, tail: File) -> Self {
-        Self(Arc::new(PendingRecordedPresentationInner { record, tail }))
+        Self(Arc::new(PendingRecordedPresentationInner {
+            record,
+            tail,
+            captured: false,
+        }))
     }
 }
 
@@ -175,12 +337,18 @@ impl std::fmt::Debug for PendingRecordedPresentation {
 impl PublishedRecord {
     #[cfg(test)]
     fn publish(root: &Path, directory: &Path, record: &AppendRecord) -> Result<Self> {
-        Self::publish_image(root, directory, &record.header, &record.batch)
+        Self::publish_image(root, directory, &record.header, &record.batch, None)
     }
 
     /// Publish an already checked image without overwriting an older owner.
     /// Both directory syncs are needed when the session directory is new.
-    fn publish_image(root: &Path, directory: &Path, header: &Header, batch: &[u8]) -> Result<Self> {
+    fn publish_image(
+        root: &Path,
+        directory: &Path,
+        header: &Header,
+        batch: &[u8],
+        capture: Option<(&PresentationAttempt, &File)>,
+    ) -> Result<Self> {
         let selected = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -206,6 +374,29 @@ impl PublishedRecord {
         stage.file.sync_all()?;
         check_directory_selection(directory, &selected)?;
         AgentTranscriptStore::check_selected_presentation_tail(&stage.path, &stage.file)?;
+        if let Some((capture, tail)) = capture {
+            let file = AgentTranscriptStore::open_checked_presentation_tail(
+                &stage.path,
+                OpenOptions::new().read(true),
+            )?;
+            AgentTranscriptStore::check_selected_presentation_tail(&stage.path, &stage.file)?;
+            let record = Self {
+                directory: selected.try_clone()?,
+                file,
+                path: path.clone(),
+                header: header.clone(),
+            };
+            capture
+                .0
+                .set(PendingRecordedPresentation(Arc::new(
+                    PendingRecordedPresentationInner {
+                        record,
+                        tail: tail.try_clone()?,
+                        captured: true,
+                    },
+                )))
+                .map_err(|_| head::changed())?;
+        }
         rustix::fs::renameat_with(
             &selected,
             stage.path.file_name().ok_or_else(|| {
@@ -340,7 +531,8 @@ impl AppendRecord {
                 "presentation append record header decode failed: {error}"
             ))
         })?;
-        if header.version != VERSION
+        if !matches!(header.version, VERSION | 2 | 3)
+            || (header.version >= 2 && header.compressed_prefix.is_none())
             || header.conversation_id != conversation_id
             || header.generation != generation
             || header.batch_bytes == 0
@@ -396,8 +588,12 @@ impl AppendRecord {
             }
             let row = AgentPresentationEntry::decode_append_record_row(line)?;
             if row.conversation_id != header.conversation_id
-                || previous.checked_add(1) != Some(row.sequence)
-                || !AgentTranscriptStore::ordinary_index_settlement_row(&row)
+                || if header.version == 3 {
+                    row.sequence <= previous
+                } else {
+                    previous.checked_add(1) != Some(row.sequence)
+                        || !AgentTranscriptStore::ordinary_index_settlement_row(&row)
+                }
             {
                 return Err(TranscriptStoreError::conflict(
                     "presentation append record has foreign or unordered rows",
@@ -487,6 +683,67 @@ impl AppendRecord {
 }
 
 impl AgentTranscriptStore {
+    /// Select once at installation, never as a fallback after an attempted
+    /// write. The probe is a private disposable inode, not a user row.
+    pub fn with_recorded_presentation(mut self) -> Result<Self> {
+        self.ensure_store_dir()?;
+        let stage = crate::active_metadata::Stage::create(&self.root)?;
+        match ensure_tail_generation(&stage.file) {
+            Ok(generation) if tail_generation(&stage.file)? == Some(generation) => {
+                self.presentation_root = Some(ensure_tail_generation(&File::open(&self.root)?)?);
+                self.recorded_presentation = true;
+            }
+            Err(error) if error.io_kind() == Some(std::io::ErrorKind::Unsupported) => (),
+            Err(error) => return Err(error),
+            _ => return Err(head::changed()),
+        }
+        Ok(self)
+    }
+
+    pub(super) fn check_presentation_root(&self) -> Result<()> {
+        if let Some(expected) = self.presentation_root
+            && tail_generation(&File::open(&self.root)?)? != Some(expected)
+        {
+            return Err(head::changed());
+        }
+        Ok(())
+    }
+
+    /// Explicit cold migration for a selected live conversation, never a
+    /// fallback for an issued batch.
+    pub fn prepare_recorded_presentation(&self, cid: &str) -> Result<()> {
+        if !self.recorded_presentation {
+            return Ok(());
+        }
+        let _lease = self.acquire_conversation_lock_without_recovery(cid)?;
+        self.check_public_presentation_append_locked(cid)?;
+        self.prepare_legacy_presentation_locked(cid)
+    }
+
+    /// Pure batch key used by actor and worker. Special receipt owners never
+    /// borrow an ordinary batch's recovery evidence.
+    pub fn records_presentation_batch(&self, entries: &[AgentPresentationEntry]) -> bool {
+        self.recorded_presentation && entries.iter().all(Self::ordinary_index_settlement_row)
+    }
+
+    /// Reserve the worst-case sequence width before making a row visible.
+    /// Escaping, wrap expansion and the delimiter are part of the charge.
+    pub fn presentation_record_charge(&self, entry: &AgentPresentationEntry) -> Result<usize> {
+        if !self.records_presentation_batch(std::slice::from_ref(entry)) {
+            return Ok(0);
+        }
+        let mut normalized = entry.normalize_recorded_append(MAX_ENCODED_ROW_BYTES)?;
+        normalized.sequence = u64::MAX;
+        normalized.validate()?;
+        let bytes = normalized.encode()?.len();
+        if bytes > MAX_ENCODED_ROW_BYTES {
+            return Err(TranscriptStoreError::invalid_args(
+                "presentation row exceeds recorded capacity before installation",
+            ));
+        }
+        Ok(bytes + 1)
+    }
+
     /// A recorded append cannot supersede another physical history owner.
     pub(super) fn check_recorded_presentation_owners(&self, conversation_id: &str) -> Result<()> {
         if self.fork_target_recovery_artifacts_exist(conversation_id)?
@@ -543,6 +800,7 @@ impl AgentTranscriptStore {
 
     /// Publish exact bytes already assigned by the writer. The caller must
     /// hold the conversation lease and have qualified the bounded prefix.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn publish_presentation_append_record(
         &self,
         conversation_id: &str,
@@ -551,6 +809,7 @@ impl AgentTranscriptStore {
         prefix_digest: [u8; 32],
         frontier: u64,
         batch: &[u8],
+        version: u8,
     ) -> Result<PublishedRecord> {
         if tail_offset > MAX_BATCH_BYTES as u64
             || tail_offset.checked_add(batch.len() as u64).is_none()
@@ -559,9 +818,17 @@ impl AgentTranscriptStore {
                 "presentation append prefix exceeds the recovery bound",
             ));
         }
-        let compressed_prefix =
-            observe_compressed_prefix(&self.presentation_compressed_path_for(conversation_id)?)?;
-        if compressed_prefix.is_some()
+        let directory = self.session_dir_for(conversation_id)?;
+        let head = Head::read(&directory, conversation_id)?.ok_or_else(head::changed)?;
+        head.check_tail(tail)?;
+        if head.sequence != frontier
+            || head.tail_bytes != tail_offset
+            || head.tail_hash != prefix_digest
+        {
+            return Err(head::changed());
+        }
+        let compressed_prefix = Some(head.binding(conversation_id));
+        if head.bytes != 0
             && self.read_bounded_presentation_index(conversation_id)? != Some((frontier, true))
         {
             return Err(TranscriptStoreError::conflict(
@@ -577,7 +844,7 @@ impl AgentTranscriptStore {
         }
         let generation = ensure_tail_generation(tail)?;
         let header = Header {
-            version: VERSION,
+            version,
             conversation_id: conversation_id.to_owned(),
             generation,
             prior_frontier: frontier,
@@ -588,8 +855,15 @@ impl AgentTranscriptStore {
             batch_bytes: batch.len(),
         };
         AppendRecord::validate_batch(&header, batch)?;
-        let directory = self.session_dir_for(conversation_id)?;
-        PublishedRecord::publish_image(&self.root, &directory, &header, batch)
+        PublishedRecord::publish_image(
+            &self.root,
+            &directory,
+            &header,
+            batch,
+            self.presentation_attempt
+                .as_ref()
+                .map(|attempt| (attempt, tail)),
+        )
     }
 
     /// Models interruption after record publication, leaving only the first
@@ -633,7 +907,8 @@ impl AgentTranscriptStore {
             batch_bytes: batch.len(),
         };
         AppendRecord::validate_batch(&header, &batch)?;
-        let _published = PublishedRecord::publish_image(&self.root, &directory, &header, &batch)?;
+        let _published =
+            PublishedRecord::publish_image(&self.root, &directory, &header, &batch, None)?;
         tail.write_all(&batch[..1])?;
         tail.sync_all()?;
         Ok(())
@@ -668,9 +943,10 @@ impl AgentTranscriptStore {
         &self,
         conversation_id: &str,
     ) -> Result<Option<TranscriptStoreError>> {
-        Ok(self
-            .recover_presentation_append(conversation_id, true, None)?
-            .err())
+        match self.recover_presentation_append(conversation_id, true, None)? {
+            Err(error) => Ok(Some(error)),
+            Ok(_) => Ok(self.prepare_recorded_presentation(conversation_id).err()),
+        }
     }
 
     fn recover_presentation_append(
@@ -690,6 +966,63 @@ impl AgentTranscriptStore {
         let directory = self.session_dir_for(conversation_id)?;
         let pending_path = directory.join("presentation-append.pending");
         if !path_present(&pending_path)? {
+            if let Some((original, entries)) = live {
+                // Absence alone proves nothing. A detached physical writer
+                // may have retired its exact record before losing the ACK.
+                if !original.captured {
+                    return Ok(Ok(false));
+                }
+                let path = self.presentation_path_for(conversation_id)?;
+                check_directory_selection(&directory, &original.record.directory)?;
+                Self::check_selected_presentation_tail(&path, &original.tail)?;
+                self.check_recorded_presentation_owners(conversation_id)?;
+                let mut source = &original.record.file;
+                source.rewind()?;
+                let record = AppendRecord::read(
+                    BufReader::new(source),
+                    conversation_id,
+                    original.record.header.generation,
+                )?;
+                let Some(head) = Head::read(&directory, conversation_id)? else {
+                    return Ok(Ok(false));
+                };
+                if record.header != original.record.header
+                    || !record.matches_retained_entries(entries)?
+                    || head.sequence != record.last.sequence
+                    || self.read_bounded_presentation_index(conversation_id)?
+                        != Some((head.sequence, true))
+                {
+                    return Ok(Ok(false));
+                }
+                Head::prior(&directory, &record, &original.tail)?;
+                let mut input = &original.tail;
+                input.rewind()?;
+                if record.observe_tail(input, head.tail_bytes)? != TailImage::Complete {
+                    return Ok(Ok(false));
+                }
+                original.record.directory.sync_all()?;
+                Self::check_selected_presentation_tail(&path, &original.tail)?;
+                return Ok(Ok(true));
+            }
+            if live.is_none() && Head::read(&directory, conversation_id)?.is_some() {
+                if self.fork_target_recovery_artifacts_exist(conversation_id)?
+                    || path_present(&self.presentation_retiring_path_for(conversation_id)?)?
+                {
+                    return Ok(Err(head::changed()));
+                }
+                if path_present(&self.presentation_compaction_witness_path_for(conversation_id)?)? {
+                    if self
+                        .read_presentation_compaction_witness(conversation_id)?
+                        .is_none()
+                    {
+                        return Ok(Err(head::changed()));
+                    }
+                    self.recover_presentation_compaction(conversation_id)?;
+                }
+                if let Err(error) = Head::verify_active(&directory, conversation_id, None) {
+                    return Ok(Err(error));
+                }
+            }
             return Ok(Ok(false));
         }
         if self.fork_target_recovery_artifacts_exist(conversation_id)?
@@ -776,12 +1109,27 @@ impl AgentTranscriptStore {
             Err(error) => return Err(error),
         };
         let compressed_path = self.presentation_compressed_path_for(conversation_id)?;
-        let compressed = match observe_compressed_prefix(&compressed_path) {
-            Ok(compressed) => compressed,
-            Err(error) if error.kind() == TranscriptStoreErrorKind::Conflict => {
-                return Ok(Err(error));
+        let prior_head = if record.header.version >= 2 {
+            match Head::prior(&directory, &record, &tail) {
+                Ok(head) => Some(head),
+                Err(error) => return Ok(Err(error)),
             }
-            Err(error) => return Err(error),
+        } else {
+            if Head::read(&directory, conversation_id)?.is_some() {
+                return Ok(Err(head::changed()));
+            }
+            None
+        };
+        let compressed = if let Some(head) = &prior_head {
+            Some(head.binding(conversation_id))
+        } else {
+            match observe_compressed_prefix(&compressed_path) {
+                Ok(compressed) => compressed,
+                Err(error) if error.kind() == TranscriptStoreErrorKind::Conflict => {
+                    return Ok(Err(error));
+                }
+                Err(error) => return Err(error),
+            }
         };
         if compressed != record.header.compressed_prefix {
             return Ok(Err(TranscriptStoreError::conflict(
@@ -794,7 +1142,7 @@ impl AgentTranscriptStore {
         let already_indexed = written == record.batch.len() && index == record.last.sequence;
         // A cleartext row can mask a regressed index in the effective frontier.
         // When a compressed prefix exists, qualify the index independently.
-        if compressed.is_some()
+        if compressed.as_ref().is_some_and(|p| p.bytes != 0)
             && indexed != Some((prior, true))
             && !(already_indexed && indexed == Some((record.last.sequence, true)))
         {
@@ -836,6 +1184,9 @@ impl AgentTranscriptStore {
         self.write_presentation_index(conversation_id, record.last.sequence)?;
         self.publish_presentation_catalog(&record.last, catalog)?;
         Self::check_selected_presentation_tail(&path, &tail)?;
+        if prior_head.is_some() {
+            published.commit_head(&tail, record.last.sequence)?;
+        }
         published.retire()?;
         Ok(Ok(true))
     }

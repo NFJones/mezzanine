@@ -214,12 +214,19 @@ cannot be reconnected is marked interrupted rather than silently resumed.
 Ordinary presentation output can be visible before its log write is acknowledged.
 If that write fails, the running session keeps the accepted output and can refuse
 to rebuild the pane, resume the saved conversation, or fork it from incomplete
-history. A resize can offer one metadata-only recovery for a fully retained,
-eligible batch when the original writer synced the rows but could not publish
-the index. This recovery does not write the output again and does not apply to
-peer message echoes or steering receipts. Torn writes and missing acknowledgements
-without exact recovery evidence remain blocked; restarting does not restore
-output held only in memory.
+history. On stores with recorded writes, background recovery checks the original
+destination and exact assigned rows. It can finish a proven partial write or
+confirm a completed write whose acknowledgement was lost. Resize can bring
+that check forward. After six unsuccessful attempts the output stays in memory
+and further ordinary output to that destination can be refused. Legacy stores
+can settle an eligible synced write's index but cannot safely retry a torn row.
+Restart cannot recover output held only in memory. Recovery never reruns a
+command, provider request, steering receipt or peer message.
+
+Keep the complete store together, including extended attributes, the presentation
+head, index, compressed segments, tail and any pending records. Do not delete
+individual files to clear a refusal. An append need not read old compressed
+segments; damage there can first surface when replay or archive reads them.
 
 Automatic saved-session retention in the same Mezzanine process skips the
 matching destination while a presentation preview is live or an ordinary

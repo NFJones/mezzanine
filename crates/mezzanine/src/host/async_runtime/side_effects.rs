@@ -1371,12 +1371,30 @@ where
     let mut appends = FuturesUnordered::new();
     let mut append_ingress_error = None;
     let mut append_backoff_until = None;
+    let mut recovery_poll = std::time::Instant::now();
     while (append_ingress_error.is_none() && report.polls < config.max_polls) || !appends.is_empty()
     {
         let state = *lifecycle_watcher.borrow_and_update();
         report.terminal_state = state;
         let stopping = should_stop(report.polls, state);
         let has_budget = append_ingress_error.is_none() && report.polls < config.max_polls;
+        if has_budget && !stopping && std::time::Instant::now() >= recovery_poll {
+            recovery_poll = std::time::Instant::now() + std::time::Duration::from_millis(50);
+            if let Some(crate::runtime::PresentationIndexRecoveryClaim::Ready(work)) =
+                handle.poll_recorded_presentation_recovery().await?
+            {
+                // The ticket follows the blocking operation through actor adoption.
+                // A replacement service cannot issue another concurrent recovery.
+                let owner = handle.clone();
+                drop(tokio::spawn(async move {
+                    if let Ok(Some(result)) =
+                        tokio::task::spawn_blocking(move || work.execute()).await
+                    {
+                        let _ = owner.adopt_resize_presentation_index_recovery(result).await;
+                    }
+                }));
+            }
+        }
         let separate_bookkeeping =
             provider_phase.is_some_and(|phase| phase.has_bookkeeping_reader());
         // Sample before either offer: a reader can publish follow-up work
@@ -1944,6 +1962,7 @@ where
                             ..
                         }, _)) if next_store == &store
                             && next_path == &path
+                            && store.records_presentation_batch(next_entries) == store.records_presentation_batch(&entries)
                             && next_entries.first().map(|entry| &entry.conversation_id)
                                 == entries.first().map(|entry| &entry.conversation_id)
                     ) {
@@ -1979,6 +1998,23 @@ where
                             ));
                         }
                     };
+                    let receipt = if custody.as_ref().is_some_and(|owner| {
+                        owner.parked.load(std::sync::atomic::Ordering::Acquire)
+                    }) {
+                        mez_transcript_store::store::PresentationAttempt::parked()
+                    } else {
+                        mez_transcript_store::store::PresentationAttempt::default()
+                    };
+                    if store.records_presentation_batch(&entries)
+                        && let Some(owner) = &custody
+                    {
+                        let _ = owner.presentation.set((
+                            receipt.clone(),
+                            attempts.clone(),
+                            entry_count,
+                        ));
+                    }
+                    let delivery = custody.clone();
                     let result = if entries.is_empty() {
                         Ok(0)
                     } else {
@@ -1991,7 +2027,7 @@ where
                                 let members = attempts.clone();
                                 let retained = custody.clone();
                                 let joined = store
-                                    .append_presentation_with_return(&entries, physical, move |result| {
+                                    .append_presentation_with_return(&entries, physical, receipt, move |result| {
                                         let Some(custody) = custody else { return; };
                                         let outcome = match result {
                                             Ok(bytes) => PersistenceEvent::PresentationCompleted {
@@ -2053,9 +2089,16 @@ where
                             }
                         }
                     };
-                    #[cfg(test)]
-                    let succeeded =
-                        matches!(&outcome, PersistenceEvent::PresentationCompleted { .. });
+                    if let Some(owner) = delivery
+                        && owner.presentation.get().is_some()
+                        && owner.outcome.get().is_none()
+                        && let PersistenceEvent::PresentationFailed {
+                            stage: crate::runtime::PresentationAppendFailureStage::NotIssued,
+                            ..
+                        } = &outcome
+                    {
+                        let _ = owner.outcome.set(outcome.clone());
+                    }
                     let event = if let Some((claim_id, occurrence)) = witness {
                         PersistenceEvent::TranscriptClaim {
                             claim_id,
@@ -2066,10 +2109,9 @@ where
                         outcome
                     };
                     #[cfg(test)]
-                    if succeeded
-                        && withheld_ack.as_ref().is_some_and(|(family, _)| {
-                            *family == WithheldPersistenceAck::Presentation
-                        })
+                    if withheld_ack
+                        .as_ref()
+                        .is_some_and(|(family, _)| *family == WithheldPersistenceAck::Presentation)
                     {
                         let (_, ack) = withheld_ack.take().unwrap();
                         ack.send(event)

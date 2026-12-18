@@ -8,6 +8,16 @@
 use super::*;
 
 impl RuntimeSessionService {
+    pub(crate) fn presentation_destination_blocked(&self, path: &std::path::Path) -> bool {
+        self.persistence.has_failed_static_presentation_at(path)
+    }
+
+    pub(crate) fn poll_recorded_presentation_recovery(
+        &mut self,
+    ) -> Option<crate::runtime::PresentationIndexRecoveryClaim> {
+        self.persistence.poll_recorded_presentation_recovery()
+    }
+
     /// Claims metadata-only recovery for the original destination of a pending
     /// visible resize. Capturing the work does not authorize reconstruction.
     pub(crate) fn claim_resize_presentation_index_recovery(

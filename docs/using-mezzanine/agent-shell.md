@@ -516,6 +516,12 @@ retry does not repeat the underlying action. Already installed components remain
 visible once, while failed or interrupted work does not promote unverified
 success text.
 
+If saving an installed row fails, the session keeps the live pane rather than
+rebuilding it from incomplete history. A persistence-unavailable diagnostic
+means later output to that destination may be refused until recovery succeeds.
+Visible output alone does not guarantee it will survive a restart. Source Copy
+keeps adjacent Markdown entries separate even when both start at line zero.
+
 The composer remains visible while the log scrolls or is in copy mode. In
 explicit log-copy mode, the selection and keyboard input belong to the log;
 Enter does not submit the visible draft. Drag across entered draft text or

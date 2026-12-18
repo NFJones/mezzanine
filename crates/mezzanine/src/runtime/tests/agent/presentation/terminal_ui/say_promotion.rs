@@ -5,6 +5,31 @@
 
 use super::*;
 
+/// Independent sessions mint different occurrence IDs. Compare the ordered
+/// partition into groups, including every ordinal, wrap and raw payload.
+fn parity_carrier(line: &mut String, groups: &mut std::collections::BTreeMap<String, usize>) {
+    if let Some((id, raw)) = mez_mux::copy::decode_copy_source_line(line)
+        && let Some((group, ordinal)) = id.rsplit_once('/')
+    {
+        let next = groups.len();
+        let group = groups.entry(group.to_owned()).or_insert(next);
+        *line = mez_mux::copy::encode_copy_source_line_in_group(
+            &group.to_string(),
+            ordinal.parse().unwrap(),
+            raw,
+        );
+    }
+}
+
+fn parity_rows(rows: Vec<TerminalStyledLine>) -> Vec<TerminalStyledLine> {
+    let mut rows = agent_visual_rows(rows);
+    let mut groups = Default::default();
+    for line in rows.iter_mut().filter_map(|row| row.copy_text.as_mut()) {
+        parity_carrier(line, &mut groups);
+    }
+    rows
+}
+
 /// A complete later say remains buffered behind an open command preview and
 /// becomes visible only after the command field closes.
 #[test]
@@ -218,13 +243,13 @@ fn runtime_streaming_say_prefixes_match_static_rich_renderers() {
                 "case {case_index} prefix {source:?} display must match static rendering"
             );
             assert_eq!(
-                agent_visual_rows(
+                parity_rows(
                     streaming
                         .agent_pane_screen("%1")
                         .unwrap()
                         .normal_styled_content_lines()
                 ),
-                agent_visual_rows(
+                parity_rows(
                     static_render
                         .agent_pane_screen("%1")
                         .unwrap()
@@ -955,15 +980,21 @@ fn runtime_validated_say_settlement_matches_with_and_without_progress() {
                     vec![rationale, source, later],
                     "{case}: {entries:?}"
                 );
+                let mut groups = Default::default();
                 settled.push((
-                    agent_visual_rows(rows),
+                    parity_rows(rows),
                     entries
                         .into_iter()
                         .filter(|entry| {
                             [source, rationale, later]
                                 .contains(&semantic_source(entry).as_deref().unwrap_or(""))
                         })
-                        .map(|entry| (entry.display_lines, entry.copy_lines))
+                        .map(|mut entry| {
+                            for line in &mut entry.copy_lines {
+                                parity_carrier(line, &mut groups);
+                            }
+                            (entry.display_lines, entry.copy_lines)
+                        })
                         .collect::<Vec<_>>(),
                 ));
                 // A later request in the same turn is a distinct response even

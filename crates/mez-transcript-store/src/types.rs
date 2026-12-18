@@ -324,9 +324,11 @@ pub struct AgentTranscriptStore {
     /// One-shot failure after a row is written but before its file sync.
     #[cfg(any(test, feature = "test-support"))]
     pub(super) fail_transcript_append_before_sync: Arc<AtomicBool>,
-    /// Selects the recorded writer for ordinary observed batches in fixtures.
-    #[cfg(any(test, feature = "test-support"))]
-    pub(super) recorded_presentation_for_tests: bool,
+    /// Fixed at store installation, before ordinary presentation admission.
+    pub(super) recorded_presentation: bool,
+    pub(super) presentation_root: Option<[u8; 16]>,
+    /// Only set on a private physical writer clone, never a reusable handle.
+    pub(super) presentation_attempt: Option<super::store::PresentationAttempt>,
     /// One-shot short presentation batch write in an owned test store.
     #[cfg(any(test, feature = "test-support"))]
     pub(super) tear_next_presentation_batch: Arc<AtomicBool>,
@@ -354,6 +356,8 @@ impl PartialEq for AgentTranscriptStore {
     fn eq(&self, other: &Self) -> bool {
         self.root == other.root
             && self.saved_session_retention == other.saved_session_retention
+            && self.recorded_presentation == other.recorded_presentation
+            && self.presentation_root == other.presentation_root
             && self.presentation_compaction_threshold == other.presentation_compaction_threshold
     }
 }

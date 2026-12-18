@@ -22761,11 +22761,37 @@ release the accepted source or make an incomplete durable prefix authoritative
 for canonical reconstruction. This retention is runtime-local, not a restart
 guarantee.
 
-Resize MAY offer one metadata-only settlement for an intact ordinary batch
-whose original writer proved tail sync and reported an index publication
-failure. Settlement MUST verify the original batch and destination and MUST NOT
-append or compact the tail. Torn or ambiguous writes and missing acknowledgements
-without this evidence MUST NOT authorize reappend or release of retained source.
+Ordinary direct and ordered writes MUST select the same persistence protocol
+before visible installation. Runtime custody is limited to 1,024 rows and 32 MiB
+of charged payload. A recorded row MUST fit its encoded 1 MiB limit, including
+worst-case sequence width. Failure fences the affected destination and screen;
+successors already accepted there MUST NOT overtake an unresolved batch.
+Recovery MUST NOT replay input, actions, provider work or special peer/steering
+receipts. On a legacy destination without descriptor generation support, resize
+MAY settle the original synced batch's index without appending or compacting.
+
+Recorded writes MUST publish a synced exact append record before issuing any
+rows. Under the conversation lease, the receipt binds the original store,
+conversation, generation, pre-write head, cleartext prefix and assigned batch.
+A never-published batch may receive its first issuance only on positive original
+destination evidence. After possible publication, recovery MUST verify the
+assigned bytes and repair only a proven missing suffix. Neither an absent record
+nor a worker return alone proves commitment. A lost return after retirement
+requires the exact receipt, completed head, index and row bytes. Resize may
+expedite settlement; background recovery uses one physical slot, at most six
+attempts with exponential backoff. Unresolved work retains custody and applies
+backpressure, never silently switching writers or guessing by text or time.
+
+Recorded histories use a bounded 64 MiB cleartext tail and immutable zstd
+segments. The existing compressed stream remains the base; lifecycle adoption
+MUST stream-verify it before ordinary extension. A fixed-size atomically
+published head commits to the destination, sequence frontier, tail digest and
+hash-linked segments. New segments MUST be verified and committed before the
+source is reclaimed. Append and repair need verify only the head and affected
+bytes. Damage to untouched sealed history may first be detected at use;
+replay, fork, archive and catalog reconstruction MUST verify consumed history
+before accepting results. Preserve generation attributes when moving a store;
+older readers unaware of segmented history MUST NOT write these sessions.
 
 Implementations MAY keep a small active cleartext presentation-log tail for
 append latency, but once that tail exceeds a bounded threshold they SHOULD

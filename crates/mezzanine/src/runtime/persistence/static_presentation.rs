@@ -1,6 +1,6 @@
 //! Bounded custody of ordinary static rows from pre-install reservation through
-//! exact worker settlement. A failed assignment is evidence only; this owner
-//! never redispatches a row, including one for which no write was reported.
+//! exact worker settlement. Only store-issued evidence can authorize a first
+//! publication or repair of a proven missing suffix, never an error stage.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -30,8 +30,11 @@ struct RetainedWrite {
     failed_batch: Option<Arc<[u64]>>,
     /// Shared writer evidence, only for a wholly retained physical batch.
     recovery_evidence: Option<PresentationRecoveryEvidence>,
-    /// Only the first physical member can claim recovery, at most once.
+    /// Resize can expedite the first claim. Later recorded attempts belong
+    /// to the paced persistence poll, never repeated resize notifications.
     index_recovery_issued: bool,
+    recovery_count: u8,
+    next_recovery: Option<std::time::Instant>,
     /// At most one resize worker waits for this batch's first attempt.
     index_recovery_waiter: Weak<()>,
     /// Only unpublished preview reservations expire with the preview owner.
@@ -137,6 +140,8 @@ impl StaticPresentationWrites {
             for attempt in attempts {
                 if let Some(write) = self.rows.get_mut(attempt) {
                     write.failure = Some(failure.stage);
+                    write.next_recovery =
+                        Some(std::time::Instant::now() + std::time::Duration::from_millis(100));
                     write.recovery_evidence =
                         batch.as_ref().and(failure.evidence.as_ref()).cloned();
                     write.failed_batch = batch.clone();
@@ -153,6 +158,46 @@ impl StaticPresentationWrites {
 }
 
 impl RuntimePersistenceComponent {
+    /// One outstanding physical operation across resize and background work.
+    /// Use the retained store, not a possibly rebound pane. A dropped worker
+    /// releases the ticket but consumes a try, just like an I/O refusal.
+    pub(crate) fn poll_recorded_presentation_recovery(
+        &mut self,
+    ) -> Option<PresentationIndexRecoveryClaim> {
+        let retained = &self.static_presentation_writes;
+        if retained.index_recovery_ticket.strong_count() != 0 {
+            return None;
+        }
+        let now = std::time::Instant::now();
+        let mut seen = std::collections::BTreeSet::new();
+        let (&leader, write) = retained.rows.iter().find(|&(attempt, write)| {
+            write.failure.is_some()
+                && seen.insert(write.destination.path())
+                && matches!(
+                    write.recovery_evidence,
+                    Some(
+                        PresentationRecoveryEvidence::Recorded(_)
+                            | PresentationRecoveryEvidence::Unpublished(_)
+                    )
+                )
+                && write
+                    .failed_batch
+                    .as_deref()
+                    .and_then(|batch| batch.first())
+                    == Some(attempt)
+                && write.recovery_count < 6
+                && write.next_recovery.is_some_and(|due| due <= now)
+                && !self.presentation_reconstruction_pending(&write.row.conversation_id)
+        })?;
+        let cid = write.row.conversation_id.clone();
+        let path = write.destination.path().to_owned();
+        self.static_presentation_writes
+            .rows
+            .get_mut(&leader)?
+            .index_recovery_issued = false;
+        self.claim_presentation_index_recovery(&cid, &path)
+    }
+
     /// Checks for retained, unissued metadata settlement evidence. Pending
     /// writes can block a claim without erasing the need for a later wake.
     pub(crate) fn has_unissued_presentation_index_recovery(
@@ -172,10 +217,13 @@ impl RuntimePersistenceComponent {
         self.static_presentation_writes
             .rows
             .iter()
-            .find(|&(attempt, write)| {
-                !write.index_recovery_issued
+            .find(|&(_, write)| {
+                write.failure.is_some()
                     && write.row.conversation_id == conversation_id
                     && write.destination.path() == path
+            })
+            .filter(|&(attempt, write)| {
+                !write.index_recovery_issued
                     && write.recovery_evidence.is_some()
                     && write
                         .failed_batch
@@ -202,8 +250,8 @@ impl RuntimePersistenceComponent {
         Some((&write.row.conversation_id, write.destination.path()))
     }
 
-    /// Captures at most one batch and one bounded copy of its rows. A refused or
-    /// lost worker never retries this batch and never changes existing fences.
+    /// Captures at most one batch and one bounded copy of its rows. A refusal
+    /// never changes existing fences or authorizes a fresh append.
     pub(crate) fn claim_presentation_index_recovery(
         &mut self,
         conversation_id: &str,
@@ -254,7 +302,13 @@ impl RuntimePersistenceComponent {
             evidence,
             entries,
         };
-        retained.rows.get_mut(&leader)?.index_recovery_issued = true;
+        let write = retained.rows.get_mut(&leader)?;
+        write.index_recovery_issued = true;
+        write.recovery_count += 1;
+        write.next_recovery = Some(
+            std::time::Instant::now()
+                + std::time::Duration::from_millis(100 << write.recovery_count),
+        );
         retained.index_recovery_ticket = Arc::downgrade(&ticket);
         Some(PresentationIndexRecoveryClaim::Ready(Box::new(work)))
     }
@@ -364,9 +418,15 @@ impl RuntimePersistenceComponent {
         preview: Option<Weak<()>>,
     ) -> Result<Option<u64>> {
         self.static_presentation_writes.reclaim_abandoned_previews();
+        let encoded = store.presentation_record_charge(&row)?;
         let destination =
             store.claim_presentation_retention(&row.conversation_id, preview.clone())?;
-        let bytes = payload_bytes(&row).saturating_add(destination.path_capacity());
+        if encoded != 0 && self.has_failed_static_presentation_at(destination.path()) {
+            return Ok(None);
+        }
+        let bytes = payload_bytes(&row)
+            .max(encoded)
+            .saturating_add(destination.path_capacity());
         let retained = &self.static_presentation_writes;
         let row_limit = MAX_ROWS;
         #[cfg(test)]
@@ -388,6 +448,8 @@ impl RuntimePersistenceComponent {
                 failed_batch: None,
                 recovery_evidence: None,
                 index_recovery_issued: false,
+                recovery_count: 0,
+                next_recovery: None,
                 index_recovery_waiter: Weak::new(),
                 preview,
             },
@@ -515,7 +577,8 @@ impl RuntimePersistenceComponent {
             .as_ref()?
         {
             PresentationRecoveryEvidence::Index(index) => Some(index),
-            PresentationRecoveryEvidence::Recorded(_) => None,
+            PresentationRecoveryEvidence::Recorded(_)
+            | PresentationRecoveryEvidence::Unpublished(_) => None,
         }
     }
 

@@ -148,6 +148,12 @@ depends on the existing durable presentation log, steering checkpoint and peer
 outbox; process-only snapshots do not introduce an ephemeral agent-history store.
 This metadata foundation adds no visible timestamp column or configuration toggle.
 
+A visible log row is not a storage acknowledgement. Until the original write
+is confirmed, the live session keeps the accepted source and copy data and can
+defer rebuilding the pane rather than replace it with a shorter saved prefix.
+Presentation recovery does not insert log rows into model context or rerun the
+turn. Identical text and timestamps can represent separate occurrences.
+
 Idle peer-triggered turns wait while their exact bound conversation's terminal
 bookkeeping is unchecked, including worker-claimed history and terminal summary
 append receipts. Accepted mail remains unread; an exact-owned idle child failure

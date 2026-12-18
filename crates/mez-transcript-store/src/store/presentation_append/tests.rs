@@ -1,5 +1,202 @@
 use super::*;
 
+/// A valid legacy stream may be larger than the bounded append image. A
+/// skippable zstd frame keeps the decoded fixture small and deterministic.
+#[test]
+fn recorded_history_crosses_observation_bound_and_recovers() {
+    let root = crate::tests::temp_root("recorded-history-crossing");
+    let cid = "history";
+    let store = AgentTranscriptStore::new(&root)
+        .with_presentation_compaction_threshold(1)
+        .unwrap();
+    let rows = [1, 2, 3, 4].map(|seq| crate::tests::presentation(cid, seq));
+    store.append_presentation(&rows[0]).unwrap();
+    let archive = store.presentation_compressed_path_for(cid).unwrap();
+    let mut file = OpenOptions::new().append(true).open(&archive).unwrap();
+    file.write_all(&0x184D2A50u32.to_le_bytes()).unwrap();
+    file.write_all(&(MAX_BATCH_BYTES as u32).to_le_bytes())
+        .unwrap();
+    file.set_len(file.metadata().unwrap().len() + MAX_BATCH_BYTES as u64)
+        .unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    let store = store.with_recorded_presentation().unwrap();
+    // Legacy archives need not have a qualified frontier. Adoption derives it
+    // from the decoded stream rather than trusting a stale last-row value.
+    fs::write(root.join(cid).join("presentation-index.tsv"), b"0\n").unwrap();
+    assert!(
+        store
+            .append_recorded_presentation_many_observed(&rows[1..2])
+            .is_err()
+    );
+    store.prepare_recorded_presentation(cid).unwrap();
+    let result = store.append_recorded_presentation_many_observed(&rows[1..2]);
+    if result.is_err() {
+        fs::remove_dir_all(&root).unwrap();
+    }
+    result.unwrap();
+    store
+        .tear_next_presentation_batch
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        store
+            .append_recorded_presentation_many_observed(&rows[2..])
+            .is_err()
+    );
+    let cold = AgentTranscriptStore::new(&root);
+    assert!(cold.recover_pending_presentation_append(cid).unwrap());
+    assert_eq!(cold.inspect_presentation(cid).unwrap(), rows);
+    assert!(!cold.recover_pending_presentation_append(cid).unwrap());
+    // Edits to a previously sealed block need not delay an unrelated warm
+    // save. Even damage inside a skippable frame must refuse actual use.
+    use std::os::unix::fs::FileExt;
+    let file = OpenOptions::new().write(true).open(&archive).unwrap();
+    file.write_all_at(&[1], 8192).unwrap();
+    let fifth = crate::tests::presentation(cid, 5);
+    cold.append_recorded_presentation_many_observed(&[fifth])
+        .unwrap();
+    assert!(cold.inspect_presentation_for_resize(cid).is_err());
+    assert!(cold.archive_session(cid, 100).is_err());
+    assert!(!cold.recover_pending_presentation_append(cid).unwrap());
+    file.write_all_at(&[0], 8192).unwrap();
+    assert_eq!(cold.inspect_presentation(cid).unwrap().len(), 5);
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// Stop at each durable publication boundary without a subsequent append
+/// record. Startup must converge without requiring an unrelated writer.
+#[test]
+fn sealed_frame_startup_recovers_before_or_after_head_publication() {
+    use super::super::{PresentationCompactionWitness, presentation_compaction_digest};
+    for phase in 0..=3 {
+        let root = crate::tests::temp_root("sealed-frame-startup");
+        let store = AgentTranscriptStore::new(&root);
+        let cid = "history";
+        let rows = [1, 2].map(|n| crate::tests::presentation(cid, n));
+        store
+            .append_recorded_presentation_many_observed(&rows[..1])
+            .unwrap();
+        let directory = root.join(cid);
+        let tail = store.presentation_path(cid).unwrap();
+        let data = fs::read(&tail).unwrap();
+        let frame = zstd::stream::encode_all(data.as_slice(), 0).unwrap();
+        let witness = PresentationCompactionWitness {
+            frame_offset: 0,
+            frame_length: frame.len() as u64,
+            source_bytes: data.len() as u64,
+            source_digest: presentation_compaction_digest(&data),
+        };
+        store
+            .publish_recorded_compaction_witness(cid, &witness)
+            .unwrap();
+        let archive = store.presentation_compressed_path_for(cid).unwrap();
+        if phase > 0 {
+            fs::write(
+                &archive,
+                if phase == 1 {
+                    &frame[..frame.len() / 2]
+                } else {
+                    &frame
+                },
+            )
+            .unwrap();
+        }
+        if phase == 3 {
+            Head::read(&directory, cid)
+                .unwrap()
+                .unwrap()
+                .compacted(&directory, cid, &witness)
+                .unwrap();
+        }
+        let cold = AgentTranscriptStore::new(&root);
+        assert!(
+            cold.recover_pending_presentation_append_for_startup(cid)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !store
+                .presentation_compaction_witness_path_for(cid)
+                .unwrap()
+                .exists()
+        );
+        assert_eq!(cold.inspect_presentation(cid).unwrap(), rows[..1]);
+        cold.append_recorded_presentation_many_observed(&rows[1..])
+            .unwrap();
+        assert_eq!(cold.inspect_presentation(cid).unwrap(), rows);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn sealed_archive_restore_preserves_the_generation_and_frontier() {
+    let root = crate::tests::temp_root("sealed-restore");
+    let store = AgentTranscriptStore::new(&root)
+        .with_presentation_compaction_threshold(1)
+        .unwrap();
+    let cid = "history";
+    let rows = [1, 2, 3].map(|n| crate::tests::presentation(cid, n));
+    for row in &rows[..2] {
+        store
+            .append_recorded_presentation_many_observed(std::slice::from_ref(row))
+            .unwrap();
+    }
+    let head = fs::read(root.join(cid).join("presentation.head")).unwrap();
+    assert_eq!(head.len(), 184);
+    store.write_presentation_index(cid, 99).unwrap();
+    assert!(store.lock_presentation_snapshot(cid).is_err());
+    assert!(store.archive_session(cid, 100).is_err());
+    store.write_presentation_index(cid, 2).unwrap();
+    store.archive_session(cid, 100).unwrap();
+    store.restore_archived_session(cid).unwrap();
+    assert_eq!(
+        fs::read(root.join(cid).join("presentation.head")).unwrap(),
+        head
+    );
+    store
+        .append_recorded_presentation_many_observed(&rows[2..])
+        .unwrap();
+    assert_eq!(store.inspect_presentation(cid).unwrap(), rows);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn recorded_publication_sync_failure_and_replaced_root_never_redirect() {
+    let root = crate::tests::temp_root("recorded-root-selection");
+    let other = crate::tests::temp_root("recorded-other-root");
+    let store = AgentTranscriptStore::new(&root)
+        .with_recorded_presentation()
+        .unwrap();
+    let replacement = AgentTranscriptStore::new(&other)
+        .with_recorded_presentation()
+        .unwrap();
+    let cid = "history";
+    let rows = [crate::tests::presentation(cid, 1)];
+    RECORD_SYNC_FAULT.with(|fault| fault.set(Some(RecordSyncFault::Session)));
+    let failure = store.append_presentation_many_observed(&rows).unwrap_err();
+    let proof = failure.recovery_evidence().unwrap();
+    let path = store.presentation_path(cid).unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+    fs::rename(root.join(cid), other.join(cid)).unwrap();
+    assert!(
+        replacement
+            .recover_pending_presentation_append(cid)
+            .is_err()
+    );
+    assert!(proof.settle(&replacement, &rows).is_err());
+    fs::rename(other.join(cid), root.join(cid)).unwrap();
+    assert!(proof.settle(&store, &rows).unwrap());
+    assert!(proof.settle(&store, &rows).unwrap());
+    assert_eq!(store.inspect_presentation(cid).unwrap(), rows);
+    let moved = other.join("original-root");
+    fs::rename(&root, &moved).unwrap();
+    fs::create_dir(&root).unwrap();
+    assert!(store.append_presentation_many_observed(&rows).is_err());
+    assert!(!path.exists());
+    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(other).unwrap();
+}
+
 fn record_bytes() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     let mut batch = Vec::new();
     for sequence in [8, 9] {

@@ -402,7 +402,23 @@ impl AsyncRuntimeSessionActor {
             ordered_writer,
             audit_batch_finished,
         );
-        for (effect, _) in &mut drained {
+        for (effect, attempt) in &mut drained {
+            if let RuntimeSideEffect::PersistPresentationEntries {
+                store,
+                path,
+                entries,
+                ..
+            } = effect
+                && store.records_presentation_batch(entries)
+                && self.service.presentation_destination_blocked(path)
+                && let Some(owner) = attempt
+                    .as_ref()
+                    .and_then(|attempt| attempt.history.as_ref())
+            {
+                owner
+                    .parked
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
             self.service
                 .refresh_retention_presentation_protection(effect);
         }

@@ -1288,6 +1288,7 @@ async fn assert_presentation_lost_ack_recovers(recorded: bool) {
         WithheldPersistenceAck, run_persistence_with_withheld_ack_for_tests,
     };
     use crate::runtime::PersistenceEvent;
+    use std::io::Write;
 
     let root = std::env::temp_dir().join(format!(
         "mez-presentation-lost-ack-{}",
@@ -1296,7 +1297,8 @@ async fn assert_presentation_lost_ack_recovers(recorded: bool) {
     let store = AgentTranscriptStore::new(root.clone());
     let store = if recorded {
         store
-            .with_recorded_presentation_for_tests()
+            .with_recorded_presentation()
+            .unwrap()
             .with_presentation_compaction_threshold(1)
             .unwrap()
     } else {
@@ -1310,24 +1312,39 @@ async fn assert_presentation_lost_ack_recovers(recorded: bool) {
         .unwrap()
         .session_id
         .clone();
-    service
-        .append_agent_assistant_text_to_terminal_buffer("%1", "DURABLEPREFIX")
-        .unwrap();
     let path = store.presentation_path(&conversation).unwrap();
-    let prefix = std::fs::read(&path).unwrap();
     let index = path.with_file_name("presentation-index.tsv");
-    let archive = path.with_file_name("presentation.tsv.zst");
+    let mut archive = path.with_file_name("presentation.tsv.zst");
     let pending_record = path.with_file_name("presentation-append.pending");
     assert!(!archive.try_exists().unwrap());
     if recorded {
-        // A join failure after the blocking worker returned its original
-        // result must not erase that evidence before actor delivery.
+        // A sparse, valid skippable frame crosses the former whole-file cap
+        // without introducing synthetic visible rows or allocating a large log.
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut file = std::fs::File::create(&archive).unwrap();
+        let size = 64 * 1024 * 1024u32;
+        file.write_all(&0x184D2A50u32.to_le_bytes()).unwrap();
+        file.write_all(&size.to_le_bytes()).unwrap();
+        file.set_len(u64::from(size) + 8).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        store.prepare_recorded_presentation(&conversation).unwrap();
+        archive = path.with_file_name(format!("presentation-{:016x}.zst", size + 8));
+    }
+    let markdown = mez_agent::AGENT_OUTPUT_TEXT_MARKDOWN_CONTENT_TYPE;
+    service
+        .append_agent_assistant_content_to_terminal_buffer("%1", "**DURABLEPREFIX**", markdown)
+        .unwrap();
+    let prefix = std::fs::read(&path).unwrap();
+    if recorded {
+        // Neither the blocking result nor the join failure reaches the actor.
+        // Only the receipt captured before publication survives.
         store.panic_after_presentation_append_for_tests();
     }
     service.use_transcript_effect_adapter();
-    for marker in ["LOSTACKFIRST", "LOSTACKSECOND"] {
+    for marker in ["**LOSTACKFIRST**", "**LOSTACKSECOND**"] {
         service
-            .append_agent_assistant_text_to_terminal_buffer("%1", marker)
+            .append_agent_assistant_content_to_terminal_buffer("%1", marker, markdown)
             .unwrap();
     }
     let effects = service
@@ -1379,20 +1396,43 @@ async fn assert_presentation_lost_ack_recovers(recorded: bool) {
         )
         .await
         .unwrap();
-        assert_eq!((report.drained, report.completed, report.failed), (2, 1, 0));
+        assert_eq!(
+            (report.drained, report.completed, report.failed),
+            if recorded { (2, 0, 1) } else { (2, 1, 0) }
+        );
         assert_eq!((report.submitted_events, report.applied_events), (0, 0));
         let PersistenceEvent::TranscriptClaim { outcome, .. } = lost.await.unwrap() else {
             panic!("expected an authenticated presentation batch");
         };
-        let PersistenceEvent::PresentationCompleted {
-            conversation_id,
-            path: destination,
-            attempts,
-            entries,
-            bytes,
-        } = *outcome
-        else {
-            panic!("expected the ordered writer's original success event");
+        let (conversation_id, destination, attempts, entries, bytes) = match *outcome {
+            PersistenceEvent::PresentationCompleted {
+                conversation_id,
+                path,
+                attempts,
+                entries,
+                bytes,
+            } if !recorded => (conversation_id, path, attempts, entries, bytes),
+            PersistenceEvent::PresentationFailed {
+                conversation_id,
+                path,
+                attempts,
+                entries,
+                evidence: Some(_),
+                stage: crate::runtime::PresentationAppendFailureStage::Uncertain,
+                ..
+            } if recorded => {
+                let bytes = expected
+                    .iter()
+                    .enumerate()
+                    .map(|(offset, (_, row))| {
+                        let mut row = row.normalized_for_agent_log_wrap();
+                        row.sequence = 2 + offset as u64;
+                        row.encode_for_tests().unwrap().len() + 1
+                    })
+                    .sum();
+                (conversation_id, path, attempts, entries, bytes)
+            }
+            other => panic!("unexpected withheld outcome: {other:?}"),
         };
         assert_eq!(conversation_id, conversation);
         assert_eq!(destination, path);
@@ -1419,7 +1459,7 @@ async fn assert_presentation_lost_ack_recovers(recorded: bool) {
         let frontier = std::fs::read(&index).unwrap();
         let replay = store.inspect_presentation(&conversation).unwrap();
         assert_eq!(replay.len(), 3);
-        assert_eq!(replay[0].source_text.as_deref(), Some("DURABLEPREFIX"));
+        assert_eq!(replay[0].source_text.as_deref(), Some("**DURABLEPREFIX**"));
         for (((_, original), actual), sequence) in expected.iter().zip(&replay[1..]).zip(2..=3) {
             let mut normalized = original.normalized_for_agent_log_wrap();
             normalized.sequence = sequence;
@@ -1493,6 +1533,42 @@ async fn assert_presentation_lost_ack_recovers(recorded: bool) {
         .join("\n");
     for marker in ["DURABLEPREFIX", "LOSTACKFIRST", "LOSTACKSECOND"] {
         assert_eq!(text.matches(marker).count(), 1, "{text}");
+    }
+    if recorded {
+        use crate::host::terminal::{CopyMode, CopySelectionFormat};
+        use mez_mux::copy::CopyPosition;
+        let screen = exit.service.agent_pane_screen("%1").unwrap();
+        let mut copy = CopyMode::from_screen(screen, 18).unwrap();
+        copy.set_agent_surface(true);
+        let last = copy.line_count() - 1;
+        let column = unicode_width::UnicodeWidthStr::width(copy.lines()[last].as_str());
+        copy.select_range(
+            CopyPosition { line: 0, column: 0 },
+            CopyPosition { line: last, column },
+        )
+        .unwrap();
+        let source = copy
+            .copy_selection_with_format(CopySelectionFormat::Source)
+            .unwrap();
+        assert_eq!(
+            source,
+            "**DURABLEPREFIX**\n**LOSTACKFIRST**\n**LOSTACKSECOND**"
+        );
+        let rendered = copy.copy_selection().unwrap();
+        for marker in ["DURABLEPREFIX", "LOSTACKFIRST", "LOSTACKSECOND"] {
+            assert_eq!(rendered.matches(marker).count(), 1, "{rendered}");
+        }
+        let reopened = AgentTranscriptStore::new(&root)
+            .inspect_presentation(&conversation)
+            .unwrap();
+        assert_eq!(
+            reopened
+                .iter()
+                .map(|entry| entry.source_text.as_deref().unwrap())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            source
+        );
     }
     drop(exit);
     std::fs::remove_dir_all(root).unwrap();
@@ -1796,8 +1872,9 @@ async fn assert_failed_presentation_batch_fences_live_resize(fault: Presentation
         std::fs::create_dir(&path).unwrap();
     }
     let index_path = path.with_file_name("presentation-index.tsv");
+    let healthy_index = std::fs::read(&index_path).unwrap();
     if oversized_index {
-        let mut index = std::fs::read(&index_path).unwrap();
+        let mut index = healthy_index.clone();
         index.resize(129, b' ');
         std::fs::write(&index_path, index).unwrap();
     }
@@ -1898,7 +1975,7 @@ async fn assert_failed_presentation_batch_fences_live_resize(fault: Presentation
     }
     let original_bytes = std::fs::read(&path).unwrap();
     let other_exists = other_path.try_exists().unwrap();
-    let durable = store.inspect_presentation(&conversation);
+    let mut durable = store.inspect_presentation(&conversation);
     let expected_stage = if uncertain { "uncertain" } else { "not_issued" };
     let failures: Vec<_> = exit
         .service
@@ -1945,6 +2022,20 @@ async fn assert_failed_presentation_batch_fences_live_resize(fault: Presentation
     }
     if oversized_index {
         assert_eq!(std::fs::read(&index_path).unwrap(), original_index);
+        assert!(
+            durable.is_err(),
+            "a damaged sealed index must refuse replay"
+        );
+        let Some(crate::runtime::PresentationIndexRecoveryClaim::Ready(work)) =
+            exit.service.claim_resize_presentation_index_recovery("%1")
+        else {
+            panic!("expected original unissued custody")
+        };
+        assert!(work.execute().is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), prefix_bytes);
+        assert_eq!(std::fs::read(&index_path).unwrap(), original_index);
+        std::fs::write(&index_path, healthy_index).unwrap();
+        durable = store.inspect_presentation(&conversation);
         assert!(
             !path
                 .with_file_name("presentation-append.pending")
@@ -2102,6 +2193,87 @@ async fn async_presentation_batch_resize_settles_record_without_reappend() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn recorded_presentation_poll_settles_parked_successor_without_resize() {
+    let root = std::env::temp_dir().join(format!(
+        "mez-parked-{}",
+        crate::storage::token_usage::new_token_usage_event_id()
+    ));
+    let store = AgentTranscriptStore::new(&root)
+        .with_recorded_presentation()
+        .unwrap();
+    let mut service = test_service_with_event_log();
+    service.set_agent_transcript_store(store.clone());
+    let cid = service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap()
+        .session_id
+        .clone();
+    service
+        .append_agent_assistant_text_to_terminal_buffer("%1", "BASE")
+        .unwrap();
+    let path = store.presentation_path(&cid).unwrap();
+    let index = path.with_file_name("presentation-index.tsv");
+    let healthy = std::fs::read(&index).unwrap();
+    std::fs::write(&index, [b' '; 129]).unwrap();
+    service.use_transcript_effect_adapter();
+    for marker in ["ONE", "TWO"] {
+        service
+            .append_agent_assistant_text_to_terminal_buffer("%1", marker)
+            .unwrap();
+    }
+    let effects = service
+        .drain_transcript_persistence_transition()
+        .side_effects;
+    let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
+        .build()
+        .unwrap();
+    let client = async {
+        super::super::actor_fixture::settle_startup_retention(&handle).await;
+        handle.queue_runtime_side_effects(effects).await.unwrap();
+        let config = AsyncRuntimeSideEffectServiceConfig {
+            max_polls: 1,
+            drain_limit: 1,
+            idle_interval: Duration::from_millis(5),
+        };
+        for _ in 0..2 {
+            let report = run_async_persistence_side_effect_service(&handle, config, |_, _| false)
+                .await
+                .unwrap();
+            assert_eq!(report.failed, 1);
+        }
+        let repair = async {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            assert_eq!(std::fs::read(&index).unwrap(), [b' '; 129]);
+            std::fs::write(&index, healthy).unwrap();
+        };
+        let writer = run_async_persistence_side_effect_service(
+            &handle,
+            AsyncRuntimeSideEffectServiceConfig {
+                max_polls: 200,
+                ..config
+            },
+            |_, _| false,
+        );
+        let (result, ()) = tokio::join!(Box::pin(writer), repair);
+        result.unwrap();
+        handle.shutdown().await.unwrap();
+    };
+    let ((), exit) = tokio::join!(Box::pin(client), Box::pin(actor.run()));
+    let rows = AgentTranscriptStore::new(&root)
+        .inspect_presentation(&cid)
+        .unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|r| r.source_text.as_deref())
+            .collect::<Vec<_>>(),
+        [Some("BASE"), Some("ONE"), Some("TWO")]
+    );
+    assert!(!exit.service.ordinary_presentation_write_failed("%1"));
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn async_presentation_batch_resize_repairs_torn_record_without_reappend() {
     Box::pin(assert_presentation_batch_resize_settles_without_reappend(
         true, true,
@@ -2122,7 +2294,7 @@ async fn assert_presentation_batch_resize_settles_without_reappend(recorded: boo
         ));
         let store = AgentTranscriptStore::new(root.clone());
         let store = if recorded {
-            store.with_recorded_presentation_for_tests()
+            store.with_recorded_presentation().unwrap()
         } else {
             store
         };

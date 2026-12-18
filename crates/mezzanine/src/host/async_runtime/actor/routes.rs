@@ -242,11 +242,19 @@ struct ClaimedHistoryWrite {
 #[derive(Debug, Default)]
 pub(in crate::host::async_runtime) struct HistoryWriteCustody {
     pub(in crate::host::async_runtime) started: AtomicBool,
+    pub(in crate::host::async_runtime) parked: AtomicBool,
     // A replay descriptor owns an attempt pin. The writer drops the spare
     // reference on issuance; only its actual attempt can keep the pin live.
     replay_offer: std::sync::Mutex<Option<Box<QueuedPersistence>>>,
     /// Retention and presentation publish results before the blocking guard drops.
     pub(in crate::host::async_runtime) outcome: OnceLock<PersistenceEvent>,
+    /// Recorded before blocking dispatch, so even loss of both the callback
+    /// and its waiter leaves an authenticated recovery route.
+    pub(in crate::host::async_runtime) presentation: OnceLock<(
+        mez_transcript_store::store::PresentationAttempt,
+        Vec<u64>,
+        usize,
+    )>,
 }
 
 #[derive(Debug)]
@@ -1890,6 +1898,7 @@ impl RuntimeSideEffectRouter {
         &crate::storage::transcript::AgentTranscriptStore,
         &std::path::Path,
         &str,
+        bool,
     )> {
         let RuntimeSideEffect::PersistPresentationEntries {
             store,
@@ -1900,12 +1909,19 @@ impl RuntimeSideEffectRouter {
         else {
             return None;
         };
-        Some((store, path, &entries.first()?.conversation_id))
+        Some((
+            store,
+            path,
+            &entries.first()?.conversation_id,
+            store.records_presentation_batch(entries),
+        ))
     }
 
     fn can_batch_presentation(first: &QueuedPersistence, next: &QueuedPersistence) -> bool {
-        Self::presentation_batch_key(&first.effect)
-            .is_some_and(|key| Some(key) == Self::presentation_batch_key(&next.effect))
+        let Some(key) = Self::presentation_batch_key(&first.effect) else {
+            return false;
+        };
+        Some(key) == Self::presentation_batch_key(&next.effect)
     }
 
     /// Only skip the contiguous, terminal pre-publication refusal prefix.
@@ -2431,20 +2447,34 @@ impl RuntimeSideEffectRouter {
             .map(|queued| {
                 let key = Self::presentation_batch_key(&queued.effect);
                 match key {
-                    Some((store, path, conversation)) => {
+                    Some((store, path, conversation, recorded)) => {
                         let batch = presentation_batch.get_or_insert_with(|| {
                             (
-                                (store.clone(), path.to_owned(), conversation.to_owned()),
+                                (
+                                    store.clone(),
+                                    path.to_owned(),
+                                    conversation.to_owned(),
+                                    recorded,
+                                ),
                                 Arc::new(()),
                                 Arc::new(()),
                                 Arc::new(HistoryWriteCustody::default()),
                             )
                         });
-                        if (&batch.0.0, batch.0.1.as_path(), batch.0.2.as_str())
-                            != (store, path, conversation)
+                        if (
+                            &batch.0.0,
+                            batch.0.1.as_path(),
+                            batch.0.2.as_str(),
+                            batch.0.3,
+                        ) != (store, path, conversation, recorded)
                         {
                             *batch = (
-                                (store.clone(), path.to_owned(), conversation.to_owned()),
+                                (
+                                    store.clone(),
+                                    path.to_owned(),
+                                    conversation.to_owned(),
+                                    recorded,
+                                ),
                                 Arc::new(()),
                                 Arc::new(()),
                                 Arc::new(HistoryWriteCustody::default()),
@@ -2807,6 +2837,26 @@ impl RuntimeSideEffectRouter {
         for (&id, claim) in &self.claimed_history_writes {
             if claim.physical.strong_count() != 0 {
                 continue;
+            }
+            if claim.custody.outcome.get().is_none()
+                && let HistoryWriteOwner::Presentation(cid, path, member, _) = &claim.owner
+                && let Some((receipt, attempts, entries)) = claim.custody.presentation.get()
+                && attempts.first() == Some(member)
+            {
+                let _ = claim
+                    .custody
+                    .outcome
+                    .set(PersistenceEvent::PresentationFailed {
+                        conversation_id: cid.clone(),
+                        path: path.clone(),
+                        attempts: attempts.clone(),
+                        entries: *entries,
+                        stage: crate::runtime::PresentationAppendFailureStage::Uncertain,
+                        evidence: receipt.pending().map(|pending| {
+                            crate::runtime::PresentationFailureEvidence::recorded(attempts, pending)
+                        }),
+                        error: "presentation worker retired without returning its outcome".into(),
+                    });
             }
             if let Some(outcome) = claim.custody.outcome.get() {
                 // A physical presentation batch shares one outcome. Only its

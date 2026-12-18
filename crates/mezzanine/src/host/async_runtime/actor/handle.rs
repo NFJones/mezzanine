@@ -2395,7 +2395,22 @@ impl AsyncRuntimeSessionHandle {
         pane_id: String,
     ) -> Result<Option<crate::runtime::PresentationIndexRecoveryClaim>> {
         self.request(
-            |reply| AsyncRuntimeRequest::ClaimResizePresentationIndexRecovery { pane_id, reply },
+            |reply| AsyncRuntimeRequest::ClaimResizePresentationIndexRecovery {
+                pane_id: Some(pane_id),
+                reply,
+            },
+        )
+        .await
+    }
+
+    pub(in crate::host::async_runtime) async fn poll_recorded_presentation_recovery(
+        &self,
+    ) -> Result<Option<crate::runtime::PresentationIndexRecoveryClaim>> {
+        self.request(
+            |reply| AsyncRuntimeRequest::ClaimResizePresentationIndexRecovery {
+                pane_id: None,
+                reply,
+            },
         )
         .await
     }

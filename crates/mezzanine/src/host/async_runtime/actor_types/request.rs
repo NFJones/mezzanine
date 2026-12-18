@@ -1719,9 +1719,9 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
         /// Returns immutable worker input without reading presentation history.
         reply: oneshot::Sender<Result<Option<crate::runtime::RuntimeAgentPresentationResizeWork>>>,
     },
-    /// Takes at most one original metadata-only recovery for a pending resize.
+    /// A pane expedites first settlement; None polls due recorded work.
     ClaimResizePresentationIndexRecovery {
-        pane_id: String,
+        pane_id: Option<String>,
         reply: oneshot::Sender<Option<crate::runtime::PresentationIndexRecoveryClaim>>,
     },
     /// Adopts a positive result only against its original retained batch.

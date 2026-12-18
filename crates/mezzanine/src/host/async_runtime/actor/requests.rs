@@ -5344,10 +5344,12 @@ impl AsyncRuntimeSessionActor {
                 false
             }
             AsyncRuntimeRequest::ClaimResizePresentationIndexRecovery { pane_id, reply } => {
-                let _ = reply.send(
-                    self.service
+                let _ = reply.send(match pane_id {
+                    Some(pane_id) => self
+                        .service
                         .claim_resize_presentation_index_recovery(&pane_id),
-                );
+                    None => self.service.poll_recorded_presentation_recovery(),
+                });
                 false
             }
             AsyncRuntimeRequest::AdoptResizePresentationIndexRecovery { completion, reply } => {

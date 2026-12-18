@@ -48,12 +48,23 @@ impl RuntimeSessionService {
             } else {
                 action.text.split('\n').map(str::to_string).collect()
             };
-            let copy_lines = markdown_block_copy_lines(
+            let mut copy_lines = markdown_block_copy_lines(
                 &rendered_lines,
                 body_count,
                 raw_lines,
                 AGENT_TERMINAL_MESSAGE_PREFIX,
             );
+            // Numeric source ordinals are local to one Markdown entry. Adjacent
+            // entries restart at zero; wrapped rows within one entry must not.
+            if let Some(entry) = &action.entry {
+                for line in &mut copy_lines {
+                    if let Some((ordinal, raw)) = mez_mux::copy::decode_copy_source_line(line)
+                        && let Ok(ordinal) = ordinal.parse::<usize>()
+                    {
+                        *line = encode_copy_source_line_in_group(&entry.id, ordinal, raw);
+                    }
+                }
+            }
             return StreamingSayProjection {
                 style: AgentTerminalPresentationStyle::Assistant,
                 rendered_lines,
