@@ -544,12 +544,61 @@ pub(super) fn identity_charge(identity: &SenderIdentity) -> usize {
 #[cfg(test)]
 mod tests;
 
+/// One shared counter and one coalesced wake for the owning actor. A release
+/// before registration is visible through the charge check under the lock.
+#[derive(Debug, Default)]
+pub(super) struct MetadataBudget {
+    held: std::sync::atomic::AtomicUsize,
+    waiter: std::sync::Mutex<Option<std::task::Waker>>,
+}
+
+impl MetadataBudget {
+    pub(super) fn load(&self, ordering: std::sync::atomic::Ordering) -> usize {
+        self.held.load(ordering)
+    }
+}
+
+impl MessageService {
+    /// Sample before taking temporary inspection leases. Their own release
+    /// cannot make the held charge smaller than this baseline.
+    pub fn held_storage_metadata(&self) -> usize {
+        self.storage_custody.as_ref().map_or(0, |p| {
+            p.checkpoint_bytes
+                .load(std::sync::atomic::Ordering::Acquire)
+        })
+    }
+
+    /// A single actor observes actual lease release, never a grant to write.
+    /// The returned future holds neither the service nor any reservation.
+    pub fn storage_metadata_below(
+        &self,
+        baseline: usize,
+    ) -> impl std::future::Future<Output = ()> + use<> {
+        let budget = self
+            .storage_custody
+            .as_ref()
+            .map(|p| p.checkpoint_bytes.clone());
+        std::future::poll_fn(move |cx| {
+            use std::task::Poll;
+            let Some(budget) = &budget else {
+                return Poll::Pending;
+            };
+            let mut waiter = budget.waiter.lock().unwrap_or_else(|e| e.into_inner());
+            if budget.load(std::sync::atomic::Ordering::Acquire) < baseline {
+                return Poll::Ready(());
+            }
+            *waiter = Some(cx.waker().clone());
+            Poll::Pending
+        })
+    }
+}
+
 /// Reservation for all copies of a checkpoint during verification/publication.
 /// The trusted product must retain this until its actual snapshot writer returns,
 /// including when the administrative observer leaves. This is no restore right.
 #[derive(Debug)]
 pub struct MessageStorageSnapshotLease {
-    budget: Arc<std::sync::atomic::AtomicUsize>,
+    budget: Arc<MetadataBudget>,
     bytes: usize,
     /// Released only after this lease's charged excess has been returned.
     _metadata_loan: Option<MetadataLoan>,
@@ -558,14 +607,27 @@ impl Drop for MessageStorageSnapshotLease {
     /// Releases only this capture's reservation after its last actual owner exits.
     fn drop(&mut self) {
         self.budget
+            .held
             .fetch_sub(self.bytes, std::sync::atomic::Ordering::AcqRel);
+        drop(self._metadata_loan.take());
+        if self.bytes != 0 {
+            let wake = self
+                .budget
+                .waiter
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(wake) = wake {
+                wake.wake();
+            }
+        }
     }
 }
 
 /// Atomically reserves capture/encoding headroom before cloning any source facts.
 /// Concurrent captures share this one finite budget, independent of root clones.
 pub(super) fn reserve_checkpoint(
-    budget: Arc<std::sync::atomic::AtomicUsize>,
+    budget: Arc<MetadataBudget>,
     bytes: usize,
     base: usize,
     limit: usize,
@@ -577,7 +639,10 @@ pub(super) fn reserve_checkpoint(
             .checked_add(bytes)
             .filter(|n| base.saturating_add(*n) <= limit)
             .ok_or_else(capacity)?;
-        match budget.compare_exchange_weak(held, next, Ordering::AcqRel, Ordering::Acquire) {
+        match budget
+            .held
+            .compare_exchange_weak(held, next, Ordering::AcqRel, Ordering::Acquire)
+        {
             Ok(_) => {
                 return Ok(MessageStorageSnapshotLease {
                     budget,
@@ -608,7 +673,7 @@ impl Drop for MetadataLoan {
 /// Failure drops a newly acquired loan; a successful lease retains it exactly
 /// as long as its source/attempt/capture owner, including unknown completion.
 pub(super) fn reserve_worker_metadata(
-    budget: Arc<std::sync::atomic::AtomicUsize>,
+    budget: Arc<MetadataBudget>,
     loan: Arc<std::sync::atomic::AtomicBool>,
     bytes: usize,
     base: usize,
@@ -627,7 +692,7 @@ pub(super) fn reserve_worker_metadata(
 /// Native anchors retain a separate precharged allowance through their last
 /// proof/observation owner. This cannot borrow a worker's scratch allowance.
 pub(super) fn reserve_native_input_metadata(
-    budget: Arc<std::sync::atomic::AtomicUsize>,
+    budget: Arc<MetadataBudget>,
     loan: Arc<std::sync::atomic::AtomicBool>,
     bytes: usize,
     base: usize,
@@ -646,7 +711,7 @@ pub(super) fn reserve_native_input_metadata(
 /// The ACK identity, including lost-result escrow and retained tickets, owns
 /// its independent allowance until its final actual reference retires.
 pub(super) fn reserve_acknowledgement_metadata(
-    budget: Arc<std::sync::atomic::AtomicUsize>,
+    budget: Arc<MetadataBudget>,
     loan: Arc<std::sync::atomic::AtomicBool>,
     bytes: usize,
     base: usize,
@@ -659,7 +724,7 @@ pub(super) fn reserve_acknowledgement_metadata(
 /// full. Its own last owner returns this allowance, independently of worker,
 /// native proof and ACK lifetimes. A concurrent fence pays its full charge.
 pub(super) fn reserve_source_retirement_metadata(
-    budget: Arc<std::sync::atomic::AtomicUsize>,
+    budget: Arc<MetadataBudget>,
     loan: Arc<std::sync::atomic::AtomicBool>,
     bytes: usize,
     base: usize,
@@ -678,7 +743,7 @@ pub(super) fn reserve_source_retirement_metadata(
 /// Allocation-only transfer from one independently precharged finite pool.
 /// A failed excess reservation returns its newly acquired loan immediately.
 fn reserve_metadata_loan(
-    budget: Arc<std::sync::atomic::AtomicUsize>,
+    budget: Arc<MetadataBudget>,
     loan: Arc<std::sync::atomic::AtomicBool>,
     bytes: usize,
     base: usize,

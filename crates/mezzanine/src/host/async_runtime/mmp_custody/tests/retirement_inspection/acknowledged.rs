@@ -323,20 +323,44 @@ async fn acknowledged_reclamation_native_and_large_sources_refuse() {
 /// The later unread source and its journals must remain byte for byte intact.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idle_actor_reclaims_only_the_acknowledged_evicted_source() {
-    idle_reclamation(false).await;
+    idle_reclamation(false, false).await;
 }
 
 /// After actual worker loss the actor must join the reopen and inspect the
 /// original, not issue another rewrite or leave the root permanently fenced.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idle_actor_reclaims_once_across_worker_loss() {
-    idle_reclamation(true).await;
+    idle_reclamation(true, false).await;
 }
 
-async fn idle_reclamation(lost: bool) {
+/// Actual snapshot leases deny inspection scratch. Releasing them must suffice
+/// to recover the same evicted source, without a new send or actor request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_actor_reclaims_after_snapshot_pressure_clears() {
+    idle_reclamation(false, true).await;
+}
+
+async fn idle_reclamation(lost: bool, pressure: bool) {
     use crate::host::async_runtime::{AsyncRuntimeActorConfig, AsyncRuntimeSessionActor};
     let fixture = Fixture::new(true);
     let (root, service, _) = setup(&fixture, false, false).await;
+    let mut held = Vec::new();
+    if pressure {
+        loop {
+            match service.prepare_storage_snapshot(root.storage_scope()) {
+                Ok(capture) => held.push(capture),
+                Err(error) => {
+                    assert_eq!(
+                        error.kind(),
+                        mez_agent::messaging::MessageErrorKind::Capacity
+                    );
+                    break;
+                }
+            }
+            assert!(held.len() < 256);
+        }
+        assert!(!held.is_empty());
+    }
     fixture
         .probe
         .panic_after_commit
@@ -348,7 +372,16 @@ async fn idle_reclamation(lost: bool) {
     let (handle, mut actor) =
         AsyncRuntimeSessionActor::new(runtime, AsyncRuntimeActorConfig::default()).unwrap();
     actor.register_message_custody(root.clone()).unwrap();
+    if pressure {
+        actor.poll_message_custody_for_tests();
+        assert_eq!(root.observe().await.unwrap(), CustodyWorkerStatus::Idle);
+    }
     let runner = tokio::spawn(actor.run());
+    if pressure {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(fixture.probe.attempts.load(Ordering::SeqCst), attempts);
+    }
+    drop(held);
     let reclaimed = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             if rows(&fixture, "key='a1:0000000000000001:retired'").len() == 1

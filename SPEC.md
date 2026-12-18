@@ -19090,7 +19090,11 @@ fresh inspection gate. A registered actor MAY retain up to 64 payload-free
 sequence hints from actual final index removal and select one on an idle root
 after delivery and send work. A hint grants no deletion authority. The single
 source transaction still requires charged absence and settlement inspection,
-128 KiB preservation and 256 KiB rewrite reservations. Only an exact committed
+128 KiB preservation and 256 KiB rewrite reservations. If metadata capacity
+refuses capture before issuance, the actor MUST retain that hint within the
+same bound. A net decrease in held metadata or a ledger release permits a new
+preflight. Releasing that attempt's own scratch MUST NOT drive a retry loop.
+Only an exact committed
 successor after worker loss permits one new charged read of that seed, never
 another rewrite. Stop MUST deny new analysis while permitting issued settlement.
 This provides neither complete reclamation at capacity nor default activation.

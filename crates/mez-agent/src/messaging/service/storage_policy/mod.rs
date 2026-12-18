@@ -124,7 +124,7 @@ pub(in crate::messaging) struct StorageCustody {
     pub(super) cache: Arc<PayloadBudget>,
     /// Captured checkpoint metadata and its serialization copies stay charged
     /// through actual snapshot publication, even after the root lane is released.
-    pub(super) checkpoint_bytes: Arc<std::sync::atomic::AtomicUsize>,
+    pub(super) checkpoint_bytes: Arc<checkpoint::MetadataBudget>,
     /// Exactly one retained worker may borrow the already charged quantum.
     /// This is allocation custody only, never permission to issue physical I/O.
     pub(super) worker_metadata_loan: Arc<std::sync::atomic::AtomicBool>,
@@ -335,10 +335,7 @@ impl MessageService {
 
     /// Includes live checkpoint/encoding reservations independently of source cache.
     fn storage_metadata_usage(&self) -> Result<usize> {
-        let captured = self.storage_custody.as_ref().map_or(0, |p| {
-            p.checkpoint_bytes
-                .load(std::sync::atomic::Ordering::Acquire)
-        });
+        let captured = self.held_storage_metadata();
         Ok(self.storage_metadata_base_usage()?.saturating_add(captured))
     }
 

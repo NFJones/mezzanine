@@ -486,7 +486,9 @@ matching generation alone cannot qualify. Reopening alone proves no source
 integrity and repeats no sends, ACKs or native effects. The registered actor
 keeps up to 64 sequence hints from final index removal. On an idle lane it can
 try one guarded single-source rewrite, with 128 KiB for preservation and 256 KiB
-of rewrite capacity. Only a verified committed successor after worker loss
+of rewrite capacity. If a snapshot holds the required metadata space, the
+actor keeps the unissued hint and rechecks it when capacity returns. This
+does not retry an issued write. Only a verified committed successor after worker loss
 permits one fresh read-only inspection. Live pins, insufficient space and
 unsupported sources may prevent reclamation; no timer repeats the rewrite.
 

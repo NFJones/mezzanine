@@ -16,6 +16,19 @@ use crate::storage::mmp_custody::retirement_inspection::{
 };
 use std::task::Context;
 
+/// Only a lower preflight capacity refusal can park a hint. Worker and
+/// ownership errors never authorize another rewrite.
+fn capture_error(error: MessageError) -> MezError {
+    if error.kind() == mez_agent::messaging::MessageErrorKind::Capacity {
+        MezError::new(
+            crate::error::MezErrorKind::RateLimited,
+            "MMP retirement metadata capacity",
+        )
+    } else {
+        lower_error(error)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Inspect,
@@ -187,7 +200,7 @@ impl MmpCustodyRoot {
         }
         let input = service
             .prepare_source_retirement_inspection(&self.0.storage_scope)
-            .map_err(lower_error)?;
+            .map_err(capture_error)?;
         if !input.has_no_live_source(sequence)
             || !service.source_retirement_inspection_is_original(&input)
         {
@@ -198,7 +211,7 @@ impl MmpCustodyRoot {
                 service
                     .reserve_source_preservation_staging(&input, limit)
                     .map(Arc::new)
-                    .map_err(lower_error)
+                    .map_err(capture_error)
             })
             .transpose()?;
         let encoding = matches!(mode, Mode::ReclaimAcknowledged | Mode::ReclaimSettled)
@@ -209,7 +222,7 @@ impl MmpCustodyRoot {
                         crate::storage::mmp_custody::retirement_inspection::WRITE_BUFFER_BYTES,
                     )
                     .map(Arc::new)
-                    .map_err(lower_error)
+                    .map_err(capture_error)
             })
             .transpose()?;
         let plan = opened.anchor.clone();

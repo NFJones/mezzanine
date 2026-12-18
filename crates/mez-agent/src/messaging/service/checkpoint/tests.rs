@@ -354,7 +354,7 @@ fn checkpoint_metadata_reservation_survives_worker_and_publication_ownership() {
         )
         .unwrap();
     assert_eq!(ticket.sequence(), 2);
-    let budget = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let budget = Arc::new(MetadataBudget::default());
     let lease = reserve_checkpoint(budget.clone(), 100, 50, 150).unwrap();
     assert!(reserve_checkpoint(budget.clone(), 1, 50, 150).is_err());
     drop(lease);
@@ -366,10 +366,10 @@ fn checkpoint_metadata_reservation_survives_worker_and_publication_ownership() {
 /// final actual lease owner alone releases both excess and reserved custody.
 #[test]
 fn worker_metadata_loan_bounds_excess_and_last_owner() {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     let quantum = super::super::storage_policy::WORKER_METADATA_QUANTUM;
-    let budget = Arc::new(AtomicUsize::new(0));
+    let budget = Arc::new(MetadataBudget::default());
     let loan = Arc::new(AtomicBool::new(false));
     let base = quantum + 100;
     let limit = base + 20;
@@ -404,10 +404,10 @@ fn worker_metadata_loan_bounds_excess_and_last_owner() {
 /// failed excess reservation, and never bypass ordinary excess accounting.
 #[test]
 fn source_retirement_metadata_loan_rolls_back_failed_excess() {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     let quantum = super::super::source_lifetimes::SOURCE_RETIREMENT_METADATA_QUANTUM;
-    let budget = Arc::new(AtomicUsize::new(0));
+    let budget = Arc::new(MetadataBudget::default());
     let loan = Arc::new(AtomicBool::new(false));
     let base = quantum + 100;
     let limit = base + 20;

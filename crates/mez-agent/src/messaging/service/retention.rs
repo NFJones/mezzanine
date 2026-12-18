@@ -119,6 +119,16 @@ impl MessageService {
         }
     }
 
+    /// Leave the head charged until the actor has a preflight disposition.
+    pub fn next_retirement_hint(&self, scope: &MessageStorageScope) -> Option<u64> {
+        self.require_storage_scope(Some(scope)).ok()?;
+        self.storage_custody
+            .as_ref()?
+            .retirement_hints
+            .front()
+            .copied()
+    }
+
     /// Consume one optional hint, never a source or an ACK. The original root
     /// must independently prove absence and settlement under its own fence.
     pub fn take_retirement_hint(&mut self, scope: &MessageStorageScope) -> Option<u64> {

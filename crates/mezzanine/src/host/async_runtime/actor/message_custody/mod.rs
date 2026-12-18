@@ -158,6 +158,9 @@ pub(in crate::host::async_runtime) struct ActorMessageCustody {
     payload_retry_at: Option<Instant>,
     /// Independent idle expiry deadline or pre-issuance capacity backoff.
     terminal_retry_at: Option<Instant>,
+    /// Preflight lease charge and ledger generation. The unissued sequence
+    /// stays at the head of the bounded lower hint queue.
+    reclamation_wait: Option<(usize, u64)>,
     /// Bounded payload-free requests, each fenced to its original registration.
     payload_reads: std::collections::VecDeque<PayloadRead>,
     /// Payload-free bounded scan progress, reset by actual delivery notification.
@@ -404,6 +407,7 @@ impl AsyncRuntimeSessionActor {
             stored_send_reader_gate: None,
             payload_retry_at: None,
             terminal_retry_at: None,
+            reclamation_wait: None,
             payload_reads: std::collections::VecDeque::new(),
             native_scan_after: None,
             native_scan_pending: true,
@@ -509,6 +513,11 @@ impl AsyncRuntimeSessionActor {
             .as_ref()
             .map(|reader| reader.task.clone());
         let stored_send_ready = self.send_admission_ready();
+        let reclamation_release = self.message_custody.as_ref().and_then(|owner| {
+            let (held, _) = owner.reclamation_wait?;
+            (stored_send_ready && self.reclamation_lane_clear(owner) && held != 0)
+                .then(|| self.service.message_service().storage_metadata_below(held))
+        });
         let pressure_at = self.service.next_pressure_check().map(|(at, _)| at);
         let stored_send_retry = stored_send_ready
             .then(|| self.service.stored_message_budget_retry_at())
@@ -692,6 +701,10 @@ impl AsyncRuntimeSessionActor {
                 } => event,
                 event = application => event,
                 _ = async move {
+                    if let Some(release) = reclamation_release { release.await; }
+                    else { pending::<()>().await; }
+                } => CustodyEvent::AdmissionReady,
+                _ = async move {
                     if let Some(at) = pressure_at { tokio::time::sleep_until(Instant::from_std(at)).await; }
                     else { pending::<()>().await; }
                 } => CustodyEvent::StoredSendBudgetRetry,
@@ -726,33 +739,56 @@ impl AsyncRuntimeSessionActor {
         self.pump_message_custody()
     }
 
-    /// Only take an idle lane. Selection is bounded and non-authoritative:
-    /// live pins and insufficient scratch issue no work and arm no timer.
+    fn reclamation_lane_clear(&self, owner: &ActorMessageCustody) -> bool {
+        owner.parked_ack.is_none()
+            && owner.native_result.is_none()
+            && owner.payload_reads.is_empty()
+            && !self.service.has_pending_native_input()
+            && !self.service.has_pending_terminal_handoff()
+    }
+
+    /// Reconsider only unissued captures after a real capacity change. Never
+    /// use a timer or the release of this attempt's own scratch as a grant.
     fn pump_source_reclamation(&mut self) {
-        if !self.send_admission_ready() {
+        if !self.send_admission_ready()
+            || !self
+                .message_custody
+                .as_ref()
+                .is_some_and(|o| self.reclamation_lane_clear(o))
+        {
             return;
         }
         let Some(owner) = self.message_custody.as_mut() else {
             return;
         };
-        if owner.parked_ack.is_some()
-            || owner.native_result.is_some()
-            || !owner.payload_reads.is_empty()
-            || self.service.has_pending_native_input()
-            || self.service.has_pending_terminal_handoff()
+        let ledger = self.service.message_service_mut();
+        let held = ledger.held_storage_metadata();
+        let generation = ledger.pending_release_generation();
+        if owner
+            .reclamation_wait
+            .is_some_and(|(prior, epoch)| held >= prior && epoch == generation)
         {
             return;
         }
-        let ledger = self.service.message_service_mut();
-        if let Some(sequence) = ledger.take_retirement_hint(owner.root.storage_scope())
-            && owner
-                .root
-                .start_settled_source_reclamation(ledger, sequence, 128 * 1024, 256 * 1024)
-                .is_ok()
+        owner.reclamation_wait = None;
+        let Some(sequence) = ledger.next_retirement_hint(owner.root.storage_scope()) else {
+            return;
+        };
+        match owner
+            .root
+            .start_settled_source_reclamation(ledger, sequence, 128 * 1024, 256 * 1024)
         {
-            owner.pending = Some(Pending::Reclamation(sequence));
-            owner.wake = Some(Wake::Observe);
+            Ok(()) => {
+                owner.pending = Some(Pending::Reclamation(sequence));
+                owner.wake = Some(Wake::Observe);
+            }
+            Err(error) if error.kind() == crate::error::MezErrorKind::RateLimited => {
+                owner.reclamation_wait = Some((held, generation));
+                return;
+            }
+            Err(_) => {}
         }
+        ledger.take_retirement_hint(owner.root.storage_scope());
     }
 
     fn pump_message_custody(&mut self) -> bool {
