@@ -766,6 +766,13 @@ impl AsyncRuntimeSessionActor {
         self.pump_message_payload_reads();
         self.pump_stored_bridge_message();
         self.pump_stored_message_actions();
+        // A stored action or its scheduler continuation can enqueue checked
+        // history outside request ingress. Reconsider it after both adoption
+        // and continuation recovery, including when a canonical writer has
+        // just released its fence. Closed ingress cannot adopt new callbacks.
+        if self.message_custody.is_some() && !self.message_custody_shutdown_pending() {
+            self.dispatch_bookkeeping_candidates();
+        }
         self.pump_source_reclamation();
         if self.message_state.send_reader.is_none()
             && let Some(reply) = self.message_state.send_shutdown.take()

@@ -18696,6 +18696,10 @@ overlapping channels from the same sender. A transition to pressure, including
 after an accounting read, MUST allow ordinary canonical receive to drain already
 accepted mail without waiting for a new provider response. It MUST NOT bypass
 the original native storage permit or authorize a concurrent response.
+While admission is open, the registered custody actor MUST dispatch eligible
+checked transcript reads after storage adoption and sender continuation recovery
+without depending on another request. A pending canonical input MUST still wait
+for its conversation's prior transcript work and checked history.
 
 Only a direct untracked reply of at most 16 KiB to a current reverse request
 edge or eligible original joined question MAY use dependency headroom. Text,

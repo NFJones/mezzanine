@@ -1375,6 +1375,9 @@ shared text budget for replies. A delayed accounting read can yield to another
 destination, but not to a later send on an overlapping channel from that sender.
 When native senders are all waiting, the receiver can still commit their unread
 input and release capacity without a new prompt or another send.
+With a registered store, the actor also starts eligible transcript checks after
+storage and sender updates. A message waiting on that check can then reach
+canonical input and ACK without an unrelated provider response.
 
 A direct untracked reply up to 16 KiB can use reserved pending capacity only
 when the runtime verifies a live reverse wait or an eligible joined question.

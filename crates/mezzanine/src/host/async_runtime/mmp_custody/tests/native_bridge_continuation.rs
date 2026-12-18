@@ -65,7 +65,7 @@ async fn run<P: AsyncModelProvider>(
     .unwrap()
 }
 
-async fn writer(handle: &AsyncRuntimeSessionHandle) {
+pub(super) async fn writer(handle: &AsyncRuntimeSessionHandle) {
     let report = run_async_persistence_side_effect_service(
         handle,
         AsyncRuntimeSideEffectServiceConfig {

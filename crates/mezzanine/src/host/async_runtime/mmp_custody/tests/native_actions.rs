@@ -755,20 +755,38 @@ async fn pressure_recovery_once_then_repark_until_actual_ack() {
 /// provider slot, a sender retaining that slot prevents the next prompt running.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn three_senders_resume_original_turns_after_recipient_pressure() {
-    three_senders(false).await;
+    three_senders(false, false, false).await;
 }
 
 /// Each native sender owns an unread input and targets the next full peer.
 /// Only the production receive sweep can break this cycle.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn three_native_peers_drain_closed_pressure_cycle_with_one_slot() {
-    three_senders(true).await;
+    three_senders(true, false, false).await;
 }
 
-async fn three_senders(ring: bool) {
+/// Ordinary sessions use the transcript writer even without a custody root.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transcript_native_peers_drain_closed_pressure_cycle_with_one_slot() {
+    three_senders(true, true, false).await;
+}
+
+/// The same cycle must also drain when canonical commit and durable ACK
+/// compete for the single writer with all three parked sends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stored_native_peers_drain_closed_pressure_cycle_with_one_slot() {
+    three_senders(true, true, true).await;
+}
+
+async fn three_senders(ring: bool, transcript: bool, stored: bool) {
     let fixture = Fixture::new(true);
-    let (handle, mut actor, _, _, target, primary) =
-        actor_fixture_mode(&fixture, mez_agent::ApprovalPolicy::AutoAllow, false, false).await;
+    let (handle, mut actor, root, _, target, primary) = actor_fixture_mode(
+        &fixture,
+        mez_agent::ApprovalPolicy::AutoAllow,
+        transcript,
+        stored,
+    )
+    .await;
     actor.service.configure_agent_scheduler_limit(1).unwrap();
     for pane in ["%2", "%3"] {
         let service = &mut actor.service;
@@ -786,7 +804,7 @@ async fn three_senders(ring: bool) {
             .unwrap();
     }
     let mut peers = Vec::new();
-    let barrier = ring.then(|| {
+    let barrier = if ring {
         for pane in ["%1", "%2", "%3"] {
             let peer = actor
                 .service
@@ -805,24 +823,55 @@ async fn three_senders(ring: bool) {
                 .unwrap();
             peers.push(peer);
         }
+        if stored {
+            actor
+                .enable_message_payload_spill(mez_agent::messaging::MessageStorageLimits {
+                    per_recipient: 1,
+                    ..Default::default()
+                })
+                .unwrap();
+            for _ in &peers {
+                actor.poll_message_custody_for_tests();
+                assert_eq!(
+                    actor.observe_message_custody_for_tests().await.unwrap(),
+                    CustodyWorkerStatus::NativeContinuityAwaitingAdoption
+                );
+            }
+        }
         for i in 0..3 {
             let mut mail = envelope(&peers[i], &peers[(i + 1) % 3], &format!("ring-holder-{i}"));
             mail.payload = format!("ring input {i}");
             mail.ttl_ms = None;
             mail.content_type = "text/plain; charset=utf-8".into();
-            actor
-                .service
-                .message_service_mut()
-                .accept_at_with_scope(
-                    &peers[i].agent_id,
-                    mail,
-                    MessageScope::Session,
-                    crate::runtime::current_unix_millis(),
-                )
-                .unwrap();
+            let service = actor.service.message_service_mut();
+            let now = crate::runtime::current_unix_millis();
+            if stored {
+                let ticket = service
+                    .prepare_acceptance(
+                        &peers[i].agent_id,
+                        mail,
+                        MessageScope::Session,
+                        now,
+                        4096,
+                        None,
+                    )
+                    .unwrap();
+                root.start(service, &ticket, None).unwrap();
+                assert_eq!(
+                    root.observe().await.unwrap(),
+                    CustodyWorkerStatus::AwaitingAdoption
+                );
+                root.adopt(service, None).unwrap();
+            } else {
+                service
+                    .accept_at_with_scope(&peers[i].agent_id, mail, MessageScope::Session, now)
+                    .unwrap();
+            }
         }
-        actor.service.defer_receive_until_pressured_for_tests(3)
-    });
+        Some(actor.service.defer_receive_until_pressured_for_tests(3))
+    } else {
+        None
+    };
     let runner = tokio::spawn(actor.run());
     let work = async {
         if !ring {
@@ -833,6 +882,9 @@ async fn three_senders(ring: bool) {
         let mut providers = std::collections::BTreeMap::new();
         let claim = || async {
             loop {
+                if transcript {
+                    super::native_bridge_continuation::writer(&handle).await;
+                }
                 let tasks = handle.pending_agent_provider_tasks().await.unwrap();
                 assert!(tasks.len() <= 1);
                 if let Some(task) = tasks.first()
@@ -917,18 +969,51 @@ async fn three_senders(ring: bool) {
             assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
             complete(&handle, &dispatch, execution).await;
         }
+        if transcript {
+            super::native_bridge_continuation::writer(&handle).await;
+        }
         originals
     };
     let result = tokio::time::timeout(Duration::from_secs(15), Box::pin(work)).await;
-    handle.shutdown().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), handle.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
     let mut exited = runner.await.unwrap();
     exited.service.terminate_all_pane_processes().unwrap();
+    exited.shutdown_result.unwrap().unwrap();
     if let Some(barrier) = barrier {
         assert!(
             barrier.load(Ordering::SeqCst),
-            "never simultaneously pressured"
+            "never simultaneously pressured: staged={}, next sequence={}, result={result:?}",
+            exited.service.staged_message_count_for_tests(),
+            exited.service.message_service().next_message_sequence()
         );
         assert_eq!(exited.service.message_service().next_message_sequence(), 7);
+        if stored {
+            // Three initial holders and three provider sends must each have
+            // canonical evidence and a durable recipient ACK, not just a
+            // completed sender or an empty in-memory queue.
+            let counts = fixture
+                .connection()
+                .query_row(
+                    "SELECT sum(key LIKE 'c1:%'), sum(key LIKE 'k1:%') FROM records",
+                    [],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                )
+                .unwrap();
+            assert_eq!(counts, (6, 6));
+            assert_eq!(
+                exited
+                    .service
+                    .message_service()
+                    .storage_usage()
+                    .unwrap()
+                    .unwrap()
+                    .pending_messages,
+                0
+            );
+        }
         for peer in &peers {
             assert!(
                 exited
