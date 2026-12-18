@@ -560,6 +560,79 @@ fn peer_blocks_service(
         .count()
 }
 
+/// A stop between selection and write issuance queues real interrupted history.
+/// Final shutdown has no ordinary writer left to resolve that history fence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn actor_native_shutdown_reports_unissued_input_behind_interrupted_history() {
+    let fixture = Fixture::new(true);
+    let (_, mut actor, recipient, turn) = scene(&fixture).await;
+    accept(&mut actor, &recipient, &turn, "shutdown-fenced").await;
+    actor.poll_message_custody_for_tests();
+    assert_eq!(
+        actor.observe_message_custody_for_tests().await.unwrap(),
+        CustodyWorkerStatus::NativeInputAwaitingAdoption
+    );
+    assert_eq!(peer_blocks(&actor, &turn), 1);
+    assert!(actor.service.pending_native_input_work().is_some());
+    let primary = actor.service.session().clients()[0].id.clone();
+    actor
+        .service
+        .execute_agent_shell_command(&primary, "/stop")
+        .unwrap();
+    assert!(actor.service.pending_native_input_work().is_none());
+    let original = || {
+        let connection = fixture.connection();
+        let mut rows = connection
+            .prepare("SELECT key, value FROM records WHERE key LIKE 'a1:%' ORDER BY key")
+            .unwrap();
+        rows.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+    };
+    let accepted = original();
+    assert!(accepted.iter().any(|(key, _)| key.ends_with(":commit")));
+    assert!(accepted.iter().any(|(key, _)| key.contains(":chunk:")));
+    let reply = actor.begin_message_custody_shutdown_for_tests();
+    let exited = tokio::time::timeout(Duration::from_secs(2), Box::pin(actor.run()))
+        .await
+        .expect("closed ingress cannot release the history fence");
+    let error = reply.await.unwrap().unwrap_err();
+    assert!(error.message().contains("unissued native input"), "{error}");
+    assert!(
+        exited
+            .shutdown_result
+            .unwrap()
+            .unwrap_err()
+            .message()
+            .contains("unissued native input")
+    );
+    assert_eq!(original(), accepted);
+    assert!(exited.service.has_pending_native_input());
+    assert_eq!(
+        exited
+            .service
+            .message_service()
+            .subscription(&recipient)
+            .unwrap()
+            .last_sequence,
+        0
+    );
+    assert_eq!(
+        fixture
+            .connection()
+            .query_row(
+                "SELECT count(*) FROM records WHERE key LIKE 'c1:%' OR key LIKE 'k1:%'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+        0
+    );
+}
+
 /// Closing admission after real absence has selected input must finish the
 /// original canonical append and exact ACK. Shutdown does not release the
 /// previously held provider offer or start a replacement turn.

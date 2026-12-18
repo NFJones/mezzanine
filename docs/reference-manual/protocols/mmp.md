@@ -1329,6 +1329,10 @@ separate canonical input/dedup boundary.
 
 Graceful shutdown closes actor admission and retains the service/root through
 issued ACK settlement, including storage retries and cancelled shutdown observers.
+If the ordinary writer has stopped and a transcript check still blocks an
+unissued input, final shutdown reports an error after other runnable work drains.
+The original remains on disk without a delivery ACK. A shutdown error is not
+permission to resend or replay an action.
 It does not protect canonical settlement against forced actor abort or runtime
 destruction. Ordinary product construction still uses the in-memory path; the
 internal root is not enabled there until native/raw/bridge acceptance, restore,

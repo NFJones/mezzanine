@@ -439,6 +439,32 @@ impl RuntimeSessionService {
                 })
     }
 
+    /// Only final shutdown can classify this fence as permanent: ordinary
+    /// writers have stopped and closed ingress cannot adopt checked reads.
+    /// Never abandon a runnable input, issued write or application handoff.
+    pub(crate) fn native_inputs_only_wait_for_closed_history(&self) -> bool {
+        if self.agent.native_input_permit.is_some() {
+            return false;
+        }
+        let mut fenced = false;
+        for receipt in self.agent.received_peer_message_presentations.values() {
+            match &receipt.durable_input {
+                None | Some(NativeReceipt::Acknowledged { continuation: None }) => (),
+                Some(NativeReceipt::Pending(work)) if self.native_history_pending(work) => {
+                    fenced = true;
+                }
+                _ => return false,
+            }
+        }
+        fenced
+    }
+
+    fn native_history_pending(&self, work: &NativeWork) -> bool {
+        let cid = &work.turn.conversation_id;
+        self.persistence.has_pending_transcript_entries(cid)
+            || self.persistence.bookkeeping_pending(cid)
+    }
+
     /// An actual live receive owner must finish its application work before a
     /// historical c1 lookup can authorize ACK. Saved display data never matches.
     pub(crate) fn native_input_source_is_owned(&self, source: &MessageNativeInputAnchor) -> bool {
@@ -515,13 +541,7 @@ impl RuntimeSessionService {
                 let Some(NativeReceipt::Pending(work)) = &receipt.durable_input else {
                     return None;
                 };
-                if self
-                    .persistence
-                    .has_pending_transcript_entries(&work.turn.conversation_id)
-                    || self
-                        .persistence
-                        .bookkeeping_pending(&work.turn.conversation_id)
-                {
+                if self.native_history_pending(work) {
                     return None;
                 }
                 Some((

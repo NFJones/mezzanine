@@ -18617,7 +18617,11 @@ application commit and dedup evidence.
 Graceful actor shutdown with a registered root MUST close request admission and
 retain the service/root through any issued original ACK's retries and canonical
 settlement before returning the service, even if ACK or shutdown reply observers
-are cancelled. This boundary does not cover forced actor abortion or runtime
+are cancelled. If only unissued native inputs remain fenced by ordinary transcript
+work after final ingress closure and writer retirement, shutdown MUST report
+failure, retain their projections in the returned service and leave the accepted
+originals unacknowledged. It MUST NOT bypass history or skip runnable inputs.
+This boundary does not cover forced actor abortion or runtime
 destruction. Normal product construction remains without this internal root;
 all-producer acceptance, native dedup/restore, supervisory abort retention and full
 quota/control integration remain required before enabling durable product mode.

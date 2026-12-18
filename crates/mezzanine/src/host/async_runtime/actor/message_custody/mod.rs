@@ -787,7 +787,8 @@ impl AsyncRuntimeSessionActor {
                 && owner.parked_ack.is_none()
                 && owner.wake.is_none()
                 && owner.native_result.is_none()
-                && !self.service.has_pending_native_input()
+                && (!self.service.has_pending_native_input()
+                    || self.service.native_inputs_only_wait_for_closed_history())
                 && !self.service.has_pending_terminal_handoff()
                 && !self
                     .service
@@ -813,6 +814,15 @@ impl AsyncRuntimeSessionActor {
             {
                 self.pump_message_registration_end();
                 return false;
+            }
+            // All issued work has settled. Keep an unissued projection in
+            // the returned service and its original on disk, without an ACK.
+            if self.service.native_inputs_only_wait_for_closed_history() {
+                self.message_state.send_failure.get_or_insert_with(|| {
+                    MezError::invalid_state(
+                        "unissued native input still awaits transcript history at shutdown",
+                    )
+                });
             }
             let reply = self
                 .message_custody
