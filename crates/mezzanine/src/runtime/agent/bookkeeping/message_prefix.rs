@@ -23,6 +23,7 @@ impl RuntimeSessionService {
         let occurrences = Self::canonical_execution_occurrences(chronology)?;
         let native_owned = self.native_owned_peer_events(&turn.turn_id);
         let mut rows = Vec::new();
+        let mut charge = 0usize;
         for event in chronology.iter().filter(|event| {
             event.sequence().get() > imported_high_water
                 && event.sequence().get() < before_event_sequence
@@ -92,10 +93,7 @@ impl RuntimeSessionService {
             .ok_or_else(|| {
                 MezError::invalid_state("MMP preceding canonical event cannot be encoded")
             })?;
-            if rows.len() >= crate::storage::transcript::custody::MAX_CUSTODY_APPEND_ROWS - 1 {
-                return Err(MezError::invalid_state("MMP canonical prefix row capacity"));
-            }
-            rows.push(TranscriptEntry {
+            let row = TranscriptEntry {
                 conversation_id: turn.conversation_id.clone(),
                 sequence: rows.len() as u64 + 1,
                 created_at_unix_seconds: turn.started_at_unix_seconds,
@@ -110,7 +108,20 @@ impl RuntimeSessionService {
                         .then(|| context.stable_block_records()),
                 )?
                 .to_transcript_content()?,
-            });
+            };
+            charge = charge
+                .saturating_add(std::mem::size_of::<TranscriptEntry>())
+                .saturating_add(row.content.len())
+                .saturating_add(row.turn_id.len())
+                .saturating_add(row.agent_id.len())
+                .saturating_add(row.pane_id.len())
+                .saturating_add(row.conversation_id.len());
+            if charge > crate::storage::transcript::custody::MAX_CUSTODY_APPEND_BYTES / 2 {
+                return Err(MezError::invalid_state(
+                    "MMP canonical prefix byte capacity",
+                ));
+            }
+            rows.push(row);
         }
         Ok(rows)
     }

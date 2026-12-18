@@ -132,11 +132,22 @@ impl CustodyTranscriptLease {
         input: &mut TranscriptEntry,
     ) -> Result<CustodyAppendPlan> {
         self.validate_paths()?;
-        self.store
-            .validate_restored_transcript(&self.conversation_id)?;
-        if prefix.len() >= MAX_CUSTODY_APPEND_ROWS {
+        validate_custody_append_prefix(prefix)?;
+        if input.conversation_id != self.conversation_id {
             return Err(unavailable());
         }
+        let mut pending = self.pending_prefix.lock().map_err(|_| unavailable())?;
+        // A previous worker may have lost the reply after partially or fully
+        // publishing an ordinary segment. Settle its original placement before
+        // reading history or allocating any further archive positions.
+        if let Some(batch) = pending.as_ref() {
+            self.store
+                .commit_custody_prefix_locked(batch, &self.lease)?;
+            self.validate_paths()?;
+            *pending = None;
+        }
+        self.store
+            .validate_restored_transcript(&self.conversation_id)?;
         // Share the exact bookkeeping identity while holding the same physical
         // append lease. Prefix rows already committed by another producer must
         // not move behind this input or appear twice on a later Stop.
@@ -205,6 +216,36 @@ impl CustodyTranscriptLease {
             }
         }
         let source = CustodySource::from_row(input)?;
+        // Only preceding authored chronology can be drained as ordinary rows.
+        // The final peer/handoff row always stays in its typed receipt and
+        // cannot reach the archive before its own MMP preparation commits.
+        let mut first = first;
+        while prefix.len() >= MAX_CUSTODY_APPEND_ROWS {
+            let count = (prefix.len() - (MAX_CUSTODY_APPEND_ROWS - 1)).min(MAX_CUSTODY_APPEND_ROWS);
+            let segment = &prefix[..count];
+            for row in segment {
+                if row.role != TranscriptRole::System
+                    || row.turn_id != input.turn_id
+                    || row.agent_id != input.agent_id
+                    || row.pane_id != input.pane_id
+                    || mez_agent::transcript::TranscriptContextRecord::from_transcript_content(
+                        &row.content,
+                    )?
+                    .is_none()
+                    || CustodySource::from_row(row).is_ok()
+                {
+                    return Err(unavailable());
+                }
+            }
+            let batch = pending.insert(crate::TranscriptAppendBatch::owned_rows(segment.to_vec())?);
+            self.store
+                .commit_custody_prefix_locked(batch, &self.lease)?;
+            self.validate_paths()?;
+            *pending = None;
+            prefix.drain(..count);
+            first = first.checked_add(count as u64).ok_or_else(unavailable)?;
+        }
+        drop(pending);
         let rows = prefix.iter().chain(std::iter::once(&*input));
         let mut all = Vec::new();
         let mut prefix_bytes = 0;
@@ -352,10 +393,11 @@ fn encode_rows(rows: &[TranscriptEntry]) -> Result<(Vec<u8>, usize)> {
 /// one maximum escaped native row and maximum sequence width for later physical
 /// placement. No archive access or transport attribution happens at preflight.
 pub fn validate_custody_append_prefix(rows: &[TranscriptEntry]) -> Result<()> {
-    if rows.len() >= MAX_CUSTODY_APPEND_ROWS {
-        return Err(unavailable());
-    }
-    let mut bytes = 0usize;
+    // Bound projection containers as well as encoded bytes. Physical receipts
+    // remain independently limited to MAX_CUSTODY_APPEND_ROWS each.
+    let mut bytes = rows
+        .len()
+        .saturating_mul(std::mem::size_of::<TranscriptEntry>());
     for row in rows {
         let mut widest = row.clone();
         widest.sequence = u64::MAX;

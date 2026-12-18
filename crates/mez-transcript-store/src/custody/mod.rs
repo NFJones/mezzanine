@@ -117,6 +117,8 @@ pub struct CustodyTranscriptLease {
     directory: File,
     archive: File,
     path: PathBuf,
+    /// Exact ordinary prefix segment retained through an uncertain append.
+    pending_prefix: std::sync::Mutex<Option<crate::TranscriptAppendBatch>>,
 }
 
 impl AgentTranscriptStore {
@@ -263,6 +265,7 @@ impl AgentTranscriptStore {
             directory,
             archive,
             path,
+            pending_prefix: std::sync::Mutex::new(None),
         };
         opened.validate_paths()?;
         Ok(opened)

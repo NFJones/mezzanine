@@ -570,26 +570,57 @@ impl AgentTranscriptStore {
             batch.conversation_id(),
             selection.map(|_| &check_selection as &dyn Fn() -> Result<()>),
         )?;
+        self.commit_accounted_locked(batch, receipt, &lease, selection, recovered_history)
+    }
+
+    /// A custody worker already owns the conversation lock. Use the ordinary
+    /// receipt, raw reconciliation and placement protocol without relocking.
+    pub(crate) fn commit_custody_prefix_locked(
+        &self,
+        batch: &TranscriptAppendBatch,
+        lease: &File,
+    ) -> Result<()> {
+        let generation = batch
+            .entries()
+            .first()
+            .ok_or_else(|| TranscriptStoreError::invalid_args("empty custody prefix segment"))?
+            .sequence;
+        let receipt = AppendReceipt::from_batch(batch, generation)?;
+        self.commit_accounted_locked(batch, receipt, lease, None, false)
+            .map(drop)
+    }
+
+    fn commit_accounted_locked(
+        &self,
+        batch: &TranscriptAppendBatch,
+        receipt: AppendReceipt,
+        lease: &File,
+        selection: Option<&super::OrdinaryReceiptSelection>,
+        recovered_history: bool,
+    ) -> Result<usize> {
         let recovered =
             |error: TranscriptStoreError| error.after_prior_history_recovery(recovered_history);
         let mut admitted = match selection {
             Some(selection) => {
-                self.retain_selected_ordinary_receipt_locked(batch, &receipt, &lease, selection)
+                self.retain_selected_ordinary_receipt_locked(batch, &receipt, lease, selection)
             }
-            None => self.accept_prepared_transcript_receipt_locked(batch, &receipt, &lease, true),
+            None => self.accept_prepared_transcript_receipt_locked(batch, &receipt, lease, true),
         }
         .map_err(|error| recovered(error.at_ordinary_append_stage(Stage::ReceiptAdmission)))?;
         let extension = admitted.extension.take();
         let (bytes, source) = self
-            .reconcile_ordinary_accounting_locked(batch, &lease, extension, &receipt, || {
+            .reconcile_ordinary_accounting_locked(batch, lease, extension, &receipt, || {
                 self.check_append_receipt_root(&admitted.root)?;
-                check_selection()
+                if let Some(selection) = selection {
+                    self.check_ordinary_receipt_selection(selection, &receipt)?;
+                }
+                Ok(())
             })
             .map_err(recovered)?;
         self.settle_append_receipt_in_directory(
             batch,
             &receipt,
-            &lease,
+            lease,
             Some(&source),
             &admitted.directory,
             Some(&admitted),

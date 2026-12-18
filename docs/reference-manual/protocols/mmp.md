@@ -948,8 +948,12 @@ The existing transcript receipt pipeline also retains a version3 canonical row
 image ending in the native input, with its preceding new chronology and original
 batch/final-row physical plans. Projection and bounded size admission happen
 before live context/task commit. The original transcript lease deduplicates
-already committed event identities and freezes the exact batch. The receipt
-precedes prefix writes, prefix rows precede `p1`, and the native row follows `p1`.
+already committed event identities. If more than 2,047 earlier rows remain,
+the writer first archives the excess through ordinary accounted receipts of at
+most 2,048 rows each. The whole prefix, including row containers, must fit
+16 MiB. Each receipt precedes its own writes. A partial segment resumes at its
+original position before the final native receipt is placed. All preceding
+rows come before `p1`, and the native row follows `p1`.
 Ordinary writers wait for this owner; generic transcript recovery validates it
 without consuming it. Original-root recovery can finish its missing or partial
 row without loading another envelope or creating a task. Only `c1` permits the

@@ -1063,6 +1063,113 @@ async fn actor_native_active_scan_preserves_notification_for_earlier_cold_source
     );
 }
 
+/// A long live turn can contain more preceding events than fit in a custody
+/// receipt. Never skip those events or acknowledge the peer ahead of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn actor_native_long_chronology_drains_before_peer_ack() {
+    long_chronology(false).await;
+}
+
+/// A partially written ordinary segment must settle under its original lease
+/// before the final typed receipt is placed. No new input or resend is needed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn actor_native_long_chronology_recovers_partial_segment_before_peer_ack() {
+    long_chronology(true).await;
+}
+
+async fn long_chronology(interrupt: bool) {
+    let fixture = Fixture::new(true);
+    let (_handle, mut actor, recipient, turn) = scene(&fixture).await;
+    let count =
+        crate::storage::transcript::custody::MAX_CUSTODY_APPEND_ROWS + usize::from(interrupt) * 8;
+    let context = actor
+        .service
+        .agent_turn_contexts_mut()
+        .get_mut(&turn.turn_id)
+        .unwrap();
+    for i in 0..count {
+        context
+            .append_reference_event(
+                mez_agent::ContextSourceKind::LocalMessage,
+                "prior",
+                format!("prior-{i:04}"),
+            )
+            .unwrap();
+    }
+    accept(&mut actor, &recipient, &turn, "after-long-prefix").await;
+    if interrupt {
+        actor
+            .service
+            .agent_transcript_store()
+            .unwrap()
+            .fail_transcript_append_after_first();
+    }
+    let mut retried = false;
+    for _ in 0..16 {
+        actor.poll_message_custody_for_tests();
+        let status = actor.observe_message_custody_for_tests().await.unwrap();
+        if let CustodyWorkerStatus::NativeInputRetryAt(due) = status {
+            assert!(interrupt && !retried, "unexpected repeated prefix failure");
+            assert_eq!(fixture.connection().query_row(
+                "SELECT COUNT(*) FROM records WHERE key LIKE 'p1:%' OR key LIKE 'c1:%' OR key LIKE 'k1:%'",
+                [], |row| row.get::<_, i64>(0)).unwrap(), 0);
+            assert!(actor.service.pending_agent_provider_tasks().is_empty());
+            retried = true;
+            tokio::time::sleep_until(due).await;
+        }
+        if status == CustodyWorkerStatus::AcknowledgementAwaitingAdoption {
+            break;
+        }
+        assert_eq!(
+            actor
+                .service
+                .message_service()
+                .subscription(&recipient)
+                .unwrap()
+                .last_sequence,
+            0
+        );
+    }
+    assert_eq!(
+        actor
+            .service
+            .message_service()
+            .subscription(&recipient)
+            .unwrap()
+            .last_sequence,
+        1,
+        "valid preceding history stranded accepted mail"
+    );
+    assert_eq!(retried, interrupt);
+    assert_eq!(peer_blocks(&actor, &turn), 1);
+    let rows = actor
+        .service
+        .agent_transcript_store()
+        .unwrap()
+        .inspect(&turn.conversation_id)
+        .unwrap();
+    let mut next = 0;
+    let mut peers = 0;
+    for row in rows {
+        match TranscriptContextEvent::from_transcript_content(&row.content) {
+            Some(TranscriptContextEvent::PromptBoundary {
+                source: mez_agent::ContextSourceKind::LocalMessage,
+                content,
+                ..
+            }) => {
+                assert_eq!(content, format!("prior-{next:04}"));
+                next += 1;
+            }
+            Some(TranscriptContextEvent::NativePeerMessage { .. }) => {
+                assert_eq!(next, count);
+                peers += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!((next, peers), (count, 1));
+}
+
 /// A valid in-memory event can exceed the narrower canonical user codec. Native
 /// receive must refuse at preflight without adding a peer, losing its source,
 /// advancing its cursor or exposing a provider continuation.

@@ -19863,8 +19863,16 @@ native issuance. Once that native job is actually issued, new bookkeeping reads
 for its conversation MUST wait for canonical commit so they cannot capture a
 frontier that the original native write will advance.
 
-The canonical receipt MUST be published before prefix rows. Prefix rows MUST
-precede `p1`; native input bytes MUST follow `p1`. Generic transcript recovery
+After deduplication, if the preceding chronology would exceed the final receipt's
+row limit, the worker MUST first settle the excess in ordered ordinary accounted
+segments of at most 2,048 rows under the same conversation lease. Only authored
+non-custody context rows from this turn, pane and agent may enter these segments.
+Each ordinary receipt MUST precede its rows. An uncertain segment MUST retain its
+original placement through retry; it grants no peer delivery, ACK or handoff.
+The complete projection MUST fit 16 MiB including row containers and encoded
+rows at maximum sequence width. The final typed receipt MUST be published before
+its remaining prefix rows. All prefix rows MUST precede `p1`; native input
+bytes MUST follow `p1`. Generic transcript recovery
 MUST validate but leave native receipt completion and retirement to the original
 MMP root. Ordinary append producers MUST refuse while this native owner remains
 unsettled. A root lookup MUST check its exact canonical receipt even when `p1`
