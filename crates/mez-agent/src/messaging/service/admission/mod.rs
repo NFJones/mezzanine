@@ -399,15 +399,28 @@ impl MessageService {
         let Some(accepted) = self.accepted_messages.get_mut(&envelope.id) else {
             return Ok(None);
         };
-        if accepted.source.envelope.resident()?.as_ref() != envelope
-            || accepted.source.audience != audience
-        {
+        if accepted.source.audience != audience {
             return Err(MessageError::conflict(MMP_DUPLICATE_MESSAGE_ID_MESSAGE));
         }
         if accepted.storage_scope.as_ref() != Some(storage_scope) {
             return Err(MessageError::conflict(
                 "MMP receipt lacks live storage qualification",
             ));
+        }
+        // A lost reply can be retried after the cache releases the body. Use
+        // the same immutable record and root-bound digest as a payload load,
+        // without displacing another message or taking a second storage turn.
+        let source = &accepted.source;
+        let matches = if let Some(original) = source.envelope.try_resident()? {
+            original.as_ref() == envelope
+        } else {
+            source.envelope.payload_bytes == envelope.payload.len()
+                && record::source_digest_with_envelope(source, envelope)
+                    .map_err(|_| MessageError::invalid_state("MMP retry fingerprint unavailable"))?
+                    == source.envelope.storage_digest(storage_scope)?
+        };
+        if !matches {
+            return Err(MessageError::conflict(MMP_DUPLICATE_MESSAGE_ID_MESSAGE));
         }
         if expired(&accepted.source, now_ms) {
             accepted.delivery.status = DeliveryStatus::Expired;

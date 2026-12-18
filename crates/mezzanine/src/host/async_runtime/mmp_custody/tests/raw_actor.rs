@@ -459,6 +459,63 @@ async fn send_unread_pair(
     replies
 }
 
+/// Loss of the acceptance reply is independent of the recipient's unread mail.
+/// A retry must not hydrate the first body or evict the second from the cache.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn raw_retry_after_spill_checks_original_without_loading_or_resending() {
+    let fixture = Fixture::new(true);
+    let (handle, mut actor, _, target) = actor_fixture(&fixture).await;
+    actor
+        .enable_message_payload_spill(Default::default())
+        .unwrap();
+    let usage = actor.service.message_service().payload_observer().unwrap();
+    let runner = tokio::spawn(actor.run());
+    let (connection, owner, _lease) = hello(&handle).await;
+    let replies = send_unread_pair(&handle, &connection, &owner, &target, &usage).await;
+    assert!(replies.iter().all(|reply| reply["type"] == "ack"));
+    let disk = fixture.disk();
+    let cache = usage.snapshot().unwrap();
+    let attempts = fixture.probe.attempts.load(Ordering::SeqCst);
+    let mut retries = Vec::new();
+    for (time, byte) in [("original", "x"), ("original", "y"), ("changed", "x")] {
+        let input = encode_mmp_body(&serde_json::json!({
+            "protocol":"mmp/1", "type":"send", "id":"first-spilled", "time":time,
+            "scope":"session", "sender":{"agent_id":connection.agent_id.as_ref().unwrap().as_str()},
+            "recipient":{"agent_id":target.agent_id.as_str()}, "ttl_ms":null, "correlation_id":null,
+            "content_type":"text/plain; charset=utf-8", "payload":byte.repeat(768 * 1024)
+        }).to_string());
+        let response = handle
+            .handle_message_input_with_owner(
+                input,
+                2 * 1024 * 1024,
+                connection.clone(),
+                30,
+                Some(owner.clone()),
+            )
+            .await
+            .unwrap();
+        retries.push(body(&response.output));
+    }
+    assert_eq!(fixture.disk(), disk);
+    assert_eq!(usage.snapshot().unwrap(), cache);
+    assert_eq!(fixture.probe.attempts.load(Ordering::SeqCst), attempts);
+    handle.shutdown().await.unwrap();
+    let exited = runner.await.unwrap();
+    exited.shutdown_result.unwrap().unwrap();
+    let service = exited.service.message_service();
+    assert_eq!(service.next_message_sequence(), 3);
+    assert_eq!(
+        service.storage_usage().unwrap().unwrap().pending_messages,
+        2
+    );
+    assert_eq!(retries[0], replies[0]);
+    for conflict in &retries[1..] {
+        assert_eq!(conflict["type"], "error");
+        assert_eq!(conflict["error"]["code"], "invalid_envelope");
+        assert_eq!(conflict["error"]["delivery_status"], "rejected");
+    }
+}
+
 /// Actual cold delivery must return each original body and sequence through
 /// the public actor handle, persist both recipient ACKs, and release logical
 /// pending custody without ever retaining both 768 KiB canonical allocations.

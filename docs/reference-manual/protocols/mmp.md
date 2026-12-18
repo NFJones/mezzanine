@@ -1354,7 +1354,10 @@ and infinite-TTL sources still follow ordinary native delivery.
 Live duplicate replies require the exact issuing root allocation, authenticated
 sender, immutable envelope and audience. Memory-only receipts, a matching owner
 label, generic qualification without that root, or restored snapshot data cannot
-upgrade this authority. Reopened roots need actual source reconciliation; durable
+upgrade this authority. While the receipt is retained, a retry after body spill
+is checked against the original commit fingerprint without reloading the body,
+redelivering the message or renewing its TTL. A changed request conflicts.
+Reopened roots need actual source reconciliation; durable
 lookup after replay eviction remains unfinished. The opaque live root scope is
 never serialized as a reconnect or native-task capability.
 

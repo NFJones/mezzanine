@@ -18647,6 +18647,10 @@ labels, memory-only acceptance, generic port qualification without that root, or
 serialized/restored receipt data MUST NOT supply this live authority. A newly
 opened root requires actual reconciliation before qualifying older receipts.
 This root scope MUST NOT be serialized as a reconnect or native task capability.
+While the original receipt is retained, payload cache eviction MUST NOT prevent
+an exact retry from returning that receipt. A cold comparison MUST bind the
+complete retried envelope to the original root's immutable record digest without
+admitting another occurrence or requiring payload hydration.
 After replay eviction, durable disk lookup/dedup remains required before product
 activation; this live cache is not a complete durable idempotency ledger.
 

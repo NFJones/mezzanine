@@ -280,19 +280,19 @@ impl RetainedEnvelope {
     /// External pins remain reusable after cache release. Poison fails closed;
     /// this accessor never reads storage or changes delivery/offer state.
     pub(in crate::messaging) fn resident(&self) -> Result<Arc<Envelope>> {
+        self.try_resident()?.ok_or_else(|| {
+            MessageError::invalid_state("MMP source payload is not resident; hydration required")
+        })
+    }
+
+    /// Pin a published allocation in the same observation that tests residency.
+    /// A lost last external pin is a cache miss, not a storage failure.
+    pub(super) fn try_resident(&self) -> Result<Option<Arc<Envelope>>> {
         let state = self
             .residency
             .lock()
             .map_err(|_| MessageError::invalid_state("MMP payload residency is unavailable"))?;
-        state
-            .cached
-            .clone()
-            .or_else(|| state.allocation.upgrade())
-            .ok_or_else(|| {
-                MessageError::invalid_state(
-                    "MMP source payload is not resident; hydration required",
-                )
-            })
+        Ok(state.cached.clone().or_else(|| state.allocation.upgrade()))
     }
 
     /// Returns logical bytes pinned by cache/consumers or reserved by a read.
