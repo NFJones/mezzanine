@@ -10,9 +10,7 @@
 
 use super::*;
 
-// Retain the disk repair implementation; cold product recovery still refuses
-// unresolved stages rather than activating this independent cleanup path.
-#[cfg_attr(not(test), allow(dead_code))]
+// Only the owned cold worker may retire a verified unpublished restart tail.
 mod restart;
 
 /// Inspects partial abort progress without creating recovery authority.

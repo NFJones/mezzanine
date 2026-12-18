@@ -219,11 +219,20 @@ impl MmpCustodyStore {
 
     /// Validates restart inventory inside the caller's same-store transaction.
     /// Its descriptive result remains private until that transaction commits.
-    #[cfg_attr(not(test), allow(dead_code))] // Dormant restart repair input.
+    #[cfg(test)]
     pub(in crate::repository) fn restart_inventory_in_snapshot(
         &self,
         transaction: &rusqlite::Transaction<'_>,
         limits: MessageAcceptanceDecodeLimits,
+    ) -> Result<RestartInventory> {
+        self.restart_inventory_with_metadata(transaction, limits, 0)
+    }
+
+    pub(super) fn restart_inventory_with_metadata(
+        &self,
+        transaction: &rusqlite::Transaction<'_>,
+        limits: MessageAcceptanceDecodeLimits,
+        metadata_base: usize,
     ) -> Result<RestartInventory> {
         let mut pending = PendingScan {
             enabled: true,
@@ -231,7 +240,7 @@ impl MmpCustodyStore {
             batch: Vec::new(),
             visitor: None,
         };
-        let inventory = self.scan_inventory(transaction, limits, &mut pending, 0)?;
+        let inventory = self.scan_inventory(transaction, limits, &mut pending, metadata_base)?;
         Ok(RestartInventory {
             inventory,
             pending: pending.found,

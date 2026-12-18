@@ -7,6 +7,10 @@ use mez_agent::messaging::{MessageNativeIncarnation, MessageServiceSnapshot};
 /// their root and waits for the actual kernel fence to become available. Native
 /// facts come from an actual original registration, never fabricated snapshot data.
 async fn checkpointed_original(fixture: &Fixture) -> MessageServiceSnapshot {
+    checkpointed_with_tail(fixture, false).await
+}
+
+async fn checkpointed_with_tail(fixture: &Fixture, interrupt: bool) -> MessageServiceSnapshot {
     let root = fixture.root();
     assert_eq!(root.observe().await.unwrap(), CustodyWorkerStatus::Idle);
     let (mut service, sender, target, _) = fixture_service();
@@ -51,10 +55,87 @@ async fn checkpointed_original(fixture: &Fixture) -> MessageServiceSnapshot {
     );
     let (snapshot, lease) = root.adopt_checkpoint().unwrap();
     drop(lease);
+    if interrupt {
+        let connection = rusqlite::Connection::open(fixture.path.join("custody.sqlite")).unwrap();
+        connection.execute_batch("CREATE TRIGGER fail_marker BEFORE INSERT ON records WHEN NEW.key LIKE '%:commit' BEGIN SELECT RAISE(ABORT,'fixture marker failure'); END;").unwrap();
+        let ticket = service
+            .prepare_acceptance(
+                &sender.agent_id,
+                envelope(&sender, &target, "interrupted"),
+                MessageScope::Session,
+                101,
+                4096,
+                None,
+            )
+            .unwrap();
+        assert_eq!(ticket.sequence(), 2);
+        root.start(&mut service, &ticket, None).unwrap();
+        assert!(matches!(
+            root.observe().await.unwrap(),
+            CustodyWorkerStatus::RetryAt(_)
+        ));
+        connection
+            .execute_batch("DROP TRIGGER fail_marker")
+            .unwrap();
+    }
     drop(service);
     drop(root);
     wait_until_unlocked(&fixture.path).await;
     snapshot
+}
+
+/// An interrupted acceptance cannot hide older committed mail or let the
+/// restarted allocator reuse its sequence. Reopening again must be read-only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_preserves_committed_mail_across_interrupted_acceptance() {
+    let fixture = Fixture::new(true);
+    let snapshot = checkpointed_with_tail(&fixture, true).await;
+    let mut prior = None;
+    for _ in 0..2 {
+        let root = gated_root(&fixture, snapshot.clone());
+        assert_eq!(
+            root.observe().await.unwrap(),
+            CustodyWorkerStatus::RecoveryAwaitingAdoption,
+            "{:?}",
+            root.failure()
+        );
+        let service = root.adopt_recovery().unwrap().into_service();
+        assert_eq!(
+            service.storage_usage().unwrap().unwrap().pending_messages,
+            1
+        );
+        assert_eq!(service.next_message_sequence(), 3);
+        if let Some(previous) = prior {
+            assert_eq!(fixture.disk(), previous);
+        }
+        prior = Some(fixture.disk());
+        drop(service);
+        drop(root);
+        wait_until_unlocked(&fixture.path).await;
+    }
+}
+
+/// A destination can decode the original but lack per-recipient custody space.
+/// In that case even the private interrupted tail must remain unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_quota_refusal_leaves_interrupted_acceptance_untouched() {
+    let fixture = Fixture::new(true);
+    let mut input = request(checkpointed_with_tail(&fixture, true).await);
+    input.limits.per_recipient_payload_bytes = 1024;
+    let before = fixture.disk();
+    let root = MmpCustodyRoot::recover(
+        fixture.path.clone(),
+        "original-session".into(),
+        Default::default(),
+        Handle::current(),
+        input,
+    );
+    assert!(matches!(
+        root.observe().await.unwrap(),
+        CustodyWorkerStatus::RecoveryRetryAt(_)
+    ));
+    assert!(root.adopt_recovery().is_err());
+    assert_eq!(fixture.disk(), before);
 }
 
 /// Keeps destination policy explicit instead of accepting checkpoint limits.

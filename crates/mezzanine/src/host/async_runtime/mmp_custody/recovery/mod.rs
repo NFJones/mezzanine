@@ -11,6 +11,7 @@ use std::sync::OnceLock;
 use std::task::Context;
 
 use crate::runtime::PreparedNativeCustodyContext;
+use crate::storage::mmp_custody::RestartPosition;
 use mez_agent::messaging::{
     MessageRecoveredNativeBinding, MessageServiceSnapshot, MessageStorageLimits,
     MessageStorageSnapshotLease,
@@ -98,8 +99,8 @@ struct Input {
     limits: MessageStorageLimits,
     retention_messages: usize,
     retention_bytes: usize,
-    /// Frozen before reconstruction; worker loss never refreshes this anchor.
-    position: OnceLock<AcceptancePlan>,
+    /// Frozen before reconstruction. Only verified abort writes may advance it.
+    position: OnceLock<Mutex<RestartPosition>>,
     identity: Arc<()>,
 }
 
@@ -380,10 +381,15 @@ fn spawn(
         let (mut service, input_lease, native_lease, native_bindings, anchor) = {
             let mut owned = fence.bind_store(&mut store)?;
             let observed = owned.store_mut().acceptance_plan(0)?;
-            let anchor = input.position.get_or_init(|| observed.clone());
-            if !observed.same_position(anchor) {
-                return Err(ownership_error());
-            }
+            let position = input
+                .position
+                .get_or_init(|| Mutex::new(RestartPosition::new(observed)));
+            // A worker panic can poison this lock. Reconcile the retained
+            // transaction witness under the kernel fence before reusing it.
+            position
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reconcile(&mut owned)?;
             if input.from_registration {
                 let observed = owned.registered_recovery_checkpoint(
                     input.retention_messages,
@@ -415,6 +421,28 @@ fn spawn(
             if let Some(probe) = &probe {
                 probe.before_write();
             }
+            let anchor = {
+                let eligible = |fact: &_| {
+                    input
+                        .native_context
+                        .as_ref()
+                        .is_some_and(|context| context.matches(fact))
+                };
+                let context = input
+                    .native_context
+                    .as_ref()
+                    .map(|context| context.recovery_context(&eligible));
+                let mut retained = position.lock().unwrap_or_else(|e| e.into_inner());
+                owned.reconcile_restart_tail(
+                    checkpoint.clone(),
+                    &scope,
+                    input.limits,
+                    (input.retention_messages, input.retention_bytes),
+                    context.as_ref(),
+                    &mut retained,
+                )?;
+                retained.anchor().clone()
+            };
             let (service, lease, native_lease, native_bindings) =
                 if let Some(context) = &input.native_context {
                     let eligible = |fact: &_| context.matches(fact);
@@ -443,7 +471,7 @@ fn spawn(
                     (service, lease, None, Vec::new())
                 };
             owned.revalidate()?;
-            if !owned.store_mut().acceptance_plan(0)?.same_position(anchor) {
+            if !owned.store_mut().acceptance_plan(0)?.same_position(&anchor) {
                 return Err(ownership_error());
             }
             (

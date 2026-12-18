@@ -17,8 +17,10 @@ use super::{history::CustodyHistory, inventory::charge, ownership::OwnedCustodyS
 
 mod native;
 mod reconstruction;
+mod restart;
 
 pub use native::NativeRecoveryContext;
+pub use restart::RestartPosition;
 
 /// Metadata reserved for one bounded source decode, ACK decisions and reader.
 /// Payload scratch has its own one-allocation, at-most-1-MiB ceiling below.
@@ -81,12 +83,26 @@ impl MmpCustodyStore {
     /// Keeps qualification and cold reconstruction under the same SQL snapshot.
     /// Additional retained candidate state and narrowed-policy headroom are
     /// charged before structural indexes or any source decoder allocates.
+    #[cfg(test)]
     fn qualify_recovery_in_snapshot(
         &self,
         checkpoint: Arc<MessageServiceSnapshot>,
         limits: MessageAcceptanceDecodeLimits,
         transaction: &rusqlite::Transaction<'_>,
         metadata_base: usize,
+    ) -> Result<CustodyRecoveryEvidence> {
+        self.qualify_history(checkpoint, limits, transaction, metadata_base, None)
+    }
+
+    /// Only the preflight may quarantine one incomplete occurrence. Strict
+    /// reconstruction always scans again and refuses any remaining stage.
+    fn qualify_history(
+        &self,
+        checkpoint: Arc<MessageServiceSnapshot>,
+        limits: MessageAcceptanceDecodeLimits,
+        transaction: &rusqlite::Transaction<'_>,
+        metadata_base: usize,
+        tail: Option<&mut Option<inventory::PendingCustodyRef>>,
     ) -> Result<CustodyRecoveryEvidence> {
         let mut count = ByteCount(0);
         serde_json::to_writer(&mut count, checkpoint.as_ref())
@@ -127,7 +143,13 @@ impl MmpCustodyStore {
         {
             return Err(invalid("original allocation changed"));
         }
-        let history = self.fold_custody_history_in_snapshot(transaction, limits, metadata)?;
+        let history = if let Some(tail) = tail {
+            let scan = self.restart_inventory_with_metadata(transaction, limits, metadata)?;
+            *tail = scan.pending;
+            self.fold_verified_inventory(transaction, limits, scan.inventory)?
+        } else {
+            self.fold_custody_history_in_snapshot(transaction, limits, metadata)?
+        };
         if !history.inventory.watermark_origin_trusted
             || history.inventory.sequence_watermark < binding.sequence_watermark
             || history.inventory.generation < binding.generation

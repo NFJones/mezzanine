@@ -24,6 +24,7 @@ struct Port<'a> {
     native_context: Option<&'a NativeRecoveryContext<'a>>,
     native_lease: Option<MessageStorageSnapshotLease>,
     transaction: Option<rusqlite::Transaction<'a>>,
+    preflight: bool,
 }
 
 /// Unpublished native/context result sharing the original cold read snapshot.
@@ -55,7 +56,7 @@ impl OwnedCustodyStore<'_> {
             limits,
             retention_messages,
             retention_bytes,
-            None,
+            (None, false),
         )?;
         Ok((result.service, result.input_lease))
     }
@@ -78,18 +79,18 @@ impl OwnedCustodyStore<'_> {
             limits,
             retention_messages,
             retention_bytes,
-            Some(context),
+            (Some(context), false),
         )
     }
 
-    fn reconstruct_common(
+    pub(super) fn reconstruct_common(
         &mut self,
         checkpoint: Arc<MessageServiceSnapshot>,
         scope: &MessageStorageScope,
         limits: MessageStorageLimits,
         retention_messages: usize,
         retention_bytes: usize,
-        native_context: Option<&NativeRecoveryContext<'_>>,
+        (native_context, preflight): (Option<&NativeRecoveryContext<'_>>, bool),
     ) -> Result<NativeReconstruction> {
         self.revalidate()?;
         let mut port = Port {
@@ -99,6 +100,7 @@ impl OwnedCustodyStore<'_> {
             native_context,
             native_lease: None,
             transaction: None,
+            preflight,
         };
         let service = MessageService::recover_storage_custody(
             scope,
@@ -176,11 +178,13 @@ impl<'a> Port<'a> {
             .connection
             .unchecked_transaction()
             .map_err(database_error)?;
-        let evidence = self.store.qualify_recovery_in_snapshot(
+        let mut tail = None;
+        let evidence = self.store.qualify_history(
             self.checkpoint.clone(),
             target.decode_limits().map_err(lower_error)?,
             &transaction,
             metadata_base,
+            self.preflight.then_some(&mut tail),
         )?;
         let held = evidence
             .history

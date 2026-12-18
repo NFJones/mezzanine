@@ -44,7 +44,7 @@ pub mod retirement_inspection;
 pub mod terminal_custody;
 pub mod terminal_handoff;
 
-pub use recovery::NativeRecoveryContext;
+pub use recovery::{NativeRecoveryContext, RestartPosition};
 
 /// Version of this private row/receipt store, independent of message snapshots.
 const SCHEMA_VERSION: i64 = 3;

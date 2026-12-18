@@ -77,6 +77,20 @@ impl MessageService {
         retention_bytes: usize,
         store: &mut impl MessageStorageRecoveryStore,
     ) -> Result<Self> {
+        let mut target =
+            Self::reserve_storage_recovery(scope, limits, retention_messages, retention_bytes)?;
+        let next_sequence = store.recover(&mut target)?;
+        target.finish_recovery(next_sequence)
+    }
+
+    /// Reserve the same scratch, policy and single payload quantum for a
+    /// fenced, unpublished restart preflight. Dropping it publishes no rows.
+    pub fn reserve_storage_recovery(
+        scope: &MessageStorageScope,
+        limits: MessageStorageLimits,
+        retention_messages: usize,
+        retention_bytes: usize,
+    ) -> Result<MessageStorageRecovery> {
         let mut service = Self::with_limits(retention_messages, retention_bytes);
         service.enable_storage_custody(scope, limits)?;
         let policy = service.storage_custody.as_ref().ok_or_else(unavailable)?;
@@ -85,7 +99,7 @@ impl MessageService {
         let payload = policy
             .cache
             .reserve(0, policy.limits.cache_payload_bytes, 0)?;
-        let mut target = MessageStorageRecovery {
+        Ok(MessageStorageRecovery {
             service,
             last_sequence: 0,
             failed: false,
@@ -95,8 +109,13 @@ impl MessageService {
             counter_metadata: 0,
             _scratch: scratch,
             _payload: payload,
-        };
-        let next_sequence = store.recover(&mut target)?;
+        })
+    }
+}
+
+impl MessageStorageRecovery {
+    fn finish_recovery(self, next_sequence: MessageSequence) -> Result<MessageService> {
+        let target = self;
         if target.failed || next_sequence == 0 || next_sequence <= target.last_sequence {
             return Err(unavailable());
         }

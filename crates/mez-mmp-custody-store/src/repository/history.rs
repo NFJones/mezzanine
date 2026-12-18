@@ -116,6 +116,17 @@ impl MmpCustodyStore {
     ) -> Result<CustodyHistory> {
         let inventory =
             self.inventory_in_snapshot_with_metadata(transaction, limits, metadata_base)?;
+        self.fold_verified_inventory(transaction, limits, inventory)
+    }
+
+    /// Restart preflight may quarantine one proved unpublished tail. All
+    /// committed rows and journal edges still pass through the same fold.
+    pub(super) fn fold_verified_inventory(
+        &self,
+        transaction: &rusqlite::Transaction<'_>,
+        limits: MessageAcceptanceDecodeLimits,
+        inventory: super::inventory::CustodyInventory,
+    ) -> Result<CustodyHistory> {
         let highest = inventory
             .occurrences
             .iter()

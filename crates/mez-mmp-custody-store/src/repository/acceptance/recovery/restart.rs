@@ -13,6 +13,20 @@ use crate::repository::{inventory::PendingCustodyRef, ownership::OwnedCustodySto
 use mez_agent::messaging::MessageAcceptanceDecodeLimits;
 
 impl OwnedCustodyStore<'_> {
+    /// Tests exercise the transaction's watermark publication directly. Do
+    /// not commit an extra plan read before a deliberately rolled-back write.
+    #[cfg(test)]
+    fn fixture_position(&mut self) -> Result<AcceptancePlan> {
+        let store = self.store_mut();
+        let state = store.checked_state(&store.connection)?;
+        Ok(AcceptancePlan {
+            store_id: store.store_id.clone(),
+            generation: state.generation.try_into().map_err(|_| changed())?,
+            sequence: 0,
+            empty_original: false,
+        })
+    }
+
     /// Declares one verified interrupted stage under its actual live root owner.
     ///
     /// Complete inventory, the absent marker, the original last batch and the
@@ -20,10 +34,23 @@ impl OwnedCustodyStore<'_> {
     /// deleted and no sender refusal or native delivery authority is returned.
     /// Any error after commit is uncertain and must be reconciled from the store.
     /// Returns the declared sequence, or `None` when no unfinished stage exists.
+    #[cfg(test)]
     pub(crate) fn declare_restart_cleanup(
         &mut self,
         limits: MessageAcceptanceDecodeLimits,
     ) -> Result<Option<u64>> {
+        let position = self.fixture_position()?;
+        self.declare_restart_at(limits, 0, &mut RestartPosition::new(position))
+    }
+
+    /// Recheck the worker's position inside the same transaction as the declaration.
+    pub(crate) fn declare_restart_at(
+        &mut self,
+        limits: MessageAcceptanceDecodeLimits,
+        metadata: usize,
+        progress: &mut RestartPosition,
+    ) -> Result<Option<u64>> {
+        let position = progress.anchor();
         self.revalidate()?;
         let result = {
             let store = self.store_mut();
@@ -32,7 +59,13 @@ impl OwnedCustodyStore<'_> {
                 rusqlite::TransactionBehavior::Immediate,
             )
             .map_err(database_error)?;
-            let inventory = store.restart_inventory_in_snapshot(&transaction, limits)?;
+            let inventory =
+                store.restart_inventory_with_metadata(&transaction, limits, metadata)?;
+            if !position.matches_store(store)
+                || inventory.inventory.generation != position.generation()
+            {
+                return Err(changed());
+            }
             let Some(PendingCustodyRef::Unfinished {
                 sequence,
                 encoded_bytes,
@@ -45,6 +78,7 @@ impl OwnedCustodyStore<'_> {
                 return Ok(None);
             };
             let generation = inventory.inventory.generation;
+            drop(inventory.inventory);
             let stage_key = format!("a1:{sequence:016x}:stage");
             let stage = read_record(&transaction, &stage_key)?.ok_or_else(changed)?;
             let unaffected = unaffected_rows_digest(&transaction, &[&stage_key])?;
@@ -81,7 +115,7 @@ impl OwnedCustodyStore<'_> {
                     value: Some(&replacement),
                 }],
             )?;
-            let after = store.restart_inventory_in_snapshot(&transaction, limits)?;
+            let after = store.restart_inventory_with_metadata(&transaction, limits, metadata)?;
             let expected = if present_chunks == 0 {
                 after.pending.is_none() && after.inventory.aborted_sequences.contains(&sequence)
             } else {
@@ -101,6 +135,7 @@ impl OwnedCustodyStore<'_> {
                 &abort,
                 &store.checked_state(&transaction)?.batch,
             )?;
+            progress.stage(store, &transaction)?;
             store.finish_transaction(transaction)?;
             Some(sequence)
         };
@@ -117,10 +152,23 @@ impl OwnedCustodyStore<'_> {
     /// `None` if no unfinished cleanup remains. A returned value grants no
     /// noncommit, allocator, sender, recipient or delivery authority; an error
     /// after commit remains uncertain and must be reconciled from the store.
+    #[cfg(test)]
     pub(crate) fn cleanup_restart_step(
         &mut self,
         limits: MessageAcceptanceDecodeLimits,
     ) -> Result<Option<(u64, usize)>> {
+        let position = self.fixture_position()?;
+        self.cleanup_restart_at(limits, 0, &mut RestartPosition::new(position))
+    }
+
+    /// Delete only a verified tail at the exact prior cleanup position.
+    pub(crate) fn cleanup_restart_at(
+        &mut self,
+        limits: MessageAcceptanceDecodeLimits,
+        metadata: usize,
+        progress: &mut RestartPosition,
+    ) -> Result<Option<(u64, usize)>> {
+        let position = progress.anchor();
         self.revalidate()?;
         let result = {
             let store = self.store_mut();
@@ -129,7 +177,13 @@ impl OwnedCustodyStore<'_> {
                 rusqlite::TransactionBehavior::Immediate,
             )
             .map_err(database_error)?;
-            let before = store.restart_inventory_in_snapshot(&transaction, limits)?;
+            let before = store.restart_inventory_with_metadata(&transaction, limits, metadata)?;
+            if !position.matches_store(store)
+                || before.inventory.generation != position.generation()
+            {
+                return Err(changed());
+            }
+            drop(before.inventory);
             let (sequence, present_chunks) = match before.pending {
                 Some(PendingCustodyRef::Aborting {
                     sequence,
@@ -160,7 +214,7 @@ impl OwnedCustodyStore<'_> {
             let replacement = abort.padded(stage.len());
             let receipt = store.commit_in_transaction(
                 &transaction,
-                before.inventory.generation,
+                position.generation(),
                 &[
                     CustodyWrite {
                         key: &stage_key,
@@ -174,7 +228,7 @@ impl OwnedCustodyStore<'_> {
                     },
                 ],
             )?;
-            let after = store.restart_inventory_in_snapshot(&transaction, limits)?;
+            let after = store.restart_inventory_with_metadata(&transaction, limits, metadata)?;
             let expected = if index == 0 {
                 after.pending.is_none() && after.inventory.aborted_sequences.contains(&sequence)
             } else {
@@ -194,6 +248,7 @@ impl OwnedCustodyStore<'_> {
                 &abort,
                 &store.checked_state(&transaction)?.batch,
             )?;
+            progress.stage(store, &transaction)?;
             store.finish_transaction(transaction)?;
             Some((sequence, index))
         };
@@ -333,6 +388,49 @@ mod tests {
             .connection
             .execute_batch("DROP TRIGGER interrupt")
             .unwrap();
+    }
+
+    /// Discard both positive results before advancing the retained owner. Only
+    /// the exact verified postimage permits a retry to adopt either write.
+    #[test]
+    fn restart_position_reconciles_lost_declaration_and_tail_commits() {
+        let fixture = Fixture::new();
+        interrupt(&fixture, false);
+        let owner = RootOwnership::acquire(&fixture.0).unwrap();
+        let mut store = MmpCustodyStore::open(&fixture.0, "session").unwrap();
+        let mut position = RestartPosition::new(store.acceptance_plan(0).unwrap());
+        let mut owned = owner.bind_store(&mut store).unwrap();
+        let initial = position.anchor().generation();
+        assert_eq!(
+            owned
+                .declare_restart_at(limits(), 0, &mut position)
+                .unwrap(),
+            Some(1)
+        );
+        position.reconcile(&mut owned).unwrap();
+        assert_eq!(position.anchor().generation(), initial + 1);
+        assert!(
+            owned
+                .cleanup_restart_at(limits(), 0, &mut position)
+                .unwrap()
+                .is_some()
+        );
+        position.reconcile(&mut owned).unwrap();
+        position.reconcile(&mut owned).unwrap();
+        assert_eq!(position.anchor().generation(), initial + 2);
+        assert!(
+            owned
+                .cleanup_restart_at(limits(), 0, &mut position)
+                .unwrap()
+                .is_some()
+        );
+        owned
+            .store_mut()
+            .connection
+            .execute_batch("DELETE FROM records WHERE key LIKE '%:stage'")
+            .unwrap();
+        assert!(position.reconcile(&mut owned).is_err());
+        assert_eq!(position.anchor().generation(), initial + 2);
     }
 
     /// After reopening without the original write, the actual owner may declare

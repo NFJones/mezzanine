@@ -18492,6 +18492,14 @@ before committing, then revalidate the root binding before reporting progress.
 The resulting sequence and remaining count are descriptive, not allocator,
 nonacceptance or delivery authority; lost results MUST be reconciled from disk.
 
+Before modifying an interrupted acceptance, the original cold worker MUST
+qualify the checkpoint, committed history and destination quotas, including
+any required private native context. Only a single verified unfinished tail
+at the persistent watermark is eligible. Each cleanup commit MUST retain its
+expected batch, watermark and row digest outside the worker so a joined loss
+can advance the original position only on an exact match. Strict recovery
+MUST run again after cleanup. Neither abort nor restart reissues the send.
+
 An MMP storage worker root MUST retain the actual opening/write handle, original
 store plan and exact lower attempt before any observer awaits completion. Dropped
 observers MUST NOT consume those handles or inputs. Tracked issuance MUST validate

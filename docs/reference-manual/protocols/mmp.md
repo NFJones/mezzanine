@@ -1265,9 +1265,9 @@ change wakeups, full quotas and crash/restart recovery remain integration work.
 
 An explicit failed-stage recovery preserves a real accepted marker if one exists.
 Otherwise it validates the original private prefix and replaces its stage header
-with a version1 `MMPABT01` abort descriptor at the same encoded length. The80-byte
-prefix binds occurrence, original/declaration generations, chunk count, encoded
-size and original-header SHA256; remaining padding must be zero. Tail chunks are
+with a version 2 `MMPABT02` abort descriptor at the same encoded length. The
+136-byte prefix binds occurrence, original/declaration generations, chunk count,
+encoded size, original header and prior cleanup digests. Padding must be zero. Tail chunks are
 then deleted in bounded exact-preimage transactions. Missing/corrupt rows, changed
 history and unknown descriptor versions fail closed. Interrupted cleanup resumes
 that same decision; it cannot switch back to acceptance. Only complete cleanup or
@@ -1275,6 +1275,12 @@ exact untouched absence qualifies a refusal for paired actor adoption. The final
 bounded metadata tombstone stays charged, and later compaction must preserve
 allocator/terminal history. Reusing the existing header cell supports cleanup at
 the database page ceiling; total physical/quota qualification remains unfinished.
+
+The internal cold worker checks that committed mail fits the destination before
+cleaning a single verified unpublished tail. A lost cleanup result must match
+the exact disk postimage before retry can advance. Recovery checks the whole
+store again, keeps the interrupted sequence reserved, and never resends it.
+This does not enable durable acceptance in ordinary sessions.
 
 The lower storage-qualified ACK path reserves the original recipient interval,
 offered cumulative prefix and endpoint clock without advancing the cursor. It
