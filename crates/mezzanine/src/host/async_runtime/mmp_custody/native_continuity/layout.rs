@@ -40,7 +40,7 @@ impl HostedLayout {
     ) -> Result<Capture> {
         let request = service
             .message_service()
-            .prepare_storage_snapshot(scope)
+            .prepare_registration_snapshot(scope)
             .map_err(lower_error)?;
         let (session, build) = service.host_checkpoint_capture();
         Ok(Capture {

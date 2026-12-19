@@ -530,28 +530,104 @@ async fn authorized_native_actions_wait_for_registration_before_source_reservati
 /// Its first usable registration must already have a recoverable layout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_local_native_registration_requires_assigned_window() {
-    hosted_window_registration(false).await;
+    hosted_window_registration(false, false).await;
 }
 
 /// Publication refusal is not registration. After recovery the actual journal
 /// reply can still be lost; that retry must not publish another checkpoint.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_local_native_window_survives_refusal_and_lost_journal_reply() {
-    hosted_window_registration(true).await;
+    hosted_window_registration(true, false).await;
 }
 
-async fn hosted_window_registration(inject: bool) {
+/// No unread obligations remain to drain when settled replay fills the full
+/// checkpoint budget. A new window must not permanently block other channels.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_local_registration_progresses_past_settled_replay() {
+    hosted_window_registration(false, true).await;
+}
+
+async fn fill_settled_replay(
+    root: &MmpCustodyRoot,
+    service: &mut MessageService,
+    sender: &SenderIdentity,
+) -> SenderIdentity {
+    let target = service.register_agent(None, None, "replay", vec![]);
+    service.subscribe(&target.agent_id).unwrap();
+    // Admission discards previously settled replay. Keep the burst pending
+    // until the full capture refuses, then settle it without another send.
+    let mut last = 0;
+    for n in 1..=1000 {
+        let mut mail = envelope(sender, &target, &format!("settled-{n}"));
+        mail.ttl_ms = None;
+        mail.payload = "x".into();
+        let ticket = service
+            .prepare_acceptance(
+                &sender.agent_id,
+                mail,
+                MessageScope::Session,
+                100,
+                4096,
+                None,
+            )
+            .unwrap();
+        root.start(service, &ticket, None).unwrap();
+        root.observe().await.unwrap();
+        root.adopt(service, None).unwrap();
+        if let Err(error) = service.prepare_storage_snapshot(root.storage_scope()) {
+            assert_eq!(
+                error.kind(),
+                mez_agent::messaging::MessageErrorKind::Capacity
+            );
+            last = ticket.sequence();
+            break;
+        }
+    }
+    assert!(last > 1 && last < 1000);
+    for first in (1..=last).step_by(16) {
+        let endpoint = (first + 15).min(last);
+        assert_eq!(
+            service
+                .receive_subscribed(&target.agent_id, 101, 16)
+                .unwrap()
+                .messages
+                .len(),
+            (endpoint - first + 1) as usize
+        );
+        let ack = service
+            .prepare_acknowledgement(&target.agent_id, endpoint, 512 * 1024)
+            .unwrap()
+            .unwrap();
+        root.start_acknowledgement(service, &ack).unwrap();
+        root.observe().await.unwrap();
+        root.adopt_acknowledgement(service).unwrap();
+    }
+    assert_eq!(
+        service.storage_usage().unwrap().unwrap().pending_messages,
+        0
+    );
+    assert!(
+        service
+            .prepare_storage_snapshot(root.storage_scope())
+            .is_err_and(|e| e.kind() == mez_agent::messaging::MessageErrorKind::Capacity)
+    );
+    target
+}
+
+async fn hosted_window_registration(inject: bool, pressure: bool) {
     use crate::storage::local_assignment::{
         LocalAssignmentCheckpoint, LocalAssignmentReservationRequest,
         LocalSessionAssignmentRepository,
     };
     use crate::storage::snapshot::SnapshotRepository;
     let fixture = Fixture::new(true);
-    let (_handle, mut actor, _, _, sender, primary) =
+    let (_handle, mut actor, root, _, sender, primary) =
         actor_fixture_with_transcript(&fixture, mez_agent::ApprovalPolicy::AutoAllow, true).await;
-    actor
-        .enable_message_payload_spill(Default::default())
-        .unwrap();
+    let mut limits = mez_agent::messaging::MessageStorageLimits::default();
+    if pressure {
+        limits.metadata_bytes = 5 * 1024 * 1024;
+    }
+    actor.enable_message_payload_spill(limits).unwrap();
     let sessions = LocalSessionAssignmentRepository::new(fixture.path.join("assignments"));
     let snapshots = SnapshotRepository::new(fixture.path.join("host-checkpoints"));
     let id = actor.service.session().id.to_string();
@@ -589,6 +665,15 @@ async fn hosted_window_registration(inject: bool) {
     actor
         .bind_hosted_layout(sessions.clone(), snapshots.clone(), active.boot_generation)
         .unwrap();
+    let unrelated = if pressure {
+        for _ in 0..4 {
+            actor.poll_message_custody_for_tests();
+            actor.observe_message_custody_for_tests().await.unwrap();
+        }
+        Some(fill_settled_replay(&root, actor.service.message_service_mut(), &sender).await)
+    } else {
+        None
+    };
     actor
         .service
         .session_mut_for_tests()
@@ -632,11 +717,15 @@ async fn hosted_window_registration(inject: bool) {
         })
         .expect("queued private metadata");
     assert!(records.iter().any(|record| record.pane_id == pane.as_str()));
-    let mut original = envelope(&sender, &peer, "held-until-private-registration");
+    let mut original = envelope(
+        &sender,
+        unrelated.as_ref().unwrap_or(&peer),
+        "held-until-private-registration",
+    );
     original.ttl_ms = None;
     original.payload = "first private message".into();
     let sequence = actor.service.message_service().next_message_sequence();
-    if !inject {
+    if !inject && !pressure {
         // The initial pane may have an earlier durable record. Only withhold
         // the new pane, so the first registration can make real progress.
         let earlier = records
@@ -704,7 +793,7 @@ async fn hosted_window_registration(inject: bool) {
     store
         .save_agent_session_metadata_checkpoint(&id, &records)
         .unwrap();
-    if !inject {
+    if !inject && !pressure {
         tokio::time::sleep(Duration::from_millis(1050)).await;
     }
     if inject {
@@ -787,6 +876,7 @@ async fn hosted_window_registration(inject: bool) {
     let saved = snapshots
         .inspect_payload(&current.checkpoint.unwrap().snapshot_id)
         .unwrap();
+    assert!(recorded, "registration stalled at sequence {sequence}");
     if !inject {
         let ticket = actor
             .service
@@ -801,9 +891,23 @@ async fn hosted_window_registration(inject: bool) {
             )
             .unwrap();
         assert_eq!(ticket.sequence(), sequence);
+        root.start(actor.service.message_service_mut(), &ticket, None)
+            .unwrap();
+        root.observe().await.unwrap();
+        root.adopt(actor.service.message_service_mut(), None)
+            .unwrap();
+        assert_eq!(
+            actor
+                .service
+                .message_service()
+                .storage_usage()
+                .unwrap()
+                .unwrap()
+                .pending_messages,
+            1
+        );
     }
     actor.service.terminate_all_pane_processes().unwrap();
-    assert!(recorded);
     assert!(
         current.assignment_generation > active.assignment_generation,
         "registration published under the old layout"
@@ -815,16 +919,49 @@ async fn hosted_window_registration(inject: bool) {
             .flat_map(|window| &window.panes)
             .any(|p| p.pane_id == pane.as_str())
     );
+    let checkpoint = saved.message_state.unwrap();
+    let data = checkpoint.storage_snapshot.as_ref().unwrap();
     assert!(
-        saved
-            .message_state
-            .unwrap()
-            .storage_snapshot
-            .unwrap()
-            .native
+        data.native
             .iter()
             .any(|n| n.agent_id == peer.agent_id.as_str())
     );
+    if pressure {
+        assert!(data.sources.is_empty());
+        assert_eq!(checkpoint.next_sequence, sequence);
+        assert_eq!(
+            data.binding.as_ref().unwrap().sequence_watermark,
+            sequence - 1
+        );
+        let before = fixture.disk();
+        drop((actor, root, _handle));
+        wait_until_unlocked(&fixture.path).await;
+        let recovered = MmpCustodyRoot::recover(
+            fixture.path.clone(),
+            "original-session".into(),
+            Default::default(),
+            Handle::current(),
+            CustodyRecoveryRequest {
+                checkpoint: Some(checkpoint),
+                limits,
+                retention_messages: 1000,
+                retention_bytes: 1024 * 1024,
+            },
+        );
+        assert_eq!(
+            recovered.observe().await.unwrap(),
+            CustodyWorkerStatus::RecoveryAwaitingAdoption,
+            "{:?}",
+            recovered.failure()
+        );
+        let service = recovered.adopt_recovery().unwrap().into_service();
+        assert_eq!(service.next_message_sequence(), sequence + 1);
+        assert_eq!(
+            service.storage_usage().unwrap().unwrap().pending_messages,
+            1
+        );
+        assert_eq!(fixture.disk(), before);
+    }
 }
 
 /// Tracked normal policy-planned sends install their exact request receipt before

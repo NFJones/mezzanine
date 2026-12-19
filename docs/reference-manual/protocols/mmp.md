@@ -548,6 +548,10 @@ namespace/shell incarnation tuples. Bodies remain in the original store. Current
 raw discovery and connection credentials are excluded. A genuine duplicate lookup
 after TTL expiry may retain an `expired` receipt; checkpoints preserve that status
 and its original finite TTL rather than reject the retained original.
+Private registration checkpoints omit settled replay-only entries so a new
+pane need not wait for another send to clear that cache. They keep every
+pending message, including all slots of partially settled fanout. This does
+not evict live replay or change which originals and journals recovery checks.
 
 Active pane/conversation metadata rows also preserve the actual shell incarnation
 in version8. Versions1 through7 retain unknown native identity during migration;

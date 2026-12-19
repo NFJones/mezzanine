@@ -14,6 +14,11 @@ impl MessageAcceptanceStore for Store {
         Ok(())
     }
 }
+impl MessageAcknowledgementStore for Store {
+    fn commit(&mut self, _: &MessageAcknowledgementWrite) -> Result<()> {
+        Ok(())
+    }
+}
 impl MessageStorageSnapshotStore for Store {
     fn verify(&mut self, request: &MessageStorageSnapshotWrite) -> Result<MessageStorageBinding> {
         Ok(MessageStorageBinding {
@@ -102,6 +107,84 @@ fn capture(service: &MessageService, scope: &MessageStorageScope) -> MessageServ
     let request = service.prepare_storage_snapshot(scope).unwrap();
     let verified = request.write().verify(&mut Store).unwrap();
     request.finish(verified).unwrap().0
+}
+
+/// Omit only fully settled replay. One positive fanout slot must not hide the
+/// unread sibling, its offer/ACK state, or the original native registration.
+#[test]
+fn registration_projection_keeps_exact_partial_fanout_and_live_history() {
+    let (mut service, scope, sender, _) = scene();
+    let fast = service.register_agent(None, None, "worker", vec![]);
+    let slow = service.register_agent(None, None, "worker", vec![]);
+    service.subscribe(&fast.agent_id).unwrap();
+    service.subscribe(&slow.agent_id).unwrap();
+    for (id, recipient) in [
+        ("settled", Recipient::Agent(fast.agent_id.clone())),
+        ("partial", Recipient::Role("worker".into())),
+    ] {
+        let mail = Envelope {
+            protocol: MMP_PROTOCOL,
+            id: id.into(),
+            message_type: "send".into(),
+            time: "original".into(),
+            sender: sender.clone(),
+            recipient,
+            correlation_id: None,
+            ttl_ms: Some(500),
+            content_type: "text/plain".into(),
+            payload: id.into(),
+            extension_fields: vec![],
+        };
+        let ticket = service
+            .prepare_acceptance(
+                &sender.agent_id,
+                mail,
+                MessageScope::Session,
+                10,
+                4096,
+                None,
+            )
+            .unwrap();
+        let write = service
+            .begin_storage_acceptance_write(&ticket, &scope)
+            .unwrap();
+        let MessageAcceptanceWriteOutcome::Committed(commit) = write.persist(&mut Store) else {
+            panic!("test port must commit")
+        };
+        service.publish_acceptance(&commit).unwrap();
+    }
+    assert_eq!(
+        service
+            .receive_subscribed(&fast.agent_id, 20, 10)
+            .unwrap()
+            .messages
+            .len(),
+        2
+    );
+    let ack = service
+        .prepare_acknowledgement(&fast.agent_id, 3, 512 * 1024)
+        .unwrap()
+        .unwrap();
+    let write = service
+        .begin_storage_acknowledgement_write(&ack, &scope)
+        .unwrap();
+    let MessageAcknowledgementWriteOutcome::Committed(commit) = write.persist(&mut Store) else {
+        panic!("test ACK must commit")
+    };
+    service.publish_acknowledgement(&commit).unwrap();
+    let full = capture(&service, &scope);
+    let mut expected = full.clone();
+    let rows = &mut expected.storage_snapshot.as_mut().unwrap().sources;
+    assert_eq!(rows.len(), 3);
+    let settled = rows.remove(1);
+    assert!(!settled.pending && settled.replay && settled.acknowledged == [true]);
+    assert!(rows[1].pending && rows[1].replay);
+    assert_eq!(rows[1].acknowledged.len(), 2);
+    assert_eq!(rows[1].acknowledged.iter().filter(|ack| **ack).count(), 1);
+    let request = service.prepare_registration_snapshot(&scope).unwrap();
+    let verified = request.write().verify(&mut Store).unwrap();
+    assert_eq!(request.finish(verified).unwrap().0, expected);
+    assert_eq!(capture(&service, &scope), full);
 }
 
 /// Genuinely cold input cannot be generically snapshotted, but its opaque original

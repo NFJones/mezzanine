@@ -94,7 +94,8 @@ pub struct MessageStorageSnapshot {
     pub binding: Option<MessageStorageBinding>,
     /// Sorted current native namespace tuples; raw endpoints are excluded.
     pub native: Vec<MessageNativeCheckpoint>,
-    /// Sorted unique original references in the replay/custody union.
+    /// Sorted unique original references. Hosted registration captures may
+    /// exclude settled replay-only rows, never outstanding custody.
     pub sources: Vec<MessageStorageSourceSnapshot>,
 }
 
@@ -181,6 +182,24 @@ impl MessageService {
         &self,
         scope: &MessageStorageScope,
     ) -> Result<MessageStorageSnapshotRequest> {
+        self.capture_storage_snapshot(scope, &self.queued_by_sequence)
+    }
+
+    /// Private hosted registration needs every outstanding source, but must
+    /// not depend on a later send to evict settled replay. The original store
+    /// still owns all history; this read neither retires nor acknowledges it.
+    pub fn prepare_registration_snapshot(
+        &self,
+        scope: &MessageStorageScope,
+    ) -> Result<MessageStorageSnapshotRequest> {
+        self.capture_storage_snapshot(scope, &self.pending)
+    }
+
+    fn capture_storage_snapshot(
+        &self,
+        scope: &MessageStorageScope,
+        rows: &std::collections::BTreeMap<MessageSequence, Arc<QueuedEnvelope>>,
+    ) -> Result<MessageStorageSnapshotRequest> {
         self.require_storage_scope(Some(scope))?;
         if self.storage_custody.is_none()
             || self.admission.is_some()
@@ -202,7 +221,7 @@ impl MessageService {
                 .saturating_add(2048)
                 .saturating_add(id.as_str().len().saturating_mul(8));
         }
-        for row in self.queued_by_sequence.values() {
+        for row in rows.values() {
             bytes = bytes
                 .saturating_add(512)
                 .saturating_add(row.envelope.id.len().saturating_mul(4));
@@ -259,9 +278,10 @@ impl MessageService {
             })
             .collect();
         floors.sort_by(|a, b| a.recipient.cmp(&b.recipient));
-        let replay: HashSet<_> = self.queue.iter().map(|r| r.sequence).collect();
+        // Replay is ordered by acceptance. Do not allocate an unbudgeted set
+        // containing rows outside the registration projection.
         let mut sources = Vec::new();
-        for row in self.queued_by_sequence.values() {
+        for row in rows.values() {
             let receipt = self
                 .accepted_messages
                 .get(&row.envelope.id)
@@ -272,7 +292,10 @@ impl MessageService {
                 payload_bytes: row.envelope.payload_bytes,
                 accepted_at_ms: row.accepted_at_ms,
                 ttl_ms: row.envelope.ttl_ms,
-                replay: replay.contains(&row.sequence),
+                replay: self
+                    .queue
+                    .binary_search_by_key(&row.sequence, |r| r.sequence)
+                    .is_ok(),
                 pending: self.pending.contains_key(&row.sequence),
                 delivery: MessageDeliverySnapshot {
                     accepted: receipt.delivery.accepted,

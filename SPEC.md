@@ -19237,6 +19237,12 @@ incarnation. Canonical payloads MUST remain in the original store; neither a
 copied body nor an empty substitute envelope may appear in this message state.
 Only current native discovery/presence/subscription facts are included; raw
 connection registrations and reconnect credentials MUST NOT be captured.
+For the private hosted registration barrier only, the capture MAY omit settled
+replay-only occurrences. It MUST include every pending occurrence with all its
+slots and exact replay membership, and preserve the allocator, registration
+floors and native facts. Omission MUST NOT change live history, imply ACK or
+retirement, or exempt any original from full store and journal qualification
+on recovery. Ordinary captures still include the replay/custody union.
 
 The original root MUST verify every referenced committed source SHA256 in one
 read-only SQLite snapshot on its serialized, owned blocking lane before snapshot
