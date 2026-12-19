@@ -1062,6 +1062,7 @@ mod raw_expiry;
 mod raw_retirement;
 mod terminal_layout;
 
+mod hosted_crash;
 mod native_actions;
 
 mod payload_load;

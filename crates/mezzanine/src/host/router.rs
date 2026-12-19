@@ -2180,7 +2180,7 @@ fn follow_up_instant_unix_seconds(record_updated_at_unix_seconds: u64) -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
@@ -2570,7 +2570,9 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    fn offline_custody_router(config: HostSessionRouterConfig) -> HostSessionRouter {
+    pub(in crate::host) fn offline_custody_router(
+        config: HostSessionRouterConfig,
+    ) -> HostSessionRouter {
         let mut router = HostSessionRouter::new(config);
         router.supervisor.qualify_local_custody_for_tests();
         router
@@ -3574,7 +3576,7 @@ mod tests {
         }
     }
 
-    fn test_config(root: &std::path::Path) -> HostSessionRouterConfig {
+    pub(in crate::host) fn test_config(root: &std::path::Path) -> HostSessionRouterConfig {
         HostSessionRouterConfig {
             runtime_root: root.join("runtime"),
             owner_uid: crate::runtime::current_effective_uid(),
