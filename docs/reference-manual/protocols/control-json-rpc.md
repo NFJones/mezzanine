@@ -720,6 +720,32 @@ refused with
 fails closed. Inherited launcher MEZ, ancestry or cwd cannot prove a shared
 server's requesting client. No invocation bytes enter diagnostics or transport.
 
+`agent/external/pairing-probe` accepts only `launch_token` over uninitialized
+same-UID Unix ingress and returns the bounded protocol/server-instance and
+original-association identity used by the fixed helper for sticky selection;
+wrong-UID, wrong-root, invalid/expired receipt and initialized connections are
+rejected. `agent/external/codex-paired` is the equivalent restricted uninitialized
+method for a verified app-server-child helper: it accepts `launch_token`,
+`pairing_generation`, `server_instance`, `external_session_id`, fixed `event`
+(SessionStart/UserPromptSubmit/Stop/PermissionRequest/PreToolUse/PostToolUse/
+Interrupt/SessionEnd/SubagentStart/SubagentStop/PreModelRequest/PostModelRequest),
+optional bounded `turn_id`/`agent_id`/`session_boundary`/`counters`, and for the
+paired relink worker only `worker`, `daemon_pid` and `daemon_start_token`.
+SessionStart requires an unchanged valid boundary; PostModelRequest counters omit
+unavailable usage explicitly. The server re-proves same-UID writer credentials,
+receipt ownership/root, current server instance and app-server daemon topology
+before admitting a detached server-scoped observational identity. No pane row is
+required after handoff. Responses contain only bounded identity/status, durable
+ledger ACK fields for model requests, or explicit unavailable reasons/coverage
+gaps; no vendor content, credentials or paths are returned. Paired source state
+is daemon/receipt-keyed so a successor server verifies the same request/outcome
+markers in the shared config-root accounting ledger and never duplicates expense
+or lifecycle effects. Wrong UID, config root, protocol, forged/malformed receipt
+and stale or reused process identities fail closed. Worker delivery is accepted
+only after verifying the claimed live daemon incarnation/topology; it grants no
+additional authority. `agent/external/codex-observe` remains the direct curated
+path and continues to refuse known shared app-server topologies.
+
 Daemon presentation sequences advance only for changed main lifecycle facts.
 Per-source ingress tickets remain held through actor settlement; native workers
 wait within existing deadlines without blocking the actor. Model plans must be

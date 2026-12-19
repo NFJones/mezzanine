@@ -1644,6 +1644,7 @@ mod tests {
             window: "@native".into(),
             pane: "%native".into(),
             term: "xterm".into(),
+            pairing: String::new(),
         };
         let pid = manager
             .spawn_for_pane(

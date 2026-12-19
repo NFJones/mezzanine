@@ -250,6 +250,9 @@ pub(super) fn spawn_pane_process_retained(
     command.env("MEZ_WINDOW", &environment.window);
     command.env("MEZ_PANE", &environment.pane);
     command.env("TERM", &environment.term);
+    if !environment.pairing.is_empty() {
+        command.env("MEZ_PAIRING", &environment.pairing);
+    }
     command.env("GIT_OPTIONAL_LOCKS", "0");
     for (key, value) in launch.environment() {
         command.env(key, value);
@@ -355,6 +358,12 @@ fn pane_launch_environment(
         (b"GIT_OPTIONAL_LOCKS".as_slice(), b"0".as_slice()),
     ] {
         entries.insert(key.to_vec(), value.to_vec());
+    }
+    if !environment.pairing.is_empty() {
+        entries.insert(
+            b"MEZ_PAIRING".to_vec(),
+            environment.pairing.as_bytes().to_vec(),
+        );
     }
     for (key, value) in launch.environment() {
         entries.insert(key.as_bytes().to_vec(), value.as_bytes().to_vec());

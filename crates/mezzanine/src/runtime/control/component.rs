@@ -42,6 +42,8 @@ pub(crate) struct RuntimeControlComponent {
     external_usage: Box<super::external_usage::ExternalUsageProjection>,
     /// Original readiness reservations/cache, distinct from lifecycle credentials.
     external_usage_begins: Box<super::external_usage_requests::ExternalUsageBegins>,
+    /// Server-scoped app-server pairings; distinct from disposable pane bindings.
+    server_paired: super::server_paired::ServerPairedRegistry,
 }
 
 /// Exact-client authority retained for one short-lived Unix event handshake.
@@ -100,12 +102,21 @@ impl RuntimeControlComponent {
             external_sources,
             external_usage: Default::default(),
             external_usage_begins: Default::default(),
+            server_paired: Default::default(),
         }
     }
 
     /// Returns bounded external launch and registration state.
     pub(super) fn external_agents(&self) -> &super::external_agents::ExternalAgentRegistry {
         &self.external_agents
+    }
+
+    pub(super) fn server_paired(&self) -> &super::server_paired::ServerPairedRegistry {
+        &self.server_paired
+    }
+
+    pub(super) fn server_paired_mut(&mut self) -> &mut super::server_paired::ServerPairedRegistry {
+        &mut self.server_paired
     }
 
     /// Returns actor-owned external lifecycle state for mutation.

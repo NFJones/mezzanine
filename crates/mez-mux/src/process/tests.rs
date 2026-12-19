@@ -43,6 +43,7 @@ fn test_environment() -> PaneProcessEnvironment {
         window: "@1".to_string(),
         pane: "%1".to_string(),
         term: "mez-pane".to_string(),
+        pairing: String::new(),
     }
 }
 

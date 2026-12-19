@@ -583,6 +583,7 @@ pub fn pane_environment_with_term(
         window: window_id.to_string(),
         pane: pane_id.to_string(),
         term: term.to_string(),
+        pairing: String::new(),
     })
 }
 /// Runs the non empty path operation for this subsystem.

@@ -4629,13 +4629,42 @@ impl RuntimeSessionService {
         self.process
             .pane_terminal_progress
             .remove(descriptor.pane_id.as_str());
-        let environment = pane_environment_with_term(
+        let mut environment = pane_environment_with_term(
             self.session.socket_path(),
             &self.session.id,
             &descriptor.window_id,
             &descriptor.pane_id,
             &self.process.settings.terminal_term,
         )?;
+        if let (Some(config_root), Some(runtime_root)) = (
+            self.integration.config_root(),
+            self.session.socket_path().parent(),
+        ) {
+            let server_pid = std::process::id();
+            let server_start = mez_mux::process::process_parent_identity_for_pid(server_pid)
+                .map_or(0, |identity| identity.start_token);
+            let created_at = self.session.created_at_unix_seconds();
+            let server_instance = crate::integrations::harness_pairing::server_instance_id(
+                server_pid,
+                server_start,
+                self.session.id.as_str(),
+                created_at,
+            );
+            if let Ok(envelope) = crate::integrations::harness_pairing::create_launch_envelope(
+                config_root,
+                runtime_root,
+                self.session.socket_path(),
+                self.session.id.as_str(),
+                descriptor.window_id.as_str(),
+                descriptor.pane_id.as_str(),
+                &server_instance,
+                server_pid,
+                server_start,
+                created_at,
+            ) {
+                environment.pairing = envelope;
+            }
+        }
         let runtime_managed_pane = matches!(
             purpose,
             RuntimePaneProcessPurpose::AgentOwned {

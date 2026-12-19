@@ -1408,6 +1408,41 @@ guard before source ownership, readiness or expense. Full native incarnation,
 writer and pane ancestry proof remains mandatory for all other modes. Bootstrap
 MUST distinguish installation/runtime verification from the fixed shared-server
 association limitation, without forcing --no-daemon or changing vendor mode.
+
+Server-scoped Codex pairing supersedes requesting-client identification for
+verified app-server daemons. Pane launch exports a bounded owner-private launch
+association (opaque receipt token plus original Mez server instance,
+session/window/pane and shared config/runtime roots) inherited by the vendor
+daemon environment; receipts and pairing state MUST be owner-only, bounded,
+atomic, and never logged or placed in argv. The fixed helper pairs the persistent
+app-server process incarnation (kernel UID/PID/native start identity), never the
+short-lived hook child or a foreground client. Sticky daemon-keyed pairing keeps
+the exact original Mez server while alive; a newer server MUST NOT displace it.
+Only confirmed endpoint disappearance or server-instance identity replacement
+may fail over deterministically to the newest compatible same-UID live server
+(server started time descending, registry creation time descending, last attach
+descending, session ID ascending) whose launch receipt, protocol, config,
+accounting and trust root match. Transient timeout or overload MUST NOT switch
+targets. When no eligible server exists, the helper records waiting and retains
+bounded immutable normalized observations in an owner-private spool; an on-demand
+per-daemon singleton worker relinks when a server appears, flushes in order until
+typed durable ACK, and exits on idle, bounded lifetime or daemon death. Spools
+retain only normalized lifecycle/model metadata with stable event/report IDs,
+never prompts, paths, tool content, credentials or transcripts.
+
+Server acceptance of `agent/external/codex-paired` (and the bounded read-only
+`agent/external/pairing-probe`) MUST require uninitialized same-UID Unix ingress,
+confirmed writer identity, a matching owner-private receipt/root, and native
+helper ancestry to the persistent app-server topology. Verified paired sources
+are detached server-scoped observational identities with no live successor pane
+requirement and no input, approval, continuation, provider replay, transcript or
+PTY authority. They retain a stable shared config-root source owner across
+server handoff, shared-ledger request/outcome dedup, Pre/Post custody, bounded
+child turn/start fences, sequential session boundaries, stale-owner fencing,
+explicit coverage gaps when reconciliation is impossible, and retirement on
+SessionEnd or daemon death. Existing direct curated Codex hook behavior remains
+unchanged; the shared-server refusal continues to apply to unpaired direct
+callbacks.
 Ordinary Codex hook fields MUST NOT be treated as request accounting: the inspected
 SessionStart/UserPromptSubmit/Stop/SessionEnd schemas provide lifecycle IDs and
 selected-model metadata, not token counters. Separate OTEL `response.completed`

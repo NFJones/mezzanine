@@ -387,6 +387,8 @@ pub(crate) const PRIMARY_CONTROL_METHODS: &[&str] = &[
     "agent/external/helper-presentation",
     "agent/external/helper-observe",
     "agent/external/codex-observe",
+    "agent/external/codex-paired",
+    "agent/external/pairing-probe",
     "agent/external/copilot-observe",
     "agent/external/copilot-attach",
     "agent/external/copilot-pulse",

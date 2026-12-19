@@ -10,6 +10,7 @@ mod curated_usage_gaps;
 mod helper_accounting;
 mod opencode_ordinary;
 mod root_replacement;
+mod server_pairing;
 mod settlement;
 mod source_activation;
 mod source_activation_fixture;

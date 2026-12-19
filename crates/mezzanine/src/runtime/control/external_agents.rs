@@ -663,7 +663,14 @@ impl RuntimeSessionService {
             .filter_map(|binding| binding.enrollment.as_mut())
             .map(|source| usize::from(source.take_codex_visibility_change()))
             .sum::<usize>();
-        retired.len().saturating_add(visibility_changes)
+        let paired_before = self.control.server_paired().bindings.len();
+        self.cleanup_server_paired();
+        let paired_retired =
+            paired_before.saturating_sub(self.control.server_paired().bindings.len());
+        retired
+            .len()
+            .saturating_add(visibility_changes)
+            .saturating_add(paired_retired)
     }
 
     /// Keeps bounded lease and non-authorizing creator-fence cleanup active;
@@ -671,6 +678,7 @@ impl RuntimeSessionService {
     pub(crate) fn external_agent_cleanup_needed(&self) -> bool {
         !self.control.external_agents().bindings.is_empty()
             || !self.control.external_sources().is_empty()
+            || self.server_paired_cleanup_needed()
             || !self
                 .control
                 .external_agents()
@@ -683,6 +691,7 @@ impl RuntimeSessionService {
     /// No capability survives restart, so restored metadata cannot revive a run.
     pub(crate) fn retire_unbound_external_message_identities(&mut self) {
         self.retire_all_external_source_anchors();
+        self.retire_all_server_paired_sources();
         self.invalidate_external_enrollment_admissions();
         let identities = self
             .control
@@ -745,7 +754,7 @@ impl RuntimeSessionService {
     /// Supplies administrative metadata independently of native shell sessions.
     pub(crate) fn external_agent_rows(&self) -> Vec<serde_json::Value> {
         let now = current_unix_seconds();
-        self.control.external_agents().bindings.values().filter_map(|binding| {
+        let mut rows = self.control.external_agents().bindings.values().filter_map(|binding| {
             let registration = binding.registration.as_ref()?;
             if !binding.has_current_telemetry(now) || !self.pane_process_identity_is_current(&binding.pane_id, &binding.process) { return None; }
             let descriptor = self.find_pane_descriptor(&binding.pane_id)?;
@@ -757,7 +766,9 @@ impl RuntimeSessionService {
                 "status_source":"external-reported",
                 "telemetry_health":binding.telemetry_health(),"usage_coverage":binding.usage_coverage(),
                 "presence_source":"renewable-telemetry-lease","controls":[],"native":false}))
-        }).collect()
+        }).collect::<Vec<_>>();
+        rows.extend(self.server_paired_rows());
+        rows
     }
 
     /// Joins external rows to an already-authorized native control response.

@@ -667,6 +667,29 @@ pub(super) const CONTROL_METHOD_REGISTRY: &[ControlMethodSpec] = &[
         ]),
     },
     ControlMethodSpec {
+        method: "agent/external/pairing-probe",
+        dispatch: ControlDispatchKind::ExternalAgent,
+        params_schema: ControlParamsSchema::Allowed(&["launch_token"]),
+    },
+    ControlMethodSpec {
+        method: "agent/external/codex-paired",
+        dispatch: ControlDispatchKind::ExternalAgent,
+        params_schema: ControlParamsSchema::Allowed(&[
+            "launch_token",
+            "pairing_generation",
+            "server_instance",
+            "external_session_id",
+            "event",
+            "turn_id",
+            "agent_id",
+            "session_boundary",
+            "counters",
+            "worker",
+            "daemon_pid",
+            "daemon_start_token",
+        ]),
+    },
+    ControlMethodSpec {
         method: "agent/external/copilot-pulse",
         dispatch: ControlDispatchKind::ExternalAgent,
         params_schema: ControlParamsSchema::Allowed(&[

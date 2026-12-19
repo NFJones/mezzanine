@@ -116,6 +116,7 @@ pub(crate) use frozen_replay::{RuntimeFrozenReplayCopySource, RuntimeFrozenRepla
 pub(crate) use history_source::RuntimeAgentHistorySource;
 mod external_usage_requests;
 pub(crate) use external_usage_requests::ExternalUsageBeginWork;
+mod server_paired;
 use mez_agent::{
     SkillDocument, insert_context_block_by_placement, is_valid_skill_name,
     parse_skill_prompt_invocation, project_guidance_context_block, skill_context_text,
@@ -1366,6 +1367,29 @@ impl RuntimeSessionService {
                 return runtime_json_rpc_error("null", error.kind(), error.message());
             }
         };
+
+        if matches!(
+            request.method.as_str(),
+            "agent/external/pairing-probe" | "agent/external/codex-paired"
+        ) {
+            let result = if request.method == "agent/external/pairing-probe" {
+                let params = request
+                    .params
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str(raw).ok())
+                    .unwrap_or(serde_json::Value::Null);
+                self.pairing_probe(&params, connection)
+            } else {
+                self.codex_paired_observe(&request, connection)
+            };
+            return match result {
+                Ok(result) => format!(
+                    r#"{{"jsonrpc":"2.0","id":{},"result":{result}}}"#,
+                    request.id
+                ),
+                Err(error) => runtime_json_rpc_error(&request.id, error.kind(), error.message()),
+            };
+        }
 
         if matches!(
             request.method.as_str(),

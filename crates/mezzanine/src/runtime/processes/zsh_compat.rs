@@ -737,6 +737,7 @@ mod tests {
             window: "w1".to_string(),
             pane: "p1".to_string(),
             term: "xterm-256color".to_string(),
+            pairing: String::new(),
         }
     }
 

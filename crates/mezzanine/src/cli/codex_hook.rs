@@ -10,28 +10,60 @@
 
 use super::{MezError, Result, SocketSelection, Write};
 use crate::integrations::bootstrap::codex::{self, Observation};
+use crate::integrations::harness_pairing::{
+    self, LaunchEnvelope, PROTOCOL, PairingState, ProbeOutcome, ProbeReply,
+};
+use crate::storage::registry::{SessionRecord, SessionRegistry};
+use mez_mux::process::ProcessParentIdentity;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+const WORKER_ENV_DAEMON_PID: &str = "MEZ_PAIRING_DAEMON_PID";
+const WORKER_ENV_DAEMON_START: &str = "MEZ_PAIRING_DAEMON_START";
+const MAX_CANDIDATES: usize = 8;
 
 /// Runs exact fixed argv before HOME/config/CPU discovery using only a bounded
 /// current-thread I/O runtime. Missing route/runtime/input is neutral telemetry
 /// loss, not an ordinary CLI error. Non-exact argv retains normal CLI startup.
 pub(crate) fn run_internal_process(arguments: &[std::ffi::OsString]) -> Option<u8> {
-    if arguments.len() != 2 || arguments[1] != "codex-hook" {
+    if arguments.len() != 2 {
+        return None;
+    }
+    if arguments[1] == "codex-pairing-worker" {
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            return Some(1);
+        };
+        return Some(u8::from(runtime.block_on(run_pairing_worker()).is_err()));
+    }
+    if arguments[1] != "codex-hook" {
         return None;
     }
     let mut stdout = std::io::stdout();
+    let pairing = std::env::var(harness_pairing::ENV_VAR).ok();
     let discovery = std::env::var_os("MEZ");
-    if let Ok(Some(socket)) = super::env::socket_selection_from_mez(discovery.as_ref())
+    let socket = match super::env::socket_selection_from_mez(discovery.as_ref()) {
+        Ok(Some(socket)) => Some(socket),
+        _ => None,
+    };
+    if (pairing.as_deref().is_some_and(|value| !value.is_empty()) || socket.is_some())
         && let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
     {
-        let pane = std::env::var("MEZ_PANE").ok();
-        return Some(u8::from(
-            runtime
-                .block_on(run(&socket, pane.as_deref(), &mut stdout))
-                .is_err(),
-        ));
+        let result = if let Some(pairing) = pairing.as_deref().filter(|value| !value.is_empty()) {
+            runtime.block_on(run_paired(pairing, &mut stdout))
+        } else {
+            let pane = std::env::var("MEZ_PANE").ok();
+            match socket.as_ref() {
+                Some(socket) => runtime.block_on(run(socket, pane.as_deref(), &mut stdout)),
+                None => Ok(()),
+            }
+        };
+        return Some(u8::from(result.is_err()));
     }
     let _ = super::harness_event::read_input_from(&std::io::stdin(), Duration::from_millis(250));
     Some(u8::from(writeln!(stdout, "{{}}").is_err()))
@@ -172,6 +204,671 @@ fn request(bytes: &[u8], pane: &str) -> Result<Option<String>> {
     let parsed = crate::control::parse_json_rpc_request(&body)?;
     crate::control::validate_control_method_params_schema(&parsed)?;
     Ok(Some(body))
+}
+
+enum PairedSelection {
+    Target { socket: PathBuf, reply: ProbeReply },
+    Transient,
+    NoServer,
+    Rejected,
+}
+
+fn paired_daemon() -> Option<ProcessParentIdentity> {
+    let self_pid = std::process::id();
+    let helper = mez_mux::process::process_parent_identity_for_pid(self_pid)?;
+    let daemon_pid = helper.parent_process_id;
+    if daemon_pid == 0 {
+        return None;
+    }
+    let daemon = mez_mux::process::process_parent_identity_for_pid(daemon_pid)?;
+    let refused = mez_mux::process::process_argument_refusal_for_pid(
+        daemon.process_id,
+        codex::topology::shared_server,
+    )?;
+    if !refused
+        || mez_mux::process::process_parent_identity_for_pid(self_pid) != Some(helper)
+        || mez_mux::process::process_parent_identity_for_pid(daemon_pid) != Some(daemon)
+    {
+        return None;
+    }
+    Some(daemon)
+}
+
+fn worker_daemon() -> Option<ProcessParentIdentity> {
+    let pid = std::env::var(WORKER_ENV_DAEMON_PID)
+        .ok()?
+        .parse::<u32>()
+        .ok()?;
+    let start = std::env::var(WORKER_ENV_DAEMON_START)
+        .ok()?
+        .parse::<u64>()
+        .ok()?;
+    let daemon = mez_mux::process::process_parent_identity_for_pid(pid)?;
+    if daemon.process_id != pid || daemon.start_token != start {
+        return None;
+    }
+    let refused =
+        mez_mux::process::process_argument_refusal_for_pid(pid, codex::topology::shared_server)?;
+    refused.then_some(daemon)
+}
+
+fn paired_observation(bytes: &[u8]) -> Result<Option<serde_json::Value>> {
+    let Some(body) = request(bytes, "%1")? else {
+        return Ok(None);
+    };
+    let value: serde_json::Value = serde_json::from_str(&body)
+        .map_err(|_| MezError::invalid_state("Codex paired observation unavailable"))?;
+    let method = value["method"].as_str().unwrap_or_default();
+    let mut params = value["params"].clone();
+    let object = params
+        .as_object_mut()
+        .ok_or_else(|| MezError::invalid_state("Codex paired observation unavailable"))?;
+    match method {
+        "agent/external/curated-enroll" => {
+            for key in [
+                "pane_id",
+                "harness",
+                "version",
+                "display_name",
+                "observer_kind",
+                "observer_instance",
+                "source_contract",
+            ] {
+                object.remove(key);
+            }
+            object.insert("event".into(), "SessionStart".into());
+        }
+        "agent/external/codex-observe" => {
+            object.remove("pane_id");
+        }
+        _ => return Ok(None),
+    }
+    if params
+        .get("event")
+        .and_then(serde_json::Value::as_str)
+        .is_none()
+    {
+        return Ok(None);
+    }
+    Ok(Some(params))
+}
+
+fn state_matches_receipt(
+    state: &PairingState,
+    envelope: &LaunchEnvelope,
+    daemon: &ProcessParentIdentity,
+) -> bool {
+    state.protocol == PROTOCOL
+        && state.token == envelope.token
+        && state.original_server == envelope.original_server
+        && state.original_socket == envelope.original_socket
+        && state.daemon_pid == daemon.process_id
+        && state.daemon_start_token == daemon.start_token
+}
+
+async fn failover_selection(envelope: &LaunchEnvelope, uid: u32) -> PairedSelection {
+    let runtime_root = PathBuf::from(&envelope.runtime_root);
+    let Ok(records) = SessionRegistry::new(runtime_root.clone(), uid).list() else {
+        return PairedSelection::NoServer;
+    };
+    let mut candidates = records
+        .into_iter()
+        .filter(|record| {
+            record.socket_path.is_absolute()
+                && record.socket_path.parent() == Some(runtime_root.as_path())
+        })
+        .collect::<Vec<SessionRecord>>();
+    candidates.sort_by(|left, right| {
+        right
+            .created_at_unix_seconds
+            .cmp(&left.created_at_unix_seconds)
+            .then_with(|| {
+                right
+                    .last_attach_at_unix_seconds
+                    .cmp(&left.last_attach_at_unix_seconds)
+            })
+            .then_with(|| left.session_id.cmp(&right.session_id))
+    });
+    candidates.truncate(MAX_CANDIDATES);
+    if candidates.is_empty() {
+        return PairedSelection::NoServer;
+    }
+    let mut probes = tokio::task::JoinSet::new();
+    for record in candidates {
+        let socket = record.socket_path.clone();
+        let token = envelope.token.clone();
+        probes.spawn(async move {
+            let outcome = harness_pairing::probe_server(&socket, &token, uid).await;
+            (record, outcome)
+        });
+    }
+    let mut reachable = Vec::new();
+    let mut saw_transient = false;
+    let mut saw_rejected = false;
+    while let Some(joined) = probes.join_next().await {
+        let Ok((record, outcome)) = joined else {
+            continue;
+        };
+        match outcome {
+            ProbeOutcome::Reachable(reply)
+                if reply.protocol == PROTOCOL
+                    && reply.original_server == envelope.original_server
+                    && reply.original_socket == envelope.original_socket
+                    && reply.session_id == record.session_id =>
+            {
+                reachable.push((record, reply));
+            }
+            ProbeOutcome::Transient => saw_transient = true,
+            ProbeOutcome::Rejected => saw_rejected = true,
+            _ => {}
+        }
+    }
+    reachable.sort_by(|(left_record, left), (right_record, right)| {
+        right
+            .created_at_unix_seconds
+            .cmp(&left.created_at_unix_seconds)
+            .then_with(|| {
+                right_record
+                    .created_at_unix_seconds
+                    .cmp(&left_record.created_at_unix_seconds)
+            })
+            .then_with(|| {
+                right
+                    .last_attach_at_unix_seconds
+                    .cmp(&left.last_attach_at_unix_seconds)
+            })
+            .then_with(|| left.session_id.cmp(&right.session_id))
+    });
+    if let Some((record, reply)) = reachable.into_iter().next() {
+        return PairedSelection::Target {
+            socket: record.socket_path,
+            reply,
+        };
+    }
+    if saw_transient {
+        PairedSelection::Transient
+    } else if saw_rejected {
+        PairedSelection::Rejected
+    } else {
+        PairedSelection::NoServer
+    }
+}
+
+async fn resolve_pairing(
+    envelope: &LaunchEnvelope,
+    daemon: &ProcessParentIdentity,
+    state: Option<&PairingState>,
+) -> PairedSelection {
+    let uid = crate::runtime::current_effective_uid();
+    if let Some(state) = state {
+        if !state_matches_receipt(state, envelope, daemon) {
+            return PairedSelection::Rejected;
+        }
+        if let (Some(current_server), Some(current_socket)) =
+            (state.current_server.as_ref(), state.current_socket.as_ref())
+        {
+            let socket = PathBuf::from(current_socket);
+            match harness_pairing::probe_server(&socket, &envelope.token, uid).await {
+                ProbeOutcome::Reachable(reply)
+                    if reply.protocol == PROTOCOL
+                        && reply.server_instance == *current_server
+                        && reply.original_server == envelope.original_server
+                        && reply.original_socket == envelope.original_socket =>
+                {
+                    return PairedSelection::Target { socket, reply };
+                }
+                ProbeOutcome::Reachable(_) | ProbeOutcome::Disconnected => {
+                    return failover_selection(envelope, uid).await;
+                }
+                ProbeOutcome::Transient => return PairedSelection::Transient,
+                ProbeOutcome::Rejected => return PairedSelection::Rejected,
+            }
+        }
+    }
+    let original_socket = PathBuf::from(&envelope.original_socket);
+    match harness_pairing::probe_server(&original_socket, &envelope.token, uid).await {
+        ProbeOutcome::Reachable(reply)
+            if reply.protocol == PROTOCOL
+                && reply.server_instance == envelope.original_server
+                && reply.original_server == envelope.original_server
+                && reply.original_socket == envelope.original_socket =>
+        {
+            PairedSelection::Target {
+                socket: original_socket,
+                reply,
+            }
+        }
+        ProbeOutcome::Reachable(_) | ProbeOutcome::Disconnected => {
+            failover_selection(envelope, uid).await
+        }
+        ProbeOutcome::Transient => PairedSelection::Transient,
+        ProbeOutcome::Rejected => PairedSelection::Rejected,
+    }
+}
+
+fn persist_selection(
+    envelope: &LaunchEnvelope,
+    daemon: &ProcessParentIdentity,
+    state_path: &Path,
+    previous: Option<PairingState>,
+    reply: &ProbeReply,
+    socket: &Path,
+) -> Result<PairingState> {
+    let mut state = match previous {
+        Some(state) if state_matches_receipt(&state, envelope, daemon) => state,
+        Some(_) => return Err(MezError::forbidden("pairing state unavailable")),
+        None => PairingState {
+            protocol: PROTOCOL.into(),
+            original_server: envelope.original_server.clone(),
+            original_socket: envelope.original_socket.clone(),
+            current_server: None,
+            current_socket: None,
+            generation: 1,
+            token: envelope.token.clone(),
+            daemon_pid: daemon.process_id,
+            daemon_start_token: daemon.start_token,
+        },
+    };
+    if state.current_server.as_deref() != Some(reply.server_instance.as_str()) {
+        if state.current_server.is_some() {
+            state.generation = state
+                .generation
+                .checked_add(1)
+                .ok_or_else(|| MezError::invalid_state("pairing generation exhausted"))?;
+        }
+        state.current_server = Some(reply.server_instance.clone());
+        state.current_socket = Some(
+            socket
+                .to_str()
+                .ok_or_else(|| MezError::invalid_state("pairing socket unavailable"))?
+                .to_string(),
+        );
+    }
+    harness_pairing::write_state(state_path, &state)?;
+    Ok(state)
+}
+
+fn persist_waiting(
+    envelope: &LaunchEnvelope,
+    daemon: &ProcessParentIdentity,
+    state_path: &Path,
+    previous: Option<PairingState>,
+) {
+    if previous.is_some() {
+        return;
+    }
+    let state = PairingState {
+        protocol: PROTOCOL.into(),
+        original_server: envelope.original_server.clone(),
+        original_socket: envelope.original_socket.clone(),
+        current_server: None,
+        current_socket: None,
+        generation: 1,
+        token: envelope.token.clone(),
+        daemon_pid: daemon.process_id,
+        daemon_start_token: daemon.start_token,
+    };
+    let _ = harness_pairing::write_state(state_path, &state);
+}
+
+fn paired_body(
+    envelope: &LaunchEnvelope,
+    daemon: &ProcessParentIdentity,
+    pairing_generation: u64,
+    server_instance: &str,
+    observation: &serde_json::Value,
+    worker: bool,
+) -> Result<String> {
+    let mut params = observation.clone();
+    let object = params
+        .as_object_mut()
+        .ok_or_else(|| MezError::invalid_state("paired observation unavailable"))?;
+    object.insert("launch_token".into(), envelope.token.clone().into());
+    object.insert("pairing_generation".into(), pairing_generation.into());
+    object.insert("server_instance".into(), server_instance.to_string().into());
+    if worker {
+        object.insert("worker".into(), true.into());
+        object.insert("daemon_pid".into(), daemon.process_id.into());
+        object.insert("daemon_start_token".into(), daemon.start_token.into());
+    }
+    let body = serde_json::json!({
+        "jsonrpc":"2.0",
+        "id":"codex-hook",
+        "method":"agent/external/codex-paired",
+        "params":params,
+    })
+    .to_string();
+    crate::control::validate_control_method_params_schema(
+        &crate::control::parse_json_rpc_request(&body)?,
+    )?;
+    Ok(body)
+}
+
+fn paired_delivery_complete(event: &str, reply: &serde_json::Value) -> bool {
+    match event {
+        "SessionStart" => reply["registered"] == true && reply["paired"] == true,
+        "SessionEnd" => reply["retired"] == true,
+        "PreModelRequest" => reply["observed"] == true || delivery_complete(Some(event), reply),
+        "PostModelRequest" => delivery_complete(Some(event), reply),
+        _ => reply["observed"] == true,
+    }
+}
+
+async fn deliver_paired(
+    socket: &Path,
+    envelope: &LaunchEnvelope,
+    daemon: &ProcessParentIdentity,
+    pairing_generation: u64,
+    server_instance: &str,
+    observation: &serde_json::Value,
+    worker: bool,
+) -> bool {
+    let Some(event) = observation.get("event").and_then(serde_json::Value::as_str) else {
+        return false;
+    };
+    let Ok(body) = paired_body(
+        envelope,
+        daemon,
+        pairing_generation,
+        server_instance,
+        observation,
+        worker,
+    ) else {
+        return false;
+    };
+    let attempts = if matches!(event, "PreModelRequest" | "PostModelRequest") {
+        2
+    } else {
+        1
+    };
+    for _ in 0..attempts {
+        if super::harness_event::exchange_result(socket, &body, "codex-hook")
+            .await
+            .is_ok_and(|reply| paired_delivery_complete(event, &reply))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn spawn_pairing_worker(envelope: &LaunchEnvelope, daemon: &ProcessParentIdentity) {
+    let root = Path::new(&envelope.root);
+    let lock_path = harness_pairing::worker_lock_path(
+        root,
+        crate::runtime::current_effective_uid(),
+        daemon.process_id,
+        daemon.start_token,
+    );
+    if let Some(parent) = lock_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    }
+    if lock_path.exists() {
+        if let Ok(contents) = std::fs::read_to_string(&lock_path)
+            && let Ok(pid) = contents.trim().parse::<u32>()
+            && pid > 0
+            && mez_mux::process::process_parent_identity_for_pid(pid).is_some()
+        {
+            return;
+        }
+        if std::fs::metadata(&lock_path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|elapsed| elapsed < Duration::from_secs(5))
+        {
+            return;
+        }
+        let _ = std::fs::remove_file(&lock_path);
+    }
+    let Ok(lock) = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&lock_path)
+    else {
+        return;
+    };
+    drop(lock);
+    let Ok(executable) = std::env::current_exe() else {
+        let _ = std::fs::remove_file(&lock_path);
+        return;
+    };
+    let spawned = std::process::Command::new(executable)
+        .arg("codex-pairing-worker")
+        .env(
+            harness_pairing::ENV_VAR,
+            serde_json::to_string(envelope).unwrap_or_default(),
+        )
+        .env(WORKER_ENV_DAEMON_PID, daemon.process_id.to_string())
+        .env(WORKER_ENV_DAEMON_START, daemon.start_token.to_string())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    match spawned {
+        Ok(mut child) => {
+            let _ = std::fs::write(&lock_path, child.id().to_string());
+            let _ = child.try_wait();
+        }
+        Err(_) => {
+            let _ = std::fs::remove_file(&lock_path);
+        }
+    }
+}
+
+async fn flush_spool(
+    envelope: &LaunchEnvelope,
+    daemon: &ProcessParentIdentity,
+    pairing_generation: u64,
+    server_instance: &str,
+    socket: &Path,
+    worker: bool,
+) -> bool {
+    let uid = crate::runtime::current_effective_uid();
+    let Ok(entries) = harness_pairing::read_spool_payloads(
+        Path::new(&envelope.root),
+        uid,
+        daemon.process_id,
+        daemon.start_token,
+    ) else {
+        return false;
+    };
+    for (path, observation) in entries {
+        if !deliver_paired(
+            socket,
+            envelope,
+            daemon,
+            pairing_generation,
+            server_instance,
+            &observation,
+            worker,
+        )
+        .await
+        {
+            return false;
+        }
+        let _ = harness_pairing::remove_spool_payload(&path);
+    }
+    true
+}
+
+async fn run_paired<W: Write>(raw_envelope: &str, stdout: &mut W) -> Result<()> {
+    let Ok(bytes) =
+        super::harness_event::read_input_from(&std::io::stdin(), Duration::from_millis(250))
+    else {
+        writeln!(stdout, "{{}}")?;
+        return Ok(());
+    };
+    let Ok(Some(observation)) = paired_observation(&bytes) else {
+        writeln!(stdout, "{{}}")?;
+        return Ok(());
+    };
+    let Ok(envelope) = harness_pairing::parse_envelope(raw_envelope) else {
+        writeln!(stdout, "{{}}")?;
+        return Ok(());
+    };
+    let Some(daemon) = paired_daemon() else {
+        writeln!(stdout, "{{}}")?;
+        return Ok(());
+    };
+    let root = PathBuf::from(&envelope.root);
+    let uid = crate::runtime::current_effective_uid();
+    let state_path =
+        harness_pairing::state_file_path(&root, uid, daemon.process_id, daemon.start_token);
+    let previous = match harness_pairing::read_state(&state_path) {
+        Ok(state) => state,
+        Err(_) => {
+            writeln!(stdout, "{{}}")?;
+            return Ok(());
+        }
+    };
+    let selection = resolve_pairing(&envelope, &daemon, previous.as_ref()).await;
+    match selection {
+        PairedSelection::Target { socket, reply } => {
+            if let Ok(state) =
+                persist_selection(&envelope, &daemon, &state_path, previous, &reply, &socket)
+            {
+                let generation = state.generation;
+                let spooled = flush_spool(
+                    &envelope,
+                    &daemon,
+                    generation,
+                    &reply.server_instance,
+                    &socket,
+                    false,
+                )
+                .await;
+                let delivered = spooled
+                    && deliver_paired(
+                        &socket,
+                        &envelope,
+                        &daemon,
+                        generation,
+                        &reply.server_instance,
+                        &observation,
+                        false,
+                    )
+                    .await;
+                if !delivered {
+                    let _ = harness_pairing::write_spool_payload(
+                        &root,
+                        uid,
+                        daemon.process_id,
+                        daemon.start_token,
+                        &observation,
+                    );
+                }
+                spawn_pairing_worker(&envelope, &daemon);
+            }
+        }
+        PairedSelection::Transient | PairedSelection::NoServer => {
+            persist_waiting(&envelope, &daemon, &state_path, previous);
+            let _ = harness_pairing::write_spool_payload(
+                &root,
+                uid,
+                daemon.process_id,
+                daemon.start_token,
+                &observation,
+            );
+            spawn_pairing_worker(&envelope, &daemon);
+        }
+        PairedSelection::Rejected => {}
+    }
+    writeln!(stdout, "{{}}")?;
+    Ok(())
+}
+
+struct WorkerLock(PathBuf);
+
+impl Drop for WorkerLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+async fn run_pairing_worker() -> Result<()> {
+    let raw_envelope = std::env::var(harness_pairing::ENV_VAR)
+        .map_err(|_| MezError::invalid_args("pairing worker envelope unavailable"))?;
+    let envelope = harness_pairing::parse_envelope(&raw_envelope)?;
+    let daemon =
+        worker_daemon().ok_or_else(|| MezError::forbidden("pairing worker daemon unavailable"))?;
+    let root = PathBuf::from(&envelope.root);
+    let uid = crate::runtime::current_effective_uid();
+    let lock_path =
+        harness_pairing::worker_lock_path(&root, uid, daemon.process_id, daemon.start_token);
+    if let Ok(contents) = std::fs::read_to_string(&lock_path)
+        && let Ok(pid) = contents.trim().parse::<u32>()
+        && pid > 0
+        && pid != std::process::id()
+        && mez_mux::process::process_parent_identity_for_pid(pid).is_some()
+    {
+        return Ok(());
+    }
+    if !lock_path.exists() {
+        let Ok(lock) = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&lock_path)
+        else {
+            return Ok(());
+        };
+        drop(lock);
+    }
+    let _ = std::fs::write(&lock_path, std::process::id().to_string());
+    let _lock = WorkerLock(lock_path);
+    let state_path =
+        harness_pairing::state_file_path(&root, uid, daemon.process_id, daemon.start_token);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let mut idle_since: Option<tokio::time::Instant> = None;
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        if worker_daemon() != Some(daemon) {
+            let spool =
+                harness_pairing::spool_directory(&root, uid, daemon.process_id, daemon.start_token);
+            if spool.exists() {
+                let _ = std::fs::remove_dir_all(spool);
+            }
+            break;
+        }
+        let entries = harness_pairing::read_spool_payloads(
+            &root,
+            uid,
+            daemon.process_id,
+            daemon.start_token,
+        )?;
+        if entries.is_empty() {
+            match idle_since {
+                Some(since) if since.elapsed() >= Duration::from_millis(300) => break,
+                Some(_) => {}
+                None => idle_since = Some(tokio::time::Instant::now()),
+            }
+        } else {
+            idle_since = None;
+            let previous = harness_pairing::read_state(&state_path).unwrap_or(None);
+            if let PairedSelection::Target { socket, reply } =
+                resolve_pairing(&envelope, &daemon, previous.as_ref()).await
+                && let Ok(state) =
+                    persist_selection(&envelope, &daemon, &state_path, previous, &reply, &socket)
+            {
+                let _ = flush_spool(
+                    &envelope,
+                    &daemon,
+                    state.generation,
+                    &reply.server_instance,
+                    &socket,
+                    true,
+                )
+                .await;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Ok(())
 }
 
 /// Performs one same-user exchange, or two immutable model-hook attempts, after finite

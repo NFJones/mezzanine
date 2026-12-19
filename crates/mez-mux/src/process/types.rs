@@ -283,6 +283,8 @@ pub struct PaneProcessEnvironment {
     pub pane: String,
     /// Terminal type exported for the pane process.
     pub term: String,
+    /// Opaque bounded server-pairing launch association inherited by descendants.
+    pub pairing: String,
 }
 
 /// Carries Pane Exit Status state for this subsystem.

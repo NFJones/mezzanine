@@ -328,6 +328,20 @@ native callbacks provide finite 30s proof for existing daemon 60s lease maintena
 replays/creator survival do not restore lost proof. Continuous idle health and
 usage remain unqualified. Only exact helper argv uses
 this boundary, not ordinary CLI commands or option-bearing variants.
+When the pane launch environment carries the bounded `MEZ_PAIRING` association,
+the same fixed helper pairs the whole persistent Codex app-server daemon
+incarnation with the Mez server it was launched within (never a foreground
+requesting client). Pairing is sticky while that server lives; only confirmed
+endpoint loss or server-instance identity replacement fails over to the newest
+compatible same-UID live local server, while transient timeouts never switch.
+With no live server the helper retains normalized lifecycle/model observations in
+a bounded owner-private spool and spawns an on-demand per-daemon singleton relink
+worker (bounded lifetime, exits on idle or daemon death); no prompts, tool
+content, paths, credentials or transcripts are spooled. The association is
+server-scoped observational telemetry only and grants no pane authority,
+approval, continuation or provider replay. Wrong UID, config root, protocol,
+forged/stale receipts and reused process identities are rejected; direct curated
+hook and shared-server refusal behavior remains unchanged without the association.
 `--root` is an optional override, not a prerequisite: compiled adapters select
 their documented user root from vendor environment/defaults. Those selected roots
 may be absent: inspection stays write-free and accepted installation creates only
