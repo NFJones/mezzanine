@@ -19,10 +19,6 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const WORKER_ENV_DAEMON_PID: &str = "MEZ_PAIRING_DAEMON_PID";
-const WORKER_ENV_DAEMON_START: &str = "MEZ_PAIRING_DAEMON_START";
-const MAX_CANDIDATES: usize = 64;
-
 /// Runs exact fixed argv before HOME/config/CPU discovery using only a bounded
 /// current-thread I/O runtime. Missing route/runtime/input is neutral telemetry
 /// loss, not an ordinary CLI error. Non-exact argv retains normal CLI startup.
@@ -243,21 +239,7 @@ fn paired_daemon() -> Option<ProcessParentIdentity> {
 }
 
 fn worker_daemon() -> Option<ProcessParentIdentity> {
-    let pid = std::env::var(WORKER_ENV_DAEMON_PID)
-        .ok()?
-        .parse::<u32>()
-        .ok()?;
-    let start = std::env::var(WORKER_ENV_DAEMON_START)
-        .ok()?
-        .parse::<u64>()
-        .ok()?;
-    let daemon = mez_mux::process::process_parent_identity_for_pid(pid)?;
-    if daemon.process_id != pid || daemon.start_token != start {
-        return None;
-    }
-    let refused =
-        mez_mux::process::process_argument_refusal_for_pid(pid, codex::topology::shared_server)?;
-    refused.then_some(daemon)
+    paired_daemon()
 }
 
 fn paired_observation(bytes: &[u8]) -> Result<Option<serde_json::Value>> {
@@ -337,7 +319,6 @@ async fn failover_selection(envelope: &LaunchEnvelope, uid: u32) -> PairedSelect
             })
             .then_with(|| left.session_id.cmp(&right.session_id))
     });
-    candidates.truncate(MAX_CANDIDATES);
     if candidates.is_empty() {
         return PairedSelection::NoServer;
     }
@@ -521,11 +502,9 @@ fn persist_waiting(
 
 fn paired_body(
     envelope: &LaunchEnvelope,
-    daemon: &ProcessParentIdentity,
     pairing_generation: u64,
     server_instance: &str,
     observation: &serde_json::Value,
-    worker: bool,
 ) -> Result<String> {
     let mut params = observation.clone();
     let object = params
@@ -534,11 +513,6 @@ fn paired_body(
     object.insert("launch_token".into(), envelope.token.clone().into());
     object.insert("pairing_generation".into(), pairing_generation.into());
     object.insert("server_instance".into(), server_instance.to_string().into());
-    if worker {
-        object.insert("worker".into(), true.into());
-        object.insert("daemon_pid".into(), daemon.process_id.into());
-        object.insert("daemon_start_token".into(), daemon.start_token.into());
-    }
     let body = serde_json::json!({
         "jsonrpc":"2.0",
         "id":"codex-hook",
@@ -572,23 +546,15 @@ enum PairedDelivery {
 async fn deliver_paired(
     socket: &Path,
     envelope: &LaunchEnvelope,
-    daemon: &ProcessParentIdentity,
+    _daemon: &ProcessParentIdentity,
     pairing_generation: u64,
     server_instance: &str,
     observation: &serde_json::Value,
-    worker: bool,
 ) -> PairedDelivery {
     let Some(event) = observation.get("event").and_then(serde_json::Value::as_str) else {
         return PairedDelivery::Rejected;
     };
-    let Ok(body) = paired_body(
-        envelope,
-        daemon,
-        pairing_generation,
-        server_instance,
-        observation,
-        worker,
-    ) else {
+    let Ok(body) = paired_body(envelope, pairing_generation, server_instance, observation) else {
         return PairedDelivery::Rejected;
     };
     let attempts = if matches!(event, "PreModelRequest" | "PostModelRequest") {
@@ -623,6 +589,19 @@ fn parse_worker_lock_identity(contents: &str) -> Option<(u32, u64)> {
 fn process_matches_identity(pid: u32, start: u64) -> bool {
     mez_mux::process::process_parent_identity_for_pid(pid)
         .is_some_and(|identity| identity.process_id == pid && identity.start_token == start)
+}
+
+fn record_diagnostic(root: &Path, uid: u32, daemon: &ProcessParentIdentity, code: &str) {
+    let _ =
+        harness_pairing::write_diagnostic(root, uid, daemon.process_id, daemon.start_token, code);
+}
+
+fn spool_payload(root: &Path, uid: u32, daemon: &ProcessParentIdentity, value: &serde_json::Value) {
+    if harness_pairing::write_spool_payload(root, uid, daemon.process_id, daemon.start_token, value)
+        .is_err()
+    {
+        record_diagnostic(root, uid, daemon, "spool-overflow");
+    }
 }
 
 fn groom_dead_pairing_records(root: &Path, uid: u32) {
@@ -703,28 +682,51 @@ fn spawn_pairing_worker(envelope: &LaunchEnvelope, daemon: &ProcessParentIdentit
         let _ = std::fs::remove_file(&lock_path);
         return;
     };
-    let spawned = std::process::Command::new(executable)
-        .arg("codex-pairing-worker")
-        .env(
-            harness_pairing::ENV_VAR,
-            serde_json::to_string(envelope).unwrap_or_default(),
-        )
-        .env(WORKER_ENV_DAEMON_PID, daemon.process_id.to_string())
-        .env(WORKER_ENV_DAEMON_START, daemon.start_token.to_string())
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
-    match spawned {
-        Ok(mut child) => {
-            let start = mez_mux::process::process_parent_identity_for_pid(child.id())
-                .map_or(0, |identity| identity.start_token);
-            let _ = std::fs::write(&lock_path, format!("{}:{start}", child.id()));
-            let _ = child.try_wait();
-        }
-        Err(_) => {
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(executable) = CString::new(executable.as_os_str().as_bytes()) else {
             let _ = std::fs::remove_file(&lock_path);
+            return;
+        };
+        let argument = c"codex-pairing-worker";
+        let argv = [executable.as_ptr(), argument.as_ptr(), std::ptr::null()];
+        // SAFETY: SYS_clone with CLONE_PARENT|SIGCHLD and no child stack behaves
+        // like fork while keeping the calling helper's parent (the app-server
+        // daemon); the child immediately execs the same fixed binary before any
+        // other work. Both C strings and the argv array remain live through the
+        // syscall in the shared address space.
+        let pid = unsafe {
+            libc::syscall(
+                libc::SYS_clone,
+                libc::CLONE_PARENT | libc::SIGCHLD,
+                0_usize,
+                0_usize,
+                0_usize,
+                0_usize,
+            )
+        };
+        if pid == 0 {
+            // SAFETY: the child only performs a fixed execve before exiting.
+            unsafe {
+                libc::execv(executable.as_ptr(), argv.as_ptr());
+                libc::_exit(127);
+            }
         }
+        if pid < 0 {
+            let _ = std::fs::remove_file(&lock_path);
+            return;
+        }
+        let child_pid = pid as u32;
+        let start = mez_mux::process::process_parent_identity_for_pid(child_pid)
+            .map_or(0, |identity| identity.start_token);
+        let _ = std::fs::write(&lock_path, format!("{child_pid}:{start}"));
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = executable;
+        let _ = std::fs::remove_file(&lock_path);
     }
 }
 
@@ -734,7 +736,6 @@ async fn flush_spool(
     pairing_generation: u64,
     server_instance: &str,
     socket: &Path,
-    worker: bool,
 ) -> bool {
     let uid = crate::runtime::current_effective_uid();
     let Ok(entries) = harness_pairing::read_spool_payloads(
@@ -753,7 +754,6 @@ async fn flush_spool(
             pairing_generation,
             server_instance,
             &observation,
-            worker,
         )
         .await
         {
@@ -793,6 +793,7 @@ async fn run_paired<W: Write>(
     let previous = match harness_pairing::read_state(&state_path) {
         Ok(state) => state,
         Err(_) => {
+            record_diagnostic(&root, uid, &daemon, "missing-or-expired-association");
             writeln!(stdout, "{{}}")?;
             return Ok(());
         }
@@ -800,9 +801,23 @@ async fn run_paired<W: Write>(
     let selection = resolve_pairing(&envelope, &daemon, previous.as_ref()).await;
     match selection {
         PairedSelection::Target { socket, reply } => {
+            let rehomed = previous
+                .as_ref()
+                .and_then(|state| state.current_server.as_deref())
+                .is_some_and(|server| server != reply.server_instance.as_str());
             if let Ok(state) =
                 persist_selection(&envelope, &daemon, &state_path, previous, &reply, &socket)
             {
+                record_diagnostic(
+                    &root,
+                    uid,
+                    &daemon,
+                    if rehomed {
+                        "rehomed"
+                    } else {
+                        "paired-original"
+                    },
+                );
                 let generation = state.generation;
                 let spooled = flush_spool(
                     &envelope,
@@ -810,7 +825,6 @@ async fn run_paired<W: Write>(
                     generation,
                     &reply.server_instance,
                     &socket,
-                    false,
                 )
                 .await;
                 let delivered = if spooled {
@@ -821,36 +835,32 @@ async fn run_paired<W: Write>(
                         generation,
                         &reply.server_instance,
                         &observation,
-                        false,
                     )
                     .await
                 } else {
                     PairedDelivery::Unavailable
                 };
                 if delivered == PairedDelivery::Unavailable {
-                    let _ = harness_pairing::write_spool_payload(
-                        &root,
-                        uid,
-                        daemon.process_id,
-                        daemon.start_token,
-                        &observation,
-                    );
+                    spool_payload(&root, uid, &daemon, &observation);
                     spawn_pairing_worker(&envelope, &daemon);
                 }
             }
         }
-        PairedSelection::Transient | PairedSelection::NoServer => {
+        PairedSelection::Transient => {
+            record_diagnostic(&root, uid, &daemon, "waiting-for-server-transient-timeout");
             persist_waiting(&envelope, &daemon, &state_path, previous);
-            let _ = harness_pairing::write_spool_payload(
-                &root,
-                uid,
-                daemon.process_id,
-                daemon.start_token,
-                &observation,
-            );
+            spool_payload(&root, uid, &daemon, &observation);
             spawn_pairing_worker(&envelope, &daemon);
         }
-        PairedSelection::Rejected => {}
+        PairedSelection::NoServer => {
+            record_diagnostic(&root, uid, &daemon, "waiting-for-server");
+            persist_waiting(&envelope, &daemon, &state_path, previous);
+            spool_payload(&root, uid, &daemon, &observation);
+            spawn_pairing_worker(&envelope, &daemon);
+        }
+        PairedSelection::Rejected => {
+            record_diagnostic(&root, uid, &daemon, "stale-or-incompatible-pairing");
+        }
     }
     writeln!(stdout, "{{}}")?;
     Ok(())
@@ -939,7 +949,6 @@ async fn run_pairing_worker() -> Result<()> {
                     state.generation,
                     &reply.server_instance,
                     &socket,
-                    true,
                 )
                 .await;
             }

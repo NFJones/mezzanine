@@ -36,7 +36,8 @@ struct SourceState {
     reports_seen: bool,
     turns_seen: BTreeSet<String>,
     children: BTreeMap<String, PairedChild>,
-    model_pre_seen: BTreeSet<String>,
+    model_custody: BTreeMap<String, PairedCustody>,
+    poisoned: BTreeSet<String>,
     current_session: Option<String>,
     current_turn: Option<String>,
     turn_state: Option<String>,
@@ -54,7 +55,8 @@ impl Default for SourceState {
             reports_seen: false,
             turns_seen: BTreeSet::new(),
             children: BTreeMap::new(),
-            model_pre_seen: BTreeSet::new(),
+            model_custody: BTreeMap::new(),
+            poisoned: BTreeSet::new(),
             current_session: None,
             current_turn: None,
             turn_state: None,
@@ -72,6 +74,14 @@ struct PairedChild {
     current_turn: String,
     seen_turns: BTreeSet<String>,
     last_stop: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct PairedCustody {
+    marker: String,
+    writer_pid: u32,
+    writer_start_token: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -183,58 +193,6 @@ fn verify_codex_daemon(
     Ok(daemon)
 }
 
-fn verify_worker_process(
-    service: &RuntimeSessionService,
-    origin: &crate::runtime::UnixOriginProcess,
-    token: &str,
-    receipt: &LaunchReceipt,
-    daemon_pid: u32,
-    daemon_start: u64,
-) -> Result<()> {
-    let pid = origin.identity.process_id;
-    let refused = mez_mux::process::process_argument_refusal_for_pid(pid, |arguments| {
-        !arguments
-            .iter()
-            .any(|argument| argument == b"codex-pairing-worker")
-    })
-    .ok_or_else(|| MezError::forbidden("paired worker process unavailable"))?;
-    if refused {
-        return Err(MezError::forbidden("paired worker process unavailable"));
-    }
-    let environment = mez_mux::process::process_environment_for_pid(pid)
-        .ok_or_else(|| MezError::forbidden("paired worker environment unavailable"))?;
-    let value = |key: &[u8]| {
-        environment
-            .iter()
-            .find(|entry| entry.key == key)
-            .map(|entry| entry.value.as_slice())
-    };
-    let envelope = value(harness_pairing::ENV_VAR.as_bytes())
-        .and_then(|bytes| std::str::from_utf8(bytes).ok())
-        .and_then(|raw| harness_pairing::parse_envelope(raw).ok())
-        .ok_or_else(|| MezError::forbidden("paired worker envelope unavailable"))?;
-    let config_root = service
-        .integration
-        .config_root()
-        .ok_or_else(|| MezError::forbidden("paired worker config root unavailable"))?;
-    let env_pid = value(b"MEZ_PAIRING_DAEMON_PID")
-        .and_then(|bytes| std::str::from_utf8(bytes).ok())
-        .and_then(|text| text.parse::<u32>().ok());
-    let env_start = value(b"MEZ_PAIRING_DAEMON_START")
-        .and_then(|bytes| std::str::from_utf8(bytes).ok())
-        .and_then(|text| text.parse::<u64>().ok());
-    if envelope.token != token
-        || envelope.original_server != receipt.original_server
-        || envelope.original_socket != receipt.original_socket
-        || !harness_pairing::same_root(&envelope.root, config_root)
-        || env_pid != Some(daemon_pid)
-        || env_start != Some(daemon_start)
-    {
-        return Err(MezError::forbidden("paired worker identity unavailable"));
-    }
-    Ok(())
-}
-
 fn source_owner(
     service: &RuntimeSessionService,
     uid: u32,
@@ -278,7 +236,14 @@ fn load_source_state(root: &Path, owner: &str) -> Result<(PathBuf, SourceState)>
     if state.protocol != PROTOCOL
         || state.turns_seen.len() > MAX_TURNS
         || state.children.len() > 128
-        || state.model_pre_seen.len() > MAX_TURNS
+        || state.model_custody.len() > MAX_TURNS
+        || state.poisoned.len() > MAX_TURNS
+        || state
+            .children
+            .values()
+            .map(|child| child.seen_turns.len())
+            .sum::<usize>()
+            > MAX_TURNS
     {
         return Err(MezError::forbidden("paired source state unavailable"));
     }
@@ -338,6 +303,8 @@ fn request_marker(
     session: &str,
     turn: &str,
     daemon: &ProcessParentIdentity,
+    writer_pid: u32,
+    writer_start_token: u64,
 ) -> String {
     harness_pairing::digest(&[
         "codex-paired-model-request/1",
@@ -346,6 +313,8 @@ fn request_marker(
         turn,
         &daemon.process_id.to_string(),
         &daemon.start_token.to_string(),
+        &writer_pid.to_string(),
+        &writer_start_token.to_string(),
     ])
 }
 
@@ -625,40 +594,7 @@ impl RuntimeSessionService {
             .filter(|origin| origin.uid() == uid && origin.writer_confirmed())
             .ok_or_else(|| MezError::forbidden("paired hook writer unavailable"))?
             .clone();
-        let worker = params
-            .get("worker")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-        let daemon = if worker {
-            let daemon_pid = params
-                .get("daemon_pid")
-                .and_then(serde_json::Value::as_u64)
-                .and_then(|value| u32::try_from(value).ok())
-                .filter(|value| *value > 0)
-                .ok_or_else(|| MezError::forbidden("paired worker daemon unavailable"))?;
-            let daemon_start = params
-                .get("daemon_start_token")
-                .and_then(serde_json::Value::as_u64)
-                .ok_or_else(|| MezError::forbidden("paired worker daemon unavailable"))?;
-            let daemon = mez_mux::process::process_parent_identity_for_pid(daemon_pid)
-                .ok_or_else(|| MezError::forbidden("paired worker daemon unavailable"))?;
-            if daemon.process_id != daemon_pid || daemon.start_token != daemon_start {
-                return Err(MezError::forbidden("paired worker daemon changed"));
-            }
-            let refused = mez_mux::process::process_argument_refusal_for_pid(
-                daemon_pid,
-                crate::integrations::bootstrap::codex::topology::shared_server,
-            )
-            .unwrap_or(false);
-            if !refused {
-                return Err(MezError::forbidden(
-                    "paired worker requires app-server daemon",
-                ));
-            }
-            daemon
-        } else {
-            verify_codex_daemon(&origin)?
-        };
+        let daemon = verify_codex_daemon(&origin)?;
         let session = text(&params, "external_session_id", 128)?;
         let event = text(&params, "event", 32)?;
         if !matches!(
@@ -708,16 +644,6 @@ impl RuntimeSessionService {
         }
 
         let (root, owner, store) = source_owner(self, uid, &receipt, &daemon)?;
-        if worker {
-            verify_worker_process(
-                self,
-                origin.as_ref(),
-                &token,
-                &receipt,
-                daemon.process_id,
-                daemon.start_token,
-            )?;
-        }
         let (state_path, mut state) = load_source_state(&root, &owner)?;
         let now = current_unix_seconds();
         let exists = self.control.server_paired().bindings.contains_key(&owner);
@@ -780,7 +706,8 @@ impl RuntimeSessionService {
                     state.current_session = Some(session.clone());
                     state.turns_seen.clear();
                     state.children.clear();
-                    state.model_pre_seen.clear();
+                    state.model_custody.clear();
+                    state.poisoned.clear();
                     state.current_turn = None;
                     state.turn_state = None;
                 }
@@ -898,6 +825,11 @@ impl RuntimeSessionService {
             "PreModelRequest" => {
                 let turn = turn.ok_or_else(|| MezError::invalid_args("Codex turn unavailable"))?;
                 let turn_key = if let Some(child_id) = &child {
+                    let aggregate = state
+                        .children
+                        .values()
+                        .map(|child| child.seen_turns.len())
+                        .sum::<usize>();
                     let child = state.children.get_mut(child_id).ok_or_else(|| {
                         MezError::forbidden("Codex original child start unavailable")
                     })?;
@@ -905,6 +837,11 @@ impl RuntimeSessionService {
                         && (child.seen_turns.contains(&turn) || child.seen_turns.len() >= MAX_TURNS)
                     {
                         return Err(MezError::conflict("Codex child turn has retired"));
+                    }
+                    if !child.seen_turns.contains(&turn) && aggregate >= MAX_TURNS {
+                        return Err(MezError::forbidden(
+                            "Codex child fence capacity unavailable",
+                        ));
                     }
                     child.seen_turns.insert(turn.clone());
                     child.current_turn = turn.clone();
@@ -915,15 +852,70 @@ impl RuntimeSessionService {
                     }
                     turn.clone()
                 };
-                if !state.model_pre_seen.contains(&turn_key)
-                    && state.model_pre_seen.len() >= MAX_TURNS
-                {
-                    return Err(MezError::forbidden(
-                        "Codex request fence capacity unavailable",
-                    ));
+                let writer_pid = origin.identity.process_id;
+                let writer_start = origin.identity.start_token;
+                let marker = request_marker(
+                    &owner,
+                    &session,
+                    &turn_key,
+                    &daemon,
+                    writer_pid,
+                    writer_start,
+                );
+                if state.poisoned.contains(&turn_key) {
+                    report_gap(
+                        &mut state,
+                        &state_path,
+                        "unavailable-codex-usage-request-readiness",
+                    )?;
+                    let binding = self
+                        .paired_binding_mut(&owner)
+                        .ok_or_else(|| MezError::invalid_state("paired binding unavailable"))?;
+                    binding.state = state;
+                    binding.expires_at_unix_seconds = now.saturating_add(LEASE_SECONDS);
+                    binding.pairing_generation = pairing_generation;
+                    return Ok(serde_json::json!({
+                        "observed": true,
+                        "accepted": false,
+                        "durable": false,
+                        "reason": "unavailable-codex-usage-request-readiness",
+                    })
+                    .to_string());
                 }
-                state.model_pre_seen.insert(turn_key.clone());
-                let marker = request_marker(&owner, &session, &turn_key, &daemon);
+                let fresh_custody = if let Some(existing) = state.model_custody.get(&turn_key) {
+                    if existing.marker != marker
+                        || existing.writer_pid != writer_pid
+                        || existing.writer_start_token != writer_start
+                    {
+                        state.poisoned.insert(turn_key.clone());
+                        report_gap(
+                            &mut state,
+                            &state_path,
+                            "unavailable-codex-usage-request-readiness",
+                        )?;
+                        let binding = self
+                            .paired_binding_mut(&owner)
+                            .ok_or_else(|| MezError::invalid_state("paired binding unavailable"))?;
+                        binding.state = state;
+                        binding.expires_at_unix_seconds = now.saturating_add(LEASE_SECONDS);
+                        binding.pairing_generation = pairing_generation;
+                        return Ok(serde_json::json!({
+                            "observed": true,
+                            "accepted": false,
+                            "durable": false,
+                            "reason": "unavailable-codex-usage-request-readiness",
+                        })
+                        .to_string());
+                    }
+                    false
+                } else {
+                    if state.model_custody.len() + state.poisoned.len() >= MAX_TURNS {
+                        return Err(MezError::forbidden(
+                            "Codex request fence capacity unavailable",
+                        ));
+                    }
+                    true
+                };
                 origin.reobserve().map_err(|_| {
                     MezError::forbidden("paired Codex helper changed before request admission")
                 })?;
@@ -945,6 +937,16 @@ impl RuntimeSessionService {
                     .and_then(|cwd| std::fs::canonicalize(cwd).ok());
                 if cwd_before != cwd_after {
                     return Err(MezError::forbidden("paired Codex hook origin changed"));
+                }
+                if fresh_custody {
+                    state.model_custody.insert(
+                        turn_key,
+                        PairedCustody {
+                            marker,
+                            writer_pid,
+                            writer_start_token: writer_start,
+                        },
+                    );
                 }
                 let binding = self
                     .paired_binding_mut(&owner)
@@ -975,6 +977,28 @@ impl RuntimeSessionService {
                 } else {
                     turn.clone()
                 };
+                let marker = match state.model_custody.get(&turn_key) {
+                    Some(custody) if !state.poisoned.contains(&turn_key) => custody.marker.clone(),
+                    _ => {
+                        report_gap(
+                            &mut state,
+                            &state_path,
+                            "unavailable-codex-usage-request-readiness",
+                        )?;
+                        let binding = self
+                            .paired_binding_mut(&owner)
+                            .ok_or_else(|| MezError::invalid_state("paired binding unavailable"))?;
+                        binding.state = state;
+                        binding.expires_at_unix_seconds = now.saturating_add(LEASE_SECONDS);
+                        return Ok(serde_json::json!({
+                            "observed": true,
+                            "accepted": false,
+                            "durable": false,
+                            "reason": "unavailable-codex-usage-request-readiness",
+                        })
+                        .to_string());
+                    }
+                };
                 let Some(counters) = counters else {
                     report_gap(
                         &mut state,
@@ -994,26 +1018,6 @@ impl RuntimeSessionService {
                     })
                     .to_string());
                 };
-                if !state.model_pre_seen.contains(&turn_key) {
-                    report_gap(
-                        &mut state,
-                        &state_path,
-                        "unavailable-codex-usage-request-readiness",
-                    )?;
-                    let binding = self
-                        .paired_binding_mut(&owner)
-                        .ok_or_else(|| MezError::invalid_state("paired binding unavailable"))?;
-                    binding.state = state;
-                    binding.expires_at_unix_seconds = now.saturating_add(LEASE_SECONDS);
-                    return Ok(serde_json::json!({
-                        "observed": true,
-                        "accepted": false,
-                        "durable": false,
-                        "reason": "unavailable-codex-usage-request-readiness",
-                    })
-                    .to_string());
-                }
-                let marker = request_marker(&owner, &session, &turn_key, &daemon);
                 let event_id = harness_pairing::digest(&["codex-paired-model-outcome/1", &marker]);
                 let mut report = ExternalUsageReport {
                     owner: owner.clone(),

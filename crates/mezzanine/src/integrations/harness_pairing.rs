@@ -382,7 +382,7 @@ pub(crate) fn read_source_state<T: serde::de::DeserializeOwned>(
     Ok(Some(decode_strict(&bytes)?))
 }
 
-const MAX_SOURCE_STATE_BYTES: usize = 256 * 1024;
+const MAX_SOURCE_STATE_BYTES: usize = 4 * 1024 * 1024;
 
 pub(crate) fn write_source_state<T: Serialize>(path: &Path, state: &T) -> Result<()> {
     let bytes = serde_json::to_vec(state)
@@ -397,6 +397,40 @@ pub(crate) fn write_source_state<T: Serialize>(path: &Path, state: &T) -> Result
 
 pub(crate) fn source_state_limit() -> usize {
     MAX_SOURCE_STATE_BYTES
+}
+
+pub(crate) fn diagnostic_path(
+    root: &Path,
+    uid: u32,
+    daemon_pid: u32,
+    daemon_start_token: u64,
+) -> PathBuf {
+    root.join("harness-pairing")
+        .join("diagnostics")
+        .join(format!("{uid}-{daemon_pid}-{daemon_start_token}.txt"))
+}
+
+/// Publishes one bounded content-free status code for operator diagnostics.
+pub(crate) fn write_diagnostic(
+    root: &Path,
+    uid: u32,
+    daemon_pid: u32,
+    daemon_start_token: u64,
+    code: &str,
+) -> Result<()> {
+    if code.is_empty()
+        || code.len() > 64
+        || !code
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    {
+        return Err(MezError::invalid_args("pairing diagnostic unavailable"));
+    }
+    let path = diagnostic_path(root, uid, daemon_pid, daemon_start_token);
+    if let Some(parent) = path.parent() {
+        ensure_private_directory(parent)?;
+    }
+    write_private_atomic(&path, code.as_bytes())
 }
 
 pub(crate) fn spool_directory(
