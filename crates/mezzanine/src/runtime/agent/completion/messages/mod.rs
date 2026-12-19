@@ -122,6 +122,8 @@ pub(super) struct MessageCompletionReceipt {
 }
 struct PendingAdmission {
     generation: u64,
+    // Registration can clear without a recipient ACK or a new pressure epoch.
+    waiting_for_registration: bool,
     // No further timer after this turn already chose how to recover.
     deadline: Option<std::time::Instant>,
 }
@@ -635,6 +637,8 @@ impl RuntimeSessionService {
                     && r.budget_retry_at.is_none_or(|at| at <= now)
                     && r.pressure.as_ref().is_none_or(|p| {
                         p.generation != self.message_service().pending_release_generation()
+                            || (p.waiting_for_registration
+                                && self.message_service().pending_native_continuity().is_none())
                             || p.deadline.is_some_and(|at| at <= now)
                             || r.dependency != self.source_unblocks_wait(r)
                             || self.pressure_binding_changed(r)

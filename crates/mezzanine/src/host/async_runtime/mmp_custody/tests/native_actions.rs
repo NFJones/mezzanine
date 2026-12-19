@@ -1113,6 +1113,96 @@ async fn native_send_recovers_after_recipient_pressure_without_new_inference() {
     }
 }
 
+/// A registration capture can refuse before the send ever reaches recipient
+/// quota checks. The original unissued action must still earn one decision.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn registration_pressure_offers_one_decision_then_resumes_new_choice() {
+    let fixture = Fixture::new(true);
+    let (handle, mut actor, root, turn, target, _) =
+        actor_fixture(&fixture, mez_agent::ApprovalPolicy::AutoAllow).await;
+    actor.service.shorten_pressure_deadline_for_tests();
+    actor
+        .enable_message_payload_spill(Default::default())
+        .unwrap();
+    let agent = mez_core::ids::AgentId::opaque(turn.agent_id.clone()).unwrap();
+    let mut held = Vec::new();
+    while let Ok(request) = actor
+        .service
+        .message_service()
+        .prepare_native_continuity(root.storage_scope(), &agent)
+    {
+        held.push(request);
+        assert!(held.len() < 1000);
+    }
+    assert!(!held.is_empty());
+    let before = fixture.disk();
+    let runner = tokio::spawn(actor.run());
+    let dispatch = handle
+        .claim_configured_agent_provider_task(agent.clone(), turn.turn_id.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let (mut provider, dispatch, execution) = plan(dispatch, &target, true).await;
+    complete(&handle, &dispatch, execution).await;
+    let decision = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(dispatch) = handle
+                .claim_configured_agent_provider_task(agent.clone(), turn.turn_id.clone())
+                .await
+                .unwrap()
+            {
+                break dispatch;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    let blocked = fixture.disk();
+    if let Ok(decision) = decision {
+        assert!(
+            decision
+                .context
+                .durable()
+                .blocks()
+                .iter()
+                .any(|b| b.content.contains("capacity") && b.content.contains("accepted"))
+        );
+        provider.response.action_batch.as_mut().unwrap().actions[0].id = "new-choice".into();
+        let (provider, dispatch, execution) = run_offline(decision, provider).await;
+        complete(&handle, &dispatch, execution).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            handle
+                .pending_agent_provider_tasks()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(fixture.disk(), before);
+    }
+    drop(held);
+    let arrived = source_delivery_arrived(&handle, &target).await;
+    handle.shutdown().await.unwrap();
+    let mut exited = runner.await.unwrap();
+    exited.service.terminate_all_pane_processes().unwrap();
+    assert_eq!(blocked, before);
+    assert!(arrived);
+    let mail = exited
+        .service
+        .message_service()
+        .receive_subscribed(&target.agent_id, u64::MAX, 10)
+        .unwrap();
+    assert_eq!(mail.messages.len(), 1);
+    assert_eq!(
+        mail.messages[0].envelope.id,
+        format!("{}:new-choice", turn.turn_id),
+        "registration pressure skipped the same-turn decision"
+    );
+    assert_eq!(mail.messages[0].sequence, 1);
+    assert_eq!(exited.service.tracked_message_request_usage().0.0, 1);
+}
+
 /// A second, independently chosen action is not a fresh recovery epoch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pressure_recovery_once_then_repark_until_actual_ack() {

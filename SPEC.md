@@ -18782,7 +18782,10 @@ reconcile on the next retry. A diagnostic or timeout MUST NOT release issued
 ownership. A matching commit wins; only verified absence or complete abort can
 settle noncommit. No timeout grants automatic replay or bypasses a sibling gate.
 An unissued waiter's deadline is independent of another source's writer or
-accounting reader. A subsequent choice under the same quota pressure MUST still
+accounting reader. Native registration backoff MUST allow this same bounded
+pressure wait before a send reserves its sequence. Clearing the barrier MUST
+permit a fresh admission check without itself renewing the correction allowance.
+A subsequent choice under the same quota pressure MUST still
 reconcile its original write. After proven noncommit and paired release, it may
 repark under its original action without retaining a grant, blocking the writer
 or renewing correction. An actual ACK, terminal release or verified physical

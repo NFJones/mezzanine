@@ -73,6 +73,24 @@ impl AsyncRuntimeSessionActor {
                 .is_none_or(|o| o.continuity_retry_at.is_none())
     }
 
+    /// Registration backoff prevents issuance, not pressure accounting for a
+    /// queued action. A metadata-only retry also owns no issued work; keep
+    /// its timer intact while starting the independent sender deadline.
+    pub(super) fn registration_preflight_ready(&self) -> bool {
+        self.message_state.send_reader.is_none()
+            && self.message_state.send_shutdown.is_none()
+            && !self.service.message_restore_pending()
+            && self.message_custody.as_ref().is_some_and(|o| {
+                o.can_interrupt_metadata_capture()
+                    || (o.continuity_retry_at.is_some() && self.storage_lane_ready())
+            })
+            && self
+                .service
+                .message_service()
+                .pending_native_continuity()
+                .is_some()
+    }
+
     /// Unissued registration backoff fences new sends, not the reclamation
     /// that can release enough storage to publish the registration itself.
     pub(super) fn storage_lane_ready(&self) -> bool {
@@ -106,6 +124,10 @@ impl AsyncRuntimeSessionActor {
                 && at <= std::time::Instant::now()
             {
                 self.preflight_or_drain(&source);
+            } else if self.registration_preflight_ready()
+                && let Some(source) = self.service.pending_stored_message_actions().first()
+            {
+                self.preflight_or_drain(source);
             }
             return;
         }

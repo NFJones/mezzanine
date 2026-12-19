@@ -534,10 +534,11 @@ impl AsyncRuntimeSessionActor {
                 .then(|| self.service.message_service().storage_metadata_below(held))
         });
         let pressure_at = self.service.next_pressure_check().map(|(at, _)| at);
-        let stored_send_retry = stored_send_ready
+        let registration_preflight = self.registration_preflight_ready();
+        let stored_send_retry = (stored_send_ready || registration_preflight)
             .then(|| self.service.stored_message_budget_retry_at())
             .flatten();
-        let sources_ready = (stored_send_ready
+        let sources_ready = ((stored_send_ready || registration_preflight)
             && !self.service.pending_stored_message_actions().is_empty())
             || self.message_custody.as_ref().is_some_and(|owner| {
                 owner.pending.is_none()
@@ -663,6 +664,11 @@ impl AsyncRuntimeSessionActor {
                 Some((_, Wake::Retry(at))) => {
                     tokio::time::sleep_until(at).await;
                     CustodyEvent::Retry
+                }
+                Some((_, Wake::MetadataCaptureRetry(_)))
+                    if registration_preflight && sources_ready =>
+                {
+                    CustodyEvent::AdmissionReady
                 }
                 Some((_, Wake::MetadataCaptureRetry(at))) => {
                     tokio::time::sleep_until(at).await;

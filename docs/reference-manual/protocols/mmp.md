@@ -1471,7 +1471,10 @@ large body. Hard recipient limits still apply. The actor rotates destinations
 and favors at most three eligible replies before eligible ordinary work.
 
 After 30 seconds the actor rechecks capacity before returning a failed,
-unaccepted result for same-turn correction. Another parked action on that turn
+unaccepted result for same-turn correction. This also applies when native
+registration cannot yet be recorded. Registration recovery lets the queued
+choice compete for admission without allocating a second decision.
+Another parked action on that turn
 does not earn another decision until a real release. For the internal store,
 the next eligible retry reconciles the actual write; an uncertain write remains
 owned, even past the deadline. A missing reply never proves nonacceptance.

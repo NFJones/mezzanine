@@ -282,12 +282,14 @@ impl RuntimeSessionService {
         let scope = runtime_message_scope(scope.as_deref())?;
         let receipt = self.message_source(source)?;
         let dependency = self.source_unblocks_wait(receipt);
+        let waiting_for_registration = self.message_service().pending_native_continuity().is_some();
         if !self.message_service().pending_admission_ready(
             &envelope,
             scope,
             &receipt.recipients,
             dependency,
-        )? {
+        )? || waiting_for_registration
+        {
             if !self.pressure_wait_fits(receipt) {
                 return Ok(None);
             }
@@ -310,6 +312,7 @@ impl RuntimeSessionService {
                 .ok_or_else(|| MezError::invalid_state("queued message owner disappeared"))?;
             receipt.pressure = Some(PendingAdmission {
                 generation,
+                waiting_for_registration,
                 deadline,
             });
             receipt.dependency = dependency;
@@ -505,6 +508,7 @@ impl RuntimeSessionService {
                 receipt.phase = Phase::Queued;
                 receipt.pressure = Some(PendingAdmission {
                     generation,
+                    waiting_for_registration: false,
                     deadline: None,
                 });
                 receipt.admission_identity = None;
