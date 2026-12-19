@@ -76,7 +76,7 @@ pub(super) async fn actor_fixture_with_transcript(
     actor_fixture_mode(fixture, policy, transcript, true).await
 }
 
-async fn actor_fixture_mode(
+pub(super) async fn actor_fixture_mode(
     fixture: &Fixture,
     policy: mez_agent::ApprovalPolicy,
     transcript: bool,

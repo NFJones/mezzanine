@@ -1,7 +1,7 @@
-//! Mixed native shell/spawn through durable bridge input and real continuation.
+//! Mixed native shell/spawn through inline or durable bridge input and real continuation.
 //!
 //! Only the first authored response is offline. The final configured provider
-//! performs an actual loopback HTTP exchange after the original writer ACK;
+//! performs an actual loopback HTTP exchange after any required writer ACK;
 //! no live provider or child's inference is executed by this fixture.
 
 use super::*;
@@ -82,15 +82,50 @@ pub(super) async fn writer(handle: &AsyncRuntimeSessionHandle) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn actor_native_bridge_mixed_spawn_finishes_one_configured_continuation() {
+    mixed_spawn(BridgeMode::Stored).await;
+}
+
+/// Losing the committed started-status result must reconcile the same source
+/// without retrying the spawn or authorizing inference over a running shell.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn actor_native_bridge_mixed_spawn_lost_acceptance_reconciles_once() {
+    mixed_spawn(BridgeMode::LostReply).await;
+}
+
+/// Without a transcript owner the persistent spawn must refuse before the
+/// shell starts. No child or bridge message can be invented on this path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn actor_native_bridge_mixed_spawn_refuses_without_transcript() {
+    mixed_spawn(BridgeMode::NoTranscript).await;
+}
+
+/// Synchronous started-status delivery runs inside response application with
+/// ordinary transcript storage but no MMP root. The shell still owns the turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn actor_native_bridge_mixed_spawn_inline_waits_for_transcript() {
+    mixed_spawn(BridgeMode::Inline).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BridgeMode {
+    Stored,
+    LostReply,
+    NoTranscript,
+    Inline,
+}
+
+async fn mixed_spawn(mode: BridgeMode) {
     use crate::config::{ConfigFormat, ConfigLayer, ConfigScope};
+    let stored = matches!(mode, BridgeMode::Stored | BridgeMode::LostReply);
+    let transcript = mode != BridgeMode::NoTranscript;
     let fixture = Fixture::new(true);
-    let (handle, mut actor, root, turn, _, _) =
-        super::native_actions::actor_fixture_with_transcript(
-            &fixture,
-            mez_agent::ApprovalPolicy::AutoAllow,
-            true,
-        )
-        .await;
+    let (handle, mut actor, root, turn, _, _) = super::native_actions::actor_fixture_mode(
+        &fixture,
+        mez_agent::ApprovalPolicy::AutoAllow,
+        transcript,
+        stored,
+    )
+    .await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
     actor.service.replace_config_layers(vec![ConfigLayer {
@@ -108,14 +143,16 @@ async fn actor_native_bridge_mixed_spawn_finishes_one_configured_continuation() 
             crate::runtime::current_unix_millis(),
         )
         .unwrap();
-    actor
-        .enable_message_payload_spill(Default::default())
-        .unwrap();
-    actor.poll_message_custody_for_tests();
-    assert_eq!(
-        actor.observe_message_custody_for_tests().await.unwrap(),
-        CustodyWorkerStatus::NativeContinuityAwaitingAdoption
-    );
+    if stored {
+        actor
+            .enable_message_payload_spill(Default::default())
+            .unwrap();
+        actor.poll_message_custody_for_tests();
+        assert_eq!(
+            actor.observe_message_custody_for_tests().await.unwrap(),
+            CustodyWorkerStatus::NativeContinuityAwaitingAdoption
+        );
+    }
     drop(root);
     let agent = mez_core::ids::AgentId::opaque(turn.agent_id.clone()).unwrap();
     let first = actor
@@ -168,20 +205,78 @@ async fn actor_native_bridge_mixed_spawn_finishes_one_configured_continuation() 
         }),
     });
     let execution = run(&first, &provider).await;
+    let next = actor.service.message_service().next_message_sequence();
     let applied = actor
         .service
         .apply_agent_provider_execution_async_for_tests(&turn, &first.model_profile, execution)
         .await
         .unwrap();
+    if !transcript {
+        actor.service.terminate_all_pane_processes().unwrap();
+        let shell = &applied.action_results[0];
+        let child = &applied.action_results[1];
+        assert_eq!(child.status, mez_agent::ActionStatus::Failed);
+        assert_eq!(
+            child.error.as_ref().unwrap().message,
+            "persistent subagent spawn requires transcript persistence"
+        );
+        assert_eq!(shell.status, mez_agent::ActionStatus::Cancelled);
+        assert_eq!(
+            shell.error.as_ref().unwrap().code,
+            "action_abandoned_not_started"
+        );
+        assert_eq!(actor.service.agent_turn_ledger().turns().len(), 1);
+        assert_eq!(
+            actor.service.message_service().next_message_sequence(),
+            next
+        );
+        assert!(!fixture.path.join("effect").exists());
+        return;
+    }
     assert_eq!(
         applied.action_results[0].status,
         mez_agent::ActionStatus::Running
     );
     assert!(!actor.service.agent_provider_task_is_pending(&turn.turn_id));
+    // Gate only acceptance, not the child registration which precedes it.
+    let mut gate = (mode == BridgeMode::LostReply).then(|| {
+        let (committed, witness) = tokio::sync::oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        *fixture.probe.committed_gate.lock().unwrap() = Some((committed, blocked));
+        (witness, release)
+    });
+    let mut lost = false;
     let mut references = 0;
-    for _ in 0..32 {
-        actor.poll_message_custody_for_tests();
-        actor.observe_message_custody_for_tests().await.unwrap();
+    for _ in 0..if stored { 32 } else { 1 } {
+        if stored {
+            actor.poll_message_custody_for_tests();
+            if actor.service.message_service().has_unpublished_acceptance()
+                && let Some((witness, release)) = gate.take()
+            {
+                tokio::time::timeout(Duration::from_secs(5), witness)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(!actor.service.agent_provider_task_is_pending(&turn.turn_id));
+                fixture
+                    .probe
+                    .panic_after_commit
+                    .store(true, Ordering::SeqCst);
+                release.send(()).unwrap();
+            }
+            let status = actor.observe_message_custody_for_tests().await.unwrap();
+            if let CustodyWorkerStatus::RetryAt(due) = status {
+                assert_eq!(mode == BridgeMode::LostReply, !lost && gate.is_none());
+                assert!(actor.service.message_service().has_unpublished_acceptance());
+                assert!(!actor.service.agent_provider_task_is_pending(&turn.turn_id));
+                assert_eq!(
+                    actor.service.message_service().next_message_sequence(),
+                    next + 1
+                );
+                lost = true;
+                tokio::time::sleep_until(due).await;
+            }
+        }
         references = actor.service.agent_turn_contexts()[&turn.turn_id]
             .blocks()
             .iter()
@@ -198,7 +293,12 @@ async fn actor_native_bridge_mixed_spawn_finishes_one_configured_continuation() 
             break;
         }
     }
+    assert_eq!(lost, mode == BridgeMode::LostReply);
     assert_eq!(references, 1);
+    assert_eq!(
+        actor.service.message_service().next_message_sequence(),
+        next + 1
+    );
     assert!(!actor.service.agent_provider_task_is_pending(&turn.turn_id));
     let server = tokio::spawn(async move {
         let (mut socket, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
@@ -245,6 +345,13 @@ async fn actor_native_bridge_mixed_spawn_finishes_one_configured_continuation() 
             .await
             .unwrap()
             .unwrap();
+        assert!(
+            handle
+                .claim_configured_agent_provider_task(agent.clone(), turn.turn_id.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
         let outcome = tokio::task::spawn_blocking(move || {
             crate::runtime::execute_native_shell_dispatch(dispatch)
         })
