@@ -2715,14 +2715,14 @@ pub(super) mod tests {
             .await
             .unwrap();
         let id = &created.session_id;
-        assert!(!crate::host::session::custody_root_for_tests(&config.config_root, id).exists());
+        assert!(crate::host::session::custody_root_for_tests(&config.config_root, id).exists());
         let checkpoint = initial
             .checkpoint_local_assignment(id)
             .await
             .unwrap()
             .checkpoint
             .unwrap();
-        assert!(checkpoint.snapshot_id.starts_with("local-checkpoint-"));
+        assert!(checkpoint.snapshot_id.starts_with("host-mmp-"));
         initial
             .shutdown_all(true, Duration::from_secs(3))
             .await
@@ -2880,17 +2880,7 @@ pub(super) mod tests {
             .unwrap();
         drop(initial);
 
-        let ordinary = HostSessionRouter::new(config.clone());
-        ordinary.reconcile_startup().unwrap();
-        assert!(
-            ordinary
-                .resolve_local(Some(&created.session_id), "primary")
-                .await
-                .is_err()
-        );
-        assert!(ordinary.registry.list().unwrap().is_empty());
-        drop(ordinary);
-        let restarted = offline_custody_router(config);
+        let restarted = HostSessionRouter::new(config);
         restarted.reconcile_startup().unwrap();
         let recoverable = restarted.list_recoverable_local_assignments().unwrap();
         assert_eq!(recoverable.len(), 1);

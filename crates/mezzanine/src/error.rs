@@ -111,7 +111,7 @@ impl From<mez_agent::SchedulerError> for MezError {
 impl From<mez_agent::AgentContextError> for MezError {
     fn from(error: mez_agent::AgentContextError) -> Self {
         let mut converted = Self::invalid_args(error.message());
-        converted.agent_request_assembly_failure = true;
+        converted.flags |= AGENT_REQUEST_ASSEMBLY_FAILURE;
         converted
     }
 }
@@ -156,7 +156,7 @@ impl From<mez_agent::AgentRequestAssemblyError> for MezError {
                 Self::invalid_state(error.message())
             }
         };
-        converted.agent_request_assembly_failure = true;
+        converted.flags |= AGENT_REQUEST_ASSEMBLY_FAILURE;
         converted
     }
 }
@@ -389,7 +389,7 @@ impl From<mez_agent::messaging::MessageError> for MezError {
             }
             mez_agent::messaging::MessageErrorKind::Forbidden => Self::forbidden(error.message()),
             mez_agent::messaging::MessageErrorKind::Capacity => {
-                Self::invalid_state(error.message())
+                Self::invalid_state(error.message()).with_message_capacity()
             }
         }
     }
@@ -568,8 +568,9 @@ impl MezError {
         };
         let mut converted = Self::new(kind, error.message());
         converted.io_kind = error.io_kind();
-        converted.local_transcript_precommit_retryable =
-            error.local_transcript_precommit_retryable();
+        if error.local_transcript_precommit_retryable() {
+            converted.flags |= LOCAL_TRANSCRIPT_PRECOMMIT_RETRYABLE;
+        }
         converted.verified_transcript_mismatch = if error.is_verified_prefix_mismatch() {
             Some(VerifiedTranscriptMismatch::Prefix)
         } else if error.is_verified_receipt_overlap_mismatch() {
@@ -703,6 +704,7 @@ impl From<mez_mmp_custody_store::CustodyStoreError> for MezError {
             Store::InvalidArgs(message) => Self::invalid_args(message),
             Store::InvalidState(message) => Self::invalid_state(message),
             Store::Conflict(message) => Self::conflict(message),
+            Store::Capacity(message) => Self::invalid_state(message).with_message_capacity(),
             Store::Io(error) => {
                 let mut converted = Self::new(MezErrorKind::Io, error.to_string());
                 converted.io_kind = Some(error.kind());
@@ -713,7 +715,7 @@ impl From<mez_mmp_custody_store::CustodyStoreError> for MezError {
             Store::Integrity(error) => Self::from_shared_sqlite_error(&error),
             Store::ContextAssembly(message) => {
                 let mut converted = Self::invalid_args(message);
-                converted.agent_request_assembly_failure = true;
+                converted.flags |= AGENT_REQUEST_ASSEMBLY_FAILURE;
                 converted
             }
         }
@@ -841,6 +843,10 @@ enum VerifiedTranscriptMismatch {
     ReceiptCapacityRefused,
 }
 
+const MESSAGE_CAPACITY: u8 = 1 << 0;
+const LOCAL_TRANSCRIPT_PRECOMMIT_RETRYABLE: u8 = 1 << 1;
+const AGENT_REQUEST_ASSEMBLY_FAILURE: u8 = 1 << 2;
+
 /// Carries Mez Error state for this subsystem.
 ///
 /// The type keeps related data explicit so callers can inspect and move
@@ -865,6 +871,9 @@ pub struct MezError {
     /// The field is part of structured state exchanged across this module
     /// boundary and should remain aligned with the owning type invariant.
     io_kind: Option<io::ErrorKind>,
+    /// Packed non-authorizing error flags, including lower message-capacity
+    /// pressure and local provenance. These grant no retry or execution authority.
+    flags: u8,
     /// Stores the provider raw text value for this data structure.
     ///
     /// The field is part of structured state exchanged across this module
@@ -882,17 +891,11 @@ pub struct MezError {
     provider_output_limit_state: Option<Box<mez_agent::ProviderOutputLimitState>>,
     /// Boxed provider observations keep the shared error/result layout compact.
     provider_evidence: Option<Box<ProviderErrorEvidence>>,
-    /// This local transcript failure happened before any append, so only the
-    /// persistence operation may be retried without ambiguous partial writes.
-    local_transcript_precommit_retryable: bool,
     verified_transcript_mismatch: Option<VerifiedTranscriptMismatch>,
     /// SQLite refused BEGIN for the original budget receipt; no statement ran.
     budget_receipt_begin_contended: bool,
     /// The actor proved terminal settlement of an undispatched overflow claim.
     settled_provider_refusal_overflow: bool,
-    /// A local context/request contract refused assembly. Failure reporting
-    /// must not try to manufacture another request from that rejected source.
-    agent_request_assembly_failure: bool,
     /// This failure originated in the I/O backend owned by one pane worker.
     pane_backend_failure: bool,
     /// Bounded native sandbox lifecycle diagnostics, separate from provider errors.
@@ -928,7 +931,9 @@ impl MezError {
             _ => Store::InvalidState,
         };
         mez_transcript_store::TranscriptStoreError::new_with_io(kind, self.message, self.io_kind)
-            .with_local_transcript_precommit_retryable(self.local_transcript_precommit_retryable)
+            .with_local_transcript_precommit_retryable(
+                self.flags & LOCAL_TRANSCRIPT_PRECOMMIT_RETRYABLE != 0,
+            )
     }
 
     /// Runs the new operation for this subsystem.
@@ -941,16 +946,15 @@ impl MezError {
             kind,
             message: message.into(),
             io_kind: None,
+            flags: 0,
             config_mutation_failure: None,
             provider_raw_text: None,
             provider_failure_json: None,
             provider_output_limit_state: None,
             provider_evidence: None,
-            local_transcript_precommit_retryable: false,
             verified_transcript_mismatch: None,
             budget_receipt_begin_contended: false,
             settled_provider_refusal_overflow: false,
-            agent_request_assembly_failure: false,
             pane_backend_failure: false,
             sandbox_lifecycle_failure: None,
         }
@@ -1050,13 +1054,13 @@ impl MezError {
     /// Identifies a local checked context/request failure by its typed origin,
     /// independently of provider-authored text or the general error category.
     pub(crate) fn is_agent_request_assembly_failure(&self) -> bool {
-        self.agent_request_assembly_failure
+        self.flags & AGENT_REQUEST_ASSEMBLY_FAILURE != 0
     }
 
     /// Restores local provenance from the actor's typed worker-event wrapper.
     /// Callers must never select this path from provider-authored text.
     pub(crate) fn with_agent_request_assembly_failure(mut self) -> Self {
-        self.agent_request_assembly_failure = true;
+        self.flags |= AGENT_REQUEST_ASSEMBLY_FAILURE;
         self
     }
 
@@ -1093,6 +1097,17 @@ impl MezError {
     /// from an `io::Error`.
     pub fn io_kind(&self) -> Option<io::ErrorKind> {
         self.io_kind
+    }
+
+    /// Marks a converted lower message-capacity refusal without parsing text.
+    pub(crate) fn with_message_capacity(mut self) -> Self {
+        self.flags |= MESSAGE_CAPACITY;
+        self
+    }
+
+    /// Reports whether a lower message admission refused only for capacity.
+    pub(crate) fn is_message_capacity(&self) -> bool {
+        self.flags & MESSAGE_CAPACITY != 0
     }
 
     /// Marks an error returned directly by a pane-owned I/O backend.
@@ -1342,16 +1357,15 @@ impl From<io::Error> for MezError {
             kind: MezErrorKind::Io,
             message: error.to_string(),
             io_kind: Some(error.kind()),
+            flags: 0,
             config_mutation_failure: None,
             provider_raw_text: None,
             provider_failure_json: None,
             provider_output_limit_state: None,
             provider_evidence: None,
-            local_transcript_precommit_retryable: false,
             verified_transcript_mismatch: None,
             budget_receipt_begin_contended: false,
             settled_provider_refusal_overflow: false,
-            agent_request_assembly_failure: false,
             pane_backend_failure: false,
             sandbox_lifecycle_failure: None,
         }

@@ -635,7 +635,7 @@ impl MessageAcceptanceStore for PlannedAcceptanceStore<'_> {
     ) -> std::result::Result<(), MessageAcceptanceStoreError> {
         self.quota_refused = false;
         self.commit_record(record).map_err(|error| {
-            MessageAcceptanceStoreError::Unknown(if self.quota_refused {
+            MessageAcceptanceStoreError::Unknown(if self.quota_refused || error.is_capacity() {
                 MessageError::new(
                     mez_agent::messaging::MessageErrorKind::Capacity,
                     error.to_string(),
@@ -831,8 +831,14 @@ impl PlannedAcceptanceStore<'_> {
             buffer: Vec::with_capacity(CHUNK_BYTES),
             hash: Sha256::new(),
             bytes: 0,
+            failure: None,
         };
-        serde_json::to_writer(&mut writer, record).map_err(encoding_error)?;
+        if let Err(error) = serde_json::to_writer(&mut writer, record) {
+            return Err(writer
+                .failure
+                .take()
+                .unwrap_or_else(|| encoding_error(error)));
+        }
         writer.finish_chunk()?;
         if writer.bytes != header.encoded_bytes
             || writer.index != header.chunks
@@ -945,6 +951,8 @@ struct ChunkWriter<'a> {
     hash: Sha256,
     /// Complete encoded count for second-pass consistency.
     bytes: usize,
+    /// Original typed store failure hidden by serde's io::Error boundary.
+    failure: Option<MezError>,
 }
 impl ChunkWriter<'_> {
     /// Reconciles one immutable chunk or appends one bounded fresh transaction.
@@ -978,15 +986,24 @@ impl Write for ChunkWriter<'_> {
             self.hash.update(&remaining[..take]);
             self.bytes += take;
             remaining = &remaining[take..];
-            if self.buffer.len() == CHUNK_BYTES {
-                self.finish_chunk().map_err(io::Error::other)?;
+            if self.buffer.len() == CHUNK_BYTES
+                && let Err(error) = self.finish_chunk()
+            {
+                let message = error.to_string();
+                self.failure.get_or_insert(error);
+                return Err(io::Error::other(message));
             }
         }
         Ok(bytes.len())
     }
     /// Flushes a partial final chunk; does not publish the occurrence marker.
     fn flush(&mut self) -> io::Result<()> {
-        self.finish_chunk().map_err(io::Error::other)
+        if let Err(error) = self.finish_chunk() {
+            let message = error.to_string();
+            self.failure.get_or_insert(error);
+            return Err(io::Error::other(message));
+        }
+        Ok(())
     }
 }
 

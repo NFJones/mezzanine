@@ -719,3 +719,252 @@ fn pending_ack_preserves_prior_expiry_exclusion_with_preoffered_endpoint() {
         MessageService::from_snapshot_state(&owner.snapshot_state().unwrap()).unwrap();
     }
 }
+
+/// A replay-evicted unacknowledged record survives generic ephemeral restore as
+/// truthful custody history and keeps echoing through another snapshot cycle.
+#[test]
+fn ephemeral_restore_preserves_replay_evicted_pending_history_without_ack() {
+    let mut service = MessageService::with_limits(1, 1024 * 1024);
+    let sender = service.register_agent(None, None, "sender", Vec::new());
+    let target = service.register_agent(None, None, "target", Vec::new());
+    service.subscribe(&target.agent_id).unwrap();
+    for (id, at) in [("evicted-history", 1), ("retained-history", 2)] {
+        service
+            .accept_at_with_scope(
+                &sender.agent_id,
+                mail(&sender, id, Recipient::Agent(target.agent_id.clone())),
+                MessageScope::Session,
+                at,
+            )
+            .unwrap();
+    }
+    assert_eq!(service.queue.len(), 1);
+    let snapshot = service.snapshot_state().unwrap();
+    assert!(
+        snapshot
+            .custody_messages
+            .iter()
+            .flatten()
+            .any(|row| row.envelope.id == "evicted-history")
+    );
+    let mut restored =
+        MessageService::from_snapshot_state_for_ephemeral_restore(&snapshot).unwrap();
+    let after = restored.snapshot_state().unwrap();
+    let row = after
+        .retained_messages
+        .iter()
+        .chain(after.custody_messages.iter().flatten())
+        .find(|row| row.envelope.id == "evicted-history")
+        .expect("replay-evicted unacknowledged history must survive ephemeral restore");
+    assert!(
+        row.acknowledged_recipients
+            .as_deref()
+            .unwrap_or(&[])
+            .is_empty(),
+        "ephemeral restore must not fabricate acknowledgment evidence"
+    );
+    MessageService::from_snapshot_state(&after)
+        .expect("restored custody history must remain valid for another restore");
+    assert!(
+        restored
+            .receive_subscribed(&target.agent_id, 3, 10)
+            .unwrap()
+            .messages
+            .is_empty()
+    );
+    restored
+        .accept_at_with_scope(
+            &sender.agent_id,
+            mail(
+                &sender,
+                "evicts-restored-replay",
+                Recipient::Agent(target.agent_id.clone()),
+            ),
+            MessageScope::Session,
+            4,
+        )
+        .unwrap();
+    let after_evict = restored.snapshot_state().unwrap();
+    let ids = after_evict
+        .retained_messages
+        .iter()
+        .chain(after_evict.custody_messages.iter().flatten())
+        .map(|row| row.envelope.id.as_str())
+        .collect::<std::collections::HashSet<_>>();
+    assert!(ids.contains("evicted-history"));
+    assert!(ids.contains("retained-history"));
+    assert!(ids.contains("evicts-restored-replay"));
+    MessageService::from_snapshot_state(&after_evict)
+        .expect("evicted ephemeral history must remain valid for another restore");
+}
+
+/// An offered, now-expired obligation retired by ephemeral restore must not
+/// block transport receive from delivering later live mail to that recipient.
+#[test]
+fn ephemeral_restore_expired_offered_obligation_does_not_block_transport_receive() {
+    let mut service = MessageService::with_limits(16, 1024 * 1024);
+    let sender = service.register_agent(None, None, "sender", Vec::new());
+    let target = service.register_agent(None, None, "target", Vec::new());
+    service.subscribe(&target.agent_id).unwrap();
+    let mut expiring = mail(
+        &sender,
+        "expired-offered",
+        Recipient::Agent(target.agent_id.clone()),
+    );
+    expiring.ttl_ms = Some(5);
+    service
+        .accept_at_with_scope(&sender.agent_id, expiring, MessageScope::Session, 1)
+        .unwrap();
+    let offered = service.receive_subscribed(&target.agent_id, 2, 10).unwrap();
+    assert_eq!(offered.messages.len(), 1);
+    let snapshot = service.snapshot_state().unwrap();
+    let mut restored =
+        MessageService::from_snapshot_state_for_ephemeral_restore(&snapshot).unwrap();
+    assert!(
+        restored.advance_subscription(&target.agent_id, 1).is_err(),
+        "a retired ephemeral endpoint must not be acknowledged"
+    );
+    restored
+        .accept_at_with_scope(
+            &sender.agent_id,
+            mail(
+                &sender,
+                "live-after-restore",
+                Recipient::Agent(target.agent_id.clone()),
+            ),
+            MessageScope::Session,
+            3,
+        )
+        .unwrap();
+    assert!(
+        restored
+            .offered_uncommitted_deliveries(&target.agent_id)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !restored
+            .receive_for(&target.agent_id, 10)
+            .iter()
+            .any(|envelope| envelope.id == "expired-offered")
+    );
+    let batch = restored
+        .receive_transport_subscribed(&target.agent_id, 10, 10)
+        .unwrap();
+    assert!(
+        batch
+            .messages
+            .iter()
+            .any(|message| message.envelope.id == "live-after-restore")
+    );
+    assert!(
+        !batch
+            .messages
+            .iter()
+            .any(|message| message.envelope.id == "expired-offered")
+    );
+}
+
+/// A suppressed unoffered non-expired obligation must not block a later live
+/// occurrence from being offered, cumulatively acknowledged, and retired.
+#[test]
+fn ephemeral_restore_unoffered_retired_obligation_does_not_block_later_ack() {
+    let mut service = MessageService::with_limits(16, 1024 * 1024);
+    let sender = service.register_agent(None, None, "sender", Vec::new());
+    let target = service.register_agent(None, None, "target", Vec::new());
+    service.subscribe(&target.agent_id).unwrap();
+    service
+        .accept_at_with_scope(
+            &sender.agent_id,
+            mail(
+                &sender,
+                "suppressed-unoffered",
+                Recipient::Agent(target.agent_id.clone()),
+            ),
+            MessageScope::Session,
+            1,
+        )
+        .unwrap();
+    let snapshot = service.snapshot_state().unwrap();
+    let mut restored =
+        MessageService::from_snapshot_state_for_ephemeral_restore(&snapshot).unwrap();
+    restored
+        .accept_at_with_scope(
+            &sender.agent_id,
+            mail(
+                &sender,
+                "live-ackable",
+                Recipient::Agent(target.agent_id.clone()),
+            ),
+            MessageScope::Session,
+            2,
+        )
+        .unwrap();
+    let offered = restored
+        .receive_subscribed(&target.agent_id, 3, 10)
+        .unwrap();
+    assert_eq!(offered.messages.len(), 1);
+    assert_eq!(offered.messages[0].envelope.id, "live-ackable");
+    let cursor = restored
+        .advance_subscription(&target.agent_id, offered.messages[0].sequence)
+        .unwrap();
+    assert_eq!(cursor.last_sequence, offered.messages[0].sequence);
+    let after_ack = restored.snapshot_state().unwrap();
+    MessageService::from_snapshot_state(&after_ack)
+        .expect("cumulative ACK over a suppressed ephemeral obligation must round-trip");
+    assert!(
+        restored
+            .receive_subscribed(&target.agent_id, 4, 10)
+            .unwrap()
+            .messages
+            .is_empty()
+    );
+}
+
+/// An acknowledged replay row evicted after ephemeral restore must be dropped
+/// from history rather than emitted as invalid custody-only pending state.
+#[test]
+fn ephemeral_restore_does_not_keep_acknowledged_evicted_row_as_custody_history() {
+    let mut service = MessageService::with_limits(2, 1024 * 1024);
+    let sender = service.register_agent(None, None, "sender", Vec::new());
+    let target = service.register_agent(None, None, "target", Vec::new());
+    service.subscribe(&target.agent_id).unwrap();
+    for (id, at) in [("acked-replay", 1), ("unacked-replay", 2)] {
+        service
+            .accept_at_with_scope(
+                &sender.agent_id,
+                mail(&sender, id, Recipient::Agent(target.agent_id.clone())),
+                MessageScope::Session,
+                at,
+            )
+            .unwrap();
+    }
+    let offered = service.receive_subscribed(&target.agent_id, 3, 10).unwrap();
+    assert_eq!(offered.messages.len(), 2);
+    service.advance_subscription(&target.agent_id, 1).unwrap();
+    let snapshot = service.snapshot_state().unwrap();
+    let mut restored =
+        MessageService::from_snapshot_state_for_ephemeral_restore(&snapshot).unwrap();
+    restored
+        .accept_at_with_scope(
+            &sender.agent_id,
+            mail(
+                &sender,
+                "evicts-acked",
+                Recipient::Agent(target.agent_id.clone()),
+            ),
+            MessageScope::Session,
+            4,
+        )
+        .unwrap();
+    let after = restored.snapshot_state().unwrap();
+    assert!(
+        !after
+            .retained_messages
+            .iter()
+            .chain(after.custody_messages.iter().flatten())
+            .any(|row| row.envelope.id == "acked-replay")
+    );
+    MessageService::from_snapshot_state(&after)
+        .expect("acknowledged eviction must not produce invalid custody history");
+}

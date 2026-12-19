@@ -357,10 +357,21 @@ fn runtime_external_retirement_preserves_shared_message_traffic() {
             }
         }
         let after = service.message_service().snapshot_state().unwrap();
-        assert_eq!(
-            after.retained_messages, before.retained_messages,
-            "operation={operation}"
-        );
+        let mut after_retained = after.retained_messages.clone();
+        let mut before_retained = before.retained_messages.clone();
+        if operation == "restore" {
+            for row in &mut after_retained {
+                assert!(
+                    row.ephemeral_retired_recipients.is_some(),
+                    "generic restore marks unacknowledged obligations retired"
+                );
+                row.ephemeral_retired_recipients = None;
+            }
+        }
+        for row in &mut before_retained {
+            row.ephemeral_retired_recipients = None;
+        }
+        assert_eq!(after_retained, before_retained, "operation={operation}");
         assert_eq!(
             after.accepted_messages, before.accepted_messages,
             "operation={operation}"

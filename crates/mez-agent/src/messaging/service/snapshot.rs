@@ -27,6 +27,28 @@ impl MessageService {
     /// Captures complete local message protocol state without storage I/O.
     /// Returns `InvalidState` when any retained payload is unavailable; no
     /// partial snapshot or substitute empty payload escapes on failure.
+    fn queued_snapshot(&self, queued: &QueuedEnvelope) -> Result<MessageQueuedEnvelopeSnapshot> {
+        let mut snapshot = queued_envelope_snapshot(queued)?;
+        let terminal = queued.terminal.lock().ok();
+        let retired = queued
+            .recipient_bindings
+            .iter()
+            .enumerate()
+            .filter(|(index, (id, _))| {
+                self.ephemeral_retired_obligations
+                    .contains(&(id.clone(), queued.sequence))
+                    && terminal
+                        .as_ref()
+                        .is_some_and(|terminal| terminal.get(*index).is_some_and(Option::is_none))
+            })
+            .map(|(_, (id, _))| id.as_str().to_string())
+            .collect::<Vec<_>>();
+        if !retired.is_empty() {
+            snapshot.ephemeral_retired_recipients = Some(retired);
+        }
+        Ok(snapshot)
+    }
+
     pub fn snapshot_state(&self) -> Result<MessageServiceSnapshot> {
         if self.has_unpublished_terminal() {
             return Err(MessageError::invalid_state(
@@ -80,7 +102,7 @@ impl MessageService {
         let retained_messages = self
             .queue
             .iter()
-            .map(|queued| queued_envelope_snapshot(queued))
+            .map(|queued| self.queued_snapshot(queued))
             .collect::<Result<Vec<_>>>()?;
         let mut accepted_messages = self
             .accepted_messages
@@ -92,7 +114,7 @@ impl MessageService {
         Ok(MessageServiceSnapshot {
             storage_snapshot: None,
             protocol: MMP_PROTOCOL.to_string(),
-            schema_version: 9,
+            schema_version: 11,
             sender_provenance: Some(super::sender_provenance::capture(self)),
             next_sequence: self.next_sequence,
             retention_messages: self.retention_messages,
@@ -121,11 +143,14 @@ impl MessageService {
                     .iter()
                     .map(|row| row.sequence)
                     .collect::<HashSet<_>>();
-                self.pending
+                let mut rows = self
+                    .pending
                     .values()
                     .filter(|row| !replay.contains(&row.sequence))
-                    .map(|row| queued_envelope_snapshot(row))
-                    .collect::<Result<Vec<_>>>()?
+                    .map(|row| self.queued_snapshot(row))
+                    .collect::<Result<Vec<_>>>()?;
+                rows.sort_by_key(|row| row.sequence);
+                rows
             }),
             accepted_messages,
         })
@@ -138,6 +163,17 @@ impl MessageService {
         Self::from_snapshot_state_with_pending_limits(snapshot, PendingDeliveryLimits::default())
     }
 
+    /// Restores generic non-custodial snapshot history for an ephemeral runtime.
+    /// Unacknowledged recipient obligations are not recreated, because a process
+    /// without the original acceptance ledger cannot deliver them safely. The
+    /// snapshot stays truthful: recipient slots remain unacknowledged and the
+    /// original offered/retained records can round-trip validation unchanged.
+    pub fn from_snapshot_state_for_ephemeral_restore(
+        snapshot: &MessageServiceSnapshot,
+    ) -> Result<Self> {
+        Self::from_snapshot_state_inner(snapshot, PendingDeliveryLimits::default(), false)
+    }
+
     /// Restores delivery facts under explicitly supplied destination budgets.
     /// Invalid policy or over-cap custody (including legacy reconstruction)
     /// returns `InvalidArgs`; no accepted source is evicted to satisfy a limit.
@@ -146,6 +182,14 @@ impl MessageService {
     pub fn from_snapshot_state_with_pending_limits(
         snapshot: &MessageServiceSnapshot,
         pending_limits: PendingDeliveryLimits,
+    ) -> Result<Self> {
+        Self::from_snapshot_state_inner(snapshot, pending_limits, true)
+    }
+
+    fn from_snapshot_state_inner(
+        snapshot: &MessageServiceSnapshot,
+        pending_limits: PendingDeliveryLimits,
+        restore_pending_obligations: bool,
     ) -> Result<Self> {
         let pending_limits = pending_limits.validate()?;
         validate_message_service_snapshot(snapshot, pending_limits)?;
@@ -222,6 +266,7 @@ impl MessageService {
         }
         let mut queue = VecDeque::new();
         let mut pending = std::collections::BTreeMap::new();
+        let mut ephemeral_retired_obligations = std::collections::HashSet::new();
         let mut retained_sources = HashMap::new();
         let mut queued_bytes = 0usize;
         let replay_sequences = snapshot
@@ -275,7 +320,15 @@ impl MessageService {
             } else {
                 vec![None; acknowledged.len()]
             };
-            let is_pending = acknowledged
+            let retired_snapshot = if snapshot.schema_version >= 11 {
+                retained
+                    .ephemeral_retired_recipients
+                    .as_deref()
+                    .unwrap_or(&[])
+            } else {
+                &[]
+            };
+            let has_uncommitted = acknowledged
                 .iter()
                 .zip(&terminal)
                 .any(|(ack, terminal)| !ack && !terminal.is_some_and(|terminal| terminal.released));
@@ -325,8 +378,29 @@ impl MessageService {
                 ),
             });
             retained_sources.insert(queued.envelope.id.clone(), queued.clone());
-            if is_pending {
+            if has_uncommitted {
                 pending.insert(queued.sequence, queued.clone());
+            }
+            if !restore_pending_obligations || !retired_snapshot.is_empty() {
+                let acknowledged = queued.acknowledged.lock().map_err(|_| {
+                    MessageError::invalid_state("MMP commit evidence is unavailable")
+                })?;
+                let terminal = queued.terminal.lock().map_err(|_| {
+                    MessageError::invalid_state("MMP terminal evidence is unavailable")
+                })?;
+                for ((recipient, _), (acknowledged, terminal)) in queued
+                    .recipient_bindings
+                    .iter()
+                    .zip(acknowledged.iter().zip(terminal.iter()))
+                {
+                    let explicitly_retired =
+                        retired_snapshot.iter().any(|id| id == recipient.as_str());
+                    if explicitly_retired
+                        || (!restore_pending_obligations && !*acknowledged && terminal.is_none())
+                    {
+                        ephemeral_retired_obligations.insert((recipient.clone(), queued.sequence));
+                    }
+                }
             }
             if replay_sequences.contains(&queued.sequence) {
                 queue.push_back(queued);
@@ -414,6 +488,7 @@ impl MessageService {
             accepted_messages,
             queue,
             pending,
+            ephemeral_retired_obligations,
             pending_release_generation: 0,
             reserve_dependency_capacity: false,
             pending_limits,

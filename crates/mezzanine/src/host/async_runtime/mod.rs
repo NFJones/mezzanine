@@ -140,11 +140,7 @@ mod daemon;
 /// The nested module keeps its implementation details isolated while this
 /// declaration makes the boundary available to the crate.
 mod events;
-/// Original MMP storage custody with raw/ACK actor ownership; product activation pending.
-#[allow(
-    dead_code,
-    reason = "durable MMP ingress integration continues under e048f9a8"
-)]
+/// Original MMP storage custody with raw/ACK actor ownership for hosted local sessions.
 pub(crate) mod mmp_custody;
 /// Exposes the pane io module boundary.
 ///

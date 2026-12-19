@@ -314,6 +314,9 @@ impl MessageService {
         {
             if !self.accepted_recipient(row, recipient)
                 || self.recipient_is_terminal(row, recipient)
+                || self
+                    .ephemeral_retired_obligations
+                    .contains(&(recipient.clone(), row.sequence))
             {
                 continue;
             }
@@ -580,6 +583,12 @@ impl MessageService {
         let mut acknowledgements = Vec::new();
         let mut exclusions = Vec::new();
         for entry in &identity.entries {
+            if self
+                .ephemeral_retired_obligations
+                .contains(&(identity.cursor.recipient.clone(), entry.sequence))
+            {
+                return Err(changed());
+            }
             let row = self.pending.get(&entry.sequence).ok_or_else(changed)?;
             let index = entry.binding_index as usize;
             if row
@@ -640,6 +649,12 @@ impl MessageService {
                 std::ops::Bound::Unbounded,
             )) {
                 if !self.accepted_recipient(row, &identity.cursor.recipient) {
+                    continue;
+                }
+                if self
+                    .ephemeral_retired_obligations
+                    .contains(&(identity.cursor.recipient.clone(), row.sequence))
+                {
                     continue;
                 }
                 let index = row

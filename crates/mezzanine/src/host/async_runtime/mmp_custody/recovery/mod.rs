@@ -47,10 +47,12 @@ pub(crate) struct RecoveredMessageCustody {
 }
 impl RecoveredMessageCustody {
     /// Borrows original saved facts; these bytes are not live native authority.
+    #[cfg(test)]
     pub fn checkpoint(&self) -> &MessageServiceSnapshot {
         &self.checkpoint
     }
     /// Borrows canonical custody for trusted startup qualification only.
+    #[cfg(test)]
     pub fn service_mut(&mut self) -> &mut MessageService {
         &mut self.service
     }
@@ -124,6 +126,7 @@ impl MmpCustodyRoot {
     /// Starts recovery of an existing original on an already-owned blocking
     /// lane. Input is consumed, never reconstructed from an observer/status.
     /// Failure preserves original custody; no root/session publication occurs.
+    #[cfg(test)]
     pub fn recover(
         root: PathBuf,
         owner: String,
@@ -172,6 +175,7 @@ impl MmpCustodyRoot {
     }
 
     /// Registers immutable input and the actual worker before exposing observers.
+    #[cfg(test)]
     pub(super) fn construct_recovery(
         destination: Destination,
         runtime: Handle,
@@ -249,6 +253,7 @@ impl MmpCustodyRoot {
 
     /// Retries the exact original only after actual join and monotonic backoff.
     /// A positive cold result cannot be replaced or issued for a second read.
+    #[cfg(test)]
     pub fn retry_recovery(&self, now: Instant) -> Result<bool> {
         let mut state = self.0.state.lock().map_err(|_| ownership_error())?;
         let State::Recovered {

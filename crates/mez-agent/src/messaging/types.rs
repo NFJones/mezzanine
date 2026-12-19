@@ -6,7 +6,7 @@
 //! sender provenance. Fresh historical versions grant no registration, project
 //! membership, reconnect or subscription authority.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use mez_core::ids::{AgentId, IdFactory, PaneId, WindowId};
@@ -774,6 +774,10 @@ pub struct MessageService {
     /// Pending delivery references share the canonical occurrence with replay.
     /// No payload is cloned when its optional replay reference is evicted.
     pub(super) pending: BTreeMap<MessageSequence, Arc<QueuedEnvelope>>,
+    /// Exact recipient obligations retired by an ephemeral generic restore.
+    /// They remain unacknowledged history, but must never be delivered or offered
+    /// without the original acceptance/custody owner.
+    pub(super) ephemeral_retired_obligations: HashSet<(AgentId, MessageSequence)>,
     /// Local pressure wake only. Never restored or used as admission authority.
     pub(super) pending_release_generation: u64,
     /// Actor-owned admission policy, never selected by a frame or snapshot.
@@ -1065,6 +1069,11 @@ pub struct MessageQueuedEnvelopeSnapshot {
     /// Schema8 original sender interval; None explicitly means legacy unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_registered_after_sequence: Option<MessageSequence>,
+    /// Exact recipient obligations retired by ephemeral generic restore. These
+    /// are not ACKs and cannot authorize delivery, but distinguish historical
+    /// retired slots from live uncommitted custody for snapshot validation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ephemeral_retired_recipients: Option<Vec<String>>,
 }
 
 /// Private selected-occurrence evidence, not an application commit receipt.

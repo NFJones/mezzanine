@@ -14,7 +14,7 @@ use super::*;
 /// Captures each canonical source before current registry changes can reinterpret
 /// it. Queue indexes already contain the shared replay/custody union exactly once.
 pub(super) fn capture(service: &MessageService) -> Vec<MessageSenderProvenanceSnapshot> {
-    service
+    let mut rows = service
         .queued_by_sequence
         .values()
         .map(|row| MessageSenderProvenanceSnapshot {
@@ -29,7 +29,9 @@ pub(super) fn capture(service: &MessageService) -> Vec<MessageSenderProvenanceSn
                     .get(&row.envelope.sender.agent_id)
                     .is_some_and(|floor| floor.fresh_sender_versions.is_some()),
         })
-        .collect()
+        .collect::<Vec<_>>();
+    rows.sort_by_key(|row| row.sequence);
+    rows
 }
 
 /// Checks complete, uniquely ordered provenance against bounded canonical rows.

@@ -977,3 +977,33 @@ fn admission_worker_loss_after_real_commit_reconciles_same_disk_occurrence_once(
     );
     MessageService::from_snapshot_state(&service.snapshot_state().unwrap()).unwrap();
 }
+
+/// Real storage unavailability codes retain the bounded capacity class while
+/// contention keeps its separate retryable conflict classification.
+#[test]
+fn sqlite_storage_unavailability_maps_to_capacity_and_busy_stays_conflict() {
+    for code in [
+        rusqlite::ffi::SQLITE_FULL,
+        rusqlite::ffi::SQLITE_READONLY,
+        rusqlite::ffi::SQLITE_PERM,
+        rusqlite::ffi::SQLITE_CANTOPEN,
+        rusqlite::ffi::SQLITE_IOERR,
+        rusqlite::ffi::SQLITE_NOMEM,
+    ] {
+        let error = database_error(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(code),
+            None,
+        ));
+        assert!(error.is_capacity(), "SQLite code {code} must be capacity");
+    }
+    for code in [rusqlite::ffi::SQLITE_BUSY, rusqlite::ffi::SQLITE_LOCKED] {
+        let error = database_error(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(code),
+            None,
+        ));
+        assert!(
+            matches!(error, MezError::Conflict(_)),
+            "SQLite code {code} must remain contention conflict"
+        );
+    }
+}

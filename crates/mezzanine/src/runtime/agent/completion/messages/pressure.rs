@@ -118,10 +118,22 @@ impl RuntimeSessionService {
             return true;
         }
         let state = &self.agent.completion_settlements;
-        let reserve = if self.source_unblocks_wait(candidate) {
+        let reserve = if self.source_unblocks_wait(candidate)
+            || self.turn_has_spent_pressure_decision(&candidate.turn.turn_id)
+        {
             0
         } else {
-            2
+            RESERVED_POSITIONS
+        };
+        let reserved_payload = if reserve == 0 {
+            0
+        } else {
+            RESERVED_PAYLOAD_BYTES
+        };
+        let reserved_metadata = if reserve == 0 {
+            0
+        } else {
+            RESERVED_METADATA_BYTES
         };
         let mut count = 0;
         let payload = candidate.payload_bytes;
@@ -138,8 +150,8 @@ impl RuntimeSessionService {
                 )
             });
         count < MAX_SOURCES - reserve
-            && body <= 4 * 1024 * 1024 - reserve * 16 * 1024
-            && meta <= 1024 * 1024 - reserve * 4096
+            && body <= MAX_DEFERRED_PAYLOAD_BYTES - reserved_payload
+            && meta <= MAX_DEFERRED_METADATA_BYTES - reserved_metadata
     }
 
     /// Account for all staged sources, including non-head siblings.

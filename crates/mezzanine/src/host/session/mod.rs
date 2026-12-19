@@ -199,8 +199,8 @@ impl SessionFactory {
         .await
     }
 
-    /// Internal fresh/recovered native custody startup for offline qualification.
-    /// Ordinary construction and generic imports cannot select this path.
+    /// Hosted-local fresh/recovered native custody startup. Ordinary non-hosted
+    /// construction and generic imports cannot select this path.
     pub(crate) async fn create_with_native_custody(
         request: SessionFactoryRequest,
         native: PaneProcessRetirementOwner,

@@ -197,9 +197,9 @@ before acceptance, allowing restart to scan original messages/ACKs without a
 manual message checkpoint. Generic factory startup refuses an existing custody
 root rather than ignore its mail when layout data lacks message state. Missing,
 copied, changed or corrupt original/private evidence refuses startup.
-Canonical native commit deduplication, complete recovery/liveness and the
-remaining durability gates are unfinished, so this mode is still unavailable in
-normal product setup.
+Hosted local assignments use this qualified durable recovery path; canonical
+native commit deduplication, bounded recovery/liveness and ingress limits remain
+as documented, and this mode is not selected for non-hosted sessions.
 A saved store identifier or matching pane/conversation label grants no recovery
 or reconnect authority.
 

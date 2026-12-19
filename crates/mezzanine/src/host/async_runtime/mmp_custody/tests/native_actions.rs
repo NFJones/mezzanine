@@ -1780,6 +1780,78 @@ async fn full_store_releases_writer_on_second_choice_without_renewing_feedback()
     full_store_decision(true).await;
 }
 
+/// The accepted send is already published, but a failed position read must not
+/// leave the actor's durable root fenced. The actor alone drives the bounded
+/// retry back to Idle without another write, provider call or send.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn actor_native_position_refresh_backoff_recovers_accepted_send() {
+    let fixture = Fixture::new(true);
+    let (handle, mut actor, root, turn, target, _) =
+        actor_fixture(&fixture, mez_agent::ApprovalPolicy::AutoAllow).await;
+    actor.service.configure_agent_scheduler_limit(1).unwrap();
+    fixture.probe.lose_acceptance_anchor_reads(2);
+    let runner = tokio::spawn(actor.run());
+    let dispatch = handle
+        .claim_configured_agent_provider_task(
+            mez_core::ids::AgentId::opaque(turn.agent_id.clone()).unwrap(),
+            turn.turn_id.clone(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let (provider, dispatch, execution) = plan(dispatch, &target, false).await;
+    complete(&handle, &dispatch, execution).await;
+    await_delivery(&handle, &target).await;
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            if root.observe().await.unwrap() == CustodyWorkerStatus::Idle {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("actor must drive the original root back to idle after position failure");
+    handle.shutdown().await.unwrap();
+    let mut exited = runner.await.unwrap();
+    exited.service.terminate_all_pane_processes().unwrap();
+    accepted(&exited, &turn, false);
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.probe.attempts.load(Ordering::SeqCst), 1);
+}
+
+/// A permanent post-publication position-read failure must surface at graceful
+/// shutdown without hanging forever on the bounded retry backoff. The accepted
+/// occurrence is already on disk and must not be rewritten or republished.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn actor_permanent_position_read_failure_does_not_block_shutdown() {
+    let fixture = Fixture::new(true);
+    let (handle, mut actor, _root, turn, target, _) =
+        actor_fixture(&fixture, mez_agent::ApprovalPolicy::AutoAllow).await;
+    actor.service.configure_agent_scheduler_limit(1).unwrap();
+    fixture.probe.lose_acceptance_anchor_reads(usize::MAX);
+    let runner = tokio::spawn(actor.run());
+    let dispatch = handle
+        .claim_configured_agent_provider_task(
+            mez_core::ids::AgentId::opaque(turn.agent_id.clone()).unwrap(),
+            turn.turn_id.clone(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let (provider, dispatch, execution) = plan(dispatch, &target, false).await;
+    complete(&handle, &dispatch, execution).await;
+    await_delivery(&handle, &target).await;
+    let shutdown = tokio::time::timeout(Duration::from_secs(10), handle.shutdown())
+        .await
+        .expect("permanent position failure must not hang shutdown");
+    assert!(shutdown.is_err());
+    let mut exited = runner.await.unwrap();
+    exited.service.terminate_all_pane_processes().unwrap();
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.probe.attempts.load(Ordering::SeqCst), 1);
+}
+
 async fn full_store_decision(replace: bool) {
     let fixture = Fixture::new(true);
     let (handle, mut actor, root, turn, target, _) =

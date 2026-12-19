@@ -159,6 +159,7 @@ pub(super) fn queued_envelope_snapshot(
                 .unwrap_or_default(),
         ),
         sender_registered_after_sequence: queued.sender_registered_after_sequence,
+        ephemeral_retired_recipients: None,
     })
 }
 

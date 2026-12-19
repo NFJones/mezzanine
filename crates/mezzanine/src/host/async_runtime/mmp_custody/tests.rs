@@ -31,6 +31,8 @@ pub(super) struct Probe {
     panic_after_refusal: AtomicBool,
     /// Optional generated-directory relocation after actual commit.
     relocate_after_commit: Mutex<Option<(PathBuf, PathBuf)>>,
+    /// Bounded transient failures while reading the next acceptance position.
+    acceptance_anchor_failures: AtomicUsize,
 }
 impl Probe {
     /// Constructs a retained real worker gate with optional immediate release.
@@ -44,7 +46,35 @@ impl Probe {
             exit_after_commit: AtomicBool::new(false),
             panic_after_refusal: AtomicBool::new(false),
             relocate_after_commit: Mutex::new(None),
+            acceptance_anchor_failures: AtomicUsize::new(0),
         })
+    }
+    /// Injects post-commit/per-refresh position-read failures without losing
+    /// the exact committed or refused original.
+    pub(in crate::host::async_runtime::mmp_custody) fn lose_acceptance_anchor_reads(
+        &self,
+        count: usize,
+    ) {
+        self.acceptance_anchor_failures
+            .store(count, Ordering::SeqCst);
+    }
+    /// Consumes one injected acceptance position-read failure.
+    pub(super) fn take_acceptance_anchor_failure(&self) -> bool {
+        let mut remaining = self.acceptance_anchor_failures.load(Ordering::SeqCst);
+        loop {
+            let Some(next) = remaining.checked_sub(1) else {
+                return false;
+            };
+            match self.acceptance_anchor_failures.compare_exchange_weak(
+                remaining,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => remaining = actual,
+            }
+        }
     }
     /// Blocks the physical worker without occupying any async executor thread.
     pub(super) fn before_write(&self) {
@@ -121,12 +151,15 @@ impl Fixture {
     }
     /// Registers actual root custody before any observer or original write.
     fn root(&self) -> MmpCustodyRoot {
+        self.root_with_limits(CustodyStoreLimits::default())
+    }
+    fn root_with_limits(&self, limits: CustodyStoreLimits) -> MmpCustodyRoot {
         MmpCustodyRoot::construct(
             Destination {
                 clock_source: Default::default(),
                 root: self.path.clone(),
                 owner: "original-session".into(),
-                limits: CustodyStoreLimits::default(),
+                limits,
             },
             Handle::current(),
             Some(self.probe.clone()),
@@ -586,6 +619,62 @@ async fn uncertain_storage_failures_back_off_and_foreign_retry_cannot_consume_in
     assert_eq!(fixture.probe.attempts.load(Ordering::SeqCst), 3);
 }
 
+/// A real page ceiling can fail after a partial stage header exists. That
+/// outcome must still retain capacity through join and qualified noncommit so
+/// the original sender receives the bounded capacity decision instead of a
+/// generic invalid-state transport failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn actual_page_full_partial_write_retains_capacity_through_recovery() {
+    let fixture = Fixture::new(true);
+    let root = fixture.root_with_limits(CustodyStoreLimits {
+        database_pages: 4,
+        ..CustodyStoreLimits::default()
+    });
+    root.observe().await.unwrap();
+    let (mut service, sender, target, _) = fixture_service();
+    let ticket = service
+        .prepare_acceptance(
+            &sender.agent_id,
+            envelope(&sender, &target, "page-full"),
+            MessageScope::Session,
+            100,
+            512 * 1024,
+            None,
+        )
+        .unwrap();
+    root.start(&mut service, &ticket, None).unwrap();
+    let CustodyWorkerStatus::RetryAt(first) = root.observe().await.unwrap() else {
+        panic!("expected actual SQLite page-full failure")
+    };
+    assert!(
+        root.joined_quota_refusal(),
+        "partial page-full write must retain capacity classification"
+    );
+    assert!(
+        !root.can_yield_acknowledgement().unwrap(),
+        "touched store state is not an untouched ACK candidate"
+    );
+    assert!(root.recover_failed_stage(&mut service, first).unwrap());
+    assert_eq!(
+        root.observe().await.unwrap(),
+        CustodyWorkerStatus::AwaitingRefusal
+    );
+    assert!(
+        root.quota_refusal_recorded(),
+        "capacity remains observable after qualified recovery"
+    );
+    root.release_rejected(&mut service, None).unwrap();
+    assert_eq!(
+        fixture
+            .connection()
+            .query_row("SELECT COUNT(*) FROM records", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
+        1,
+        "qualified recovery leaves only the bounded abort disposition"
+    );
+}
+
 /// Settling a first original releases one store for a second occurrence using
 /// the actual off-actor-observed generation. Root reuse never starts another
 /// message while the first committed positive fact still awaits adoption.
@@ -616,6 +705,116 @@ async fn consecutive_originals_advance_store_only_after_exact_actor_adoption() {
     }
     assert_eq!(fixture.probe.attempts.load(Ordering::SeqCst), 2);
     assert_eq!(root.observe().await.unwrap(), CustodyWorkerStatus::Idle);
+}
+
+/// A transient post-commit position read must not permanently fence the root.
+/// The accepted fact stays published once while the same connection refreshes
+/// off actor without issuing another write or occurrence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postcommit_position_failure_refreshes_without_republishing_or_rewriting() {
+    let fixture = Fixture::new(true);
+    let root = fixture.root();
+    root.observe().await.unwrap();
+    let (mut service, sender, target, _) = fixture_service();
+    fixture.probe.lose_acceptance_anchor_reads(1);
+    let ticket = service
+        .prepare_acceptance(
+            &sender.agent_id,
+            envelope(&sender, &target, "position-refresh"),
+            MessageScope::Session,
+            100,
+            4096,
+            None,
+        )
+        .unwrap();
+    root.start(&mut service, &ticket, None).unwrap();
+    assert_eq!(
+        root.observe().await.unwrap(),
+        CustodyWorkerStatus::AwaitingAdoption
+    );
+    assert_eq!(
+        root.adopt(&mut service, None).unwrap().sequence,
+        ticket.sequence()
+    );
+    assert_eq!(service.next_message_sequence(), 2);
+    assert_eq!(root.observe().await.unwrap(), CustodyWorkerStatus::Idle);
+    assert_eq!(fixture.probe.attempts.load(Ordering::SeqCst), 1);
+
+    // The recovered root accepts its next original exactly once.
+    let next = service
+        .prepare_acceptance(
+            &sender.agent_id,
+            envelope(&sender, &target, "position-refresh-next"),
+            MessageScope::Session,
+            101,
+            4096,
+            None,
+        )
+        .unwrap();
+    root.start(&mut service, &next, None).unwrap();
+    assert_eq!(
+        root.observe().await.unwrap(),
+        CustodyWorkerStatus::AwaitingAdoption
+    );
+    assert_eq!(
+        root.adopt(&mut service, None).unwrap().sequence,
+        next.sequence()
+    );
+    assert_eq!(fixture.probe.attempts.load(Ordering::SeqCst), 2);
+}
+
+/// Repeated position-read failure backs off while the already-published
+/// committed fact remains accepted; the same connection resumes once I/O returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postcommit_position_failure_backs_off_then_resumes_same_fact() {
+    let fixture = Fixture::new(true);
+    let root = fixture.root();
+    root.observe().await.unwrap();
+    let (mut service, sender, target, _) = fixture_service();
+    fixture.probe.lose_acceptance_anchor_reads(2);
+    let ticket = service
+        .prepare_acceptance(
+            &sender.agent_id,
+            envelope(&sender, &target, "position-backoff"),
+            MessageScope::Session,
+            100,
+            4096,
+            None,
+        )
+        .unwrap();
+    root.start(&mut service, &ticket, None).unwrap();
+    root.observe().await.unwrap();
+    root.adopt(&mut service, None).unwrap();
+    let retry_at = match root.observe().await.unwrap() {
+        CustodyWorkerStatus::PositionRefreshRetryAt(at) => at,
+        other => panic!("expected position retry, got {other:?}"),
+    };
+    assert!(retry_at > Instant::now());
+    assert_eq!(service.next_message_sequence(), 2);
+    assert_eq!(fixture.probe.attempts.load(Ordering::SeqCst), 1);
+
+    let blocked = service
+        .prepare_acceptance(
+            &sender.agent_id,
+            envelope(&sender, &target, "position-blocked"),
+            MessageScope::Session,
+            101,
+            4096,
+            None,
+        )
+        .unwrap();
+    assert!(root.start(&mut service, &blocked, None).is_err());
+    service.cancel_acceptance(&blocked).unwrap();
+    assert!(
+        !root
+            .retry_position_refresh(retry_at - Duration::from_millis(1))
+            .unwrap()
+    );
+    assert!(root.retry_position_refresh(retry_at).unwrap());
+    assert_eq!(root.observe().await.unwrap(), CustodyWorkerStatus::Idle);
+    assert_eq!(fixture.probe.attempts.load(Ordering::SeqCst), 1);
+    // The canceled unpublished reservation still consumed a monotonic sequence.
+    assert_eq!(service.next_message_sequence(), 3);
 }
 
 /// Concurrent observers share one cancellation-safe observation slot. Cancelling

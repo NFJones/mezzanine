@@ -4,8 +4,9 @@
 //! capture; it is not a wire endpoint or a permission decision. Capacity selection
 //! precedes lower reservation. Runtime metadata and the original reply survive
 //! task/observer teardown until actual lower/request/native adoption or qualified
-//! refusal. Normal native action/approval continuation activation remains separate;
-//! this receipt boundary cannot substitute for canonical action-result publication.
+//! refusal. This receipt boundary cannot substitute for canonical action-result
+//! publication; ordinary native action/approval continuations use the shared
+//! stored-message path.
 
 use super::*;
 use mez_agent::{
@@ -19,7 +20,7 @@ impl AsyncRuntimeSessionActor {
     /// never-issued paired reservation. Reply cancellation never revokes custody.
     #[allow(
         dead_code,
-        reason = "native action/approval source activation continues under e048f9a8"
+        reason = "trusted tracked receipt boundary retained for integration fixtures"
     )]
     pub(in crate::host::async_runtime) fn start_tracked_native_message(
         &mut self,

@@ -247,7 +247,7 @@ fn legacy_exact_reused_floor_migrates_but_ambiguous_history_does_not() {
     let original = legacy.clone();
     let mut restored = MessageService::from_snapshot_state(&legacy).unwrap();
     assert_eq!(legacy, original);
-    assert_eq!(restored.snapshot_state().unwrap().schema_version, 9);
+    assert_eq!(restored.snapshot_state().unwrap().schema_version, 11);
     restored
         .subscribe_from_retained_start(&sender.agent_id)
         .unwrap();

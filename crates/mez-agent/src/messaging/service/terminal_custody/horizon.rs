@@ -1,8 +1,8 @@
 //! Exact unreleased terminal before-images for bounded durable horizon release.
 //!
 //! This is automatic terminal retention, not original-sender consumption. Its
-//! captured wall observation is never refreshed by retry. A later elapsed-clock
-//! policy remains required before normal durable activation across rollback.
+//! captured wall observation is never refreshed by retry. The original elapsed
+//! clock policy governs rollback durability across hosted local activation.
 
 use super::*;
 

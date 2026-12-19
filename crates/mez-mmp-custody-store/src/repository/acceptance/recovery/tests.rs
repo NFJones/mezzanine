@@ -478,6 +478,11 @@ fn actual_page_full_partial_stage_can_be_qualified_and_released() {
     else {
         panic!("expected actual SQLite page-full")
     };
+    assert_eq!(
+        unknown.error().kind(),
+        mez_agent::messaging::MessageErrorKind::Capacity,
+        "real SQLite page-full must retain capacity classification"
+    );
     assert_eq!(state(&store), (1, 1));
     let pages_before: i64 = store
         .connection

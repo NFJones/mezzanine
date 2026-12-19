@@ -123,7 +123,11 @@ impl AsyncRuntimeSessionActor {
             if let Some((at, source)) = self.service.next_pressure_check()
                 && at <= std::time::Instant::now()
             {
-                self.preflight_or_drain(&source);
+                if self.preflight_or_drain(&source) {
+                    let _ = self
+                        .service
+                        .clear_pressure_waiter_after_ready_preflight(&source);
+                }
             } else if self.registration_preflight_ready()
                 && let Some(source) = self.service.pending_stored_message_actions().first()
             {
@@ -274,12 +278,17 @@ impl AsyncRuntimeSessionActor {
             Ok(Some(admission)) => admission,
             Ok(None) => return,
             Err(error) => {
+                let refusal = if error.is_message_capacity() {
+                    MessageError::new(
+                        mez_agent::messaging::MessageErrorKind::Capacity,
+                        error.message(),
+                    )
+                } else {
+                    MessageError::invalid_state(error.message())
+                };
                 let result = self
                     .service
-                    .reject_queued_stored_message_action(
-                        &source,
-                        MessageError::invalid_state(error.message()),
-                    )
+                    .reject_queued_stored_message_action(&source, refusal)
                     .and_then(|()| {
                         self.service
                             .project_stored_message_action(&source)

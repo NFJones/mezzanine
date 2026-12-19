@@ -79,8 +79,14 @@ enum Authorization {
 }
 
 /// Additional source text is bounded separately from the charged lower ledger.
-const MAX_SOURCES: usize = 64;
-const MAX_SOURCE_TEXT: usize = 8 * 1024 * 1024;
+const MAX_SOURCES: usize = 128;
+const MAX_DEFERRED_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
+const MAX_DEFERRED_METADATA_BYTES: usize = 1024 * 1024;
+const RESERVED_POSITIONS: usize = 2;
+const RESERVED_PAYLOAD_BYTES: usize = RESERVED_POSITIONS * 16 * 1024;
+const RESERVED_METADATA_BYTES: usize = RESERVED_POSITIONS * 4 * 1024;
+/// At most this many queued candidates are exposed to one actor admission sweep.
+const MAX_ADMISSION_CANDIDATES: usize = 16;
 
 /// One original action under its existing bounded completion-group lifetime.
 pub(super) struct MessageCompletionReceipt {
@@ -178,6 +184,18 @@ impl RuntimeSessionService {
         self.is_dependency_send(&r.turn, &r.action, r.registration.agent_id())
     }
 
+    /// A turn that already spent its pressure decision in this release
+    /// generation may make one bounded recovery choice using reserved headroom.
+    fn turn_has_spent_pressure_decision(&self, turn_id: &str) -> bool {
+        self.agent.message_pressure_decisions.get(turn_id)
+            == Some(&self.message_service().pending_release_generation())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn current_pressure_decision_spent_for_tests(&self, turn_id: &str) -> bool {
+        self.turn_has_spent_pressure_decision(turn_id)
+    }
+
     pub(in crate::runtime) fn message_pressure_enabled(&self) -> bool {
         self.agent.completion_settlements.message_pressure_enabled
     }
@@ -203,7 +221,7 @@ impl RuntimeSessionService {
         self.agent.completion_settlements.message_storage_stopping = false;
         Ok(())
     }
-    /// Reports the internal source route; ordinary product construction is false.
+    /// Reports whether stored source routing is enabled for this session.
     pub(in crate::runtime::agent) fn stored_message_actions_enabled(&self) -> bool {
         self.agent.completion_settlements.message_storage_enabled
     }
@@ -366,7 +384,8 @@ impl RuntimeSessionService {
                 n.saturating_add(session.len())
             });
         let dependency = self.is_dependency_send(turn, action, &sender_id);
-        if !self.message_source_capacity_available(text_bytes, dependency) {
+        let reserved_headroom = dependency || self.turn_has_spent_pressure_decision(&turn.turn_id);
+        if !self.message_source_capacity_available(payload.len(), text_bytes, reserved_headroom) {
             let code = "capacity";
             let mut failed = ActionResult::failed(
                 turn,
@@ -659,6 +678,7 @@ impl RuntimeSessionService {
         state
             .message_rotation
             .select(&mut sources[..before], |r| self.source_unblocks_wait(r));
+        sources.truncate(MAX_ADMISSION_CANDIDATES);
         sources.into_iter().map(|r| r.source.clone()).collect()
     }
 
@@ -751,20 +771,50 @@ impl RuntimeSessionService {
     /// Native actions and the one optional bridge share a finite source pool.
     pub(in crate::runtime::agent) fn message_source_capacity_available(
         &self,
-        bytes: usize,
-        dependency: bool,
+        payload_bytes: usize,
+        text_bytes: usize,
+        reserved_headroom: bool,
     ) -> bool {
         let state = &self.agent.completion_settlements;
         let bridge = state.bridge_source.as_ref();
-        let used = state.messages.values().map(|r| r.text_bytes).fold(
-            bridge.map_or(0, |source| source.text_bytes),
+        let used_count = state.messages.len() + usize::from(bridge.is_some());
+        let used_payload = state.messages.values().map(|r| r.payload_bytes).fold(
+            bridge.map_or(0, |source| source.payload_bytes),
             usize::saturating_add,
         );
+        let used_metadata = state
+            .messages
+            .values()
+            .map(|r| r.text_bytes.saturating_sub(r.payload_bytes))
+            .fold(
+                bridge.map_or(0, |source| {
+                    source.text_bytes.saturating_sub(source.payload_bytes)
+                }),
+                usize::saturating_add,
+            );
         // Reserve the same two positions before staging: a reply must be
         // able to reach pressure admission even behind paused bulk work.
-        let reserved = if dependency { 0 } else { 2 };
-        state.messages.len() + usize::from(bridge.is_some()) < MAX_SOURCES - reserved
-            && bytes <= (MAX_SOURCE_TEXT - reserved * 20 * 1024).saturating_sub(used)
+        let reserved = if reserved_headroom {
+            0
+        } else {
+            RESERVED_POSITIONS
+        };
+        let reserved_payload = if reserved_headroom {
+            0
+        } else {
+            RESERVED_PAYLOAD_BYTES
+        };
+        let reserved_metadata = if reserved_headroom {
+            0
+        } else {
+            RESERVED_METADATA_BYTES
+        };
+        let metadata_bytes = text_bytes.saturating_sub(payload_bytes);
+        used_count < MAX_SOURCES - reserved
+            && used_payload.saturating_add(payload_bytes)
+                <= MAX_DEFERRED_PAYLOAD_BYTES - reserved_payload
+            && used_metadata.saturating_add(metadata_bytes)
+                <= MAX_DEFERRED_METADATA_BYTES - reserved_metadata
     }
 
     /// Keeps original group backing while an action still owns storage/result work.

@@ -200,6 +200,7 @@ impl MessageService {
             accepted_messages: HashMap::new(),
             queue: VecDeque::new(),
             pending: Default::default(),
+            ephemeral_retired_obligations: HashSet::new(),
             pending_release_generation: 0,
             reserve_dependency_capacity: false,
             pending_limits: PendingDeliveryLimits::default(),
@@ -578,6 +579,9 @@ impl MessageService {
                         && self.accepted_recipient(queued, recipient)
                         && recipient_matches(identity, &queued.envelope.recipient)
                         && audience_matches(identity, &queued.audience)
+                        && !self
+                            .ephemeral_retired_obligations
+                            .contains(&(recipient.clone(), queued.sequence))
                 })
             })
             .filter_map(|queued| {
@@ -1125,7 +1129,7 @@ mod tests {
                 .unwrap();
 
             let snapshot = service.snapshot_state().unwrap();
-            assert_eq!(snapshot.schema_version, 9);
+            assert_eq!(snapshot.schema_version, 11);
             assert!(
                 snapshot
                     .registered_agents

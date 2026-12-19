@@ -213,7 +213,11 @@ impl MessageService {
             let Some(queued) = self.queued_by_sequence.get(&sequence) else {
                 continue;
             };
+            let ephemeral_retired = self
+                .ephemeral_retired_obligations
+                .contains(&(identity.agent_id.clone(), queued.sequence));
             if filter.hold_expired_offers
+                && !ephemeral_retired
                 && expired(queued, now_ms)
                 && self.accepted_recipient(queued, &identity.agent_id)
                 && !self.recipient_is_terminal(queued, &identity.agent_id)
@@ -238,6 +242,7 @@ impl MessageService {
                 })
                 && audience_matches(identity, &queued.audience)
                 && self.accepted_recipient(queued, &identity.agent_id)
+                && !ephemeral_retired
                 && (filter.include_committed
                     || !self.recipient_has_committed(queued, &identity.agent_id))
             {

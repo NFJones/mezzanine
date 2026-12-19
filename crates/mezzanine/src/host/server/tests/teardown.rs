@@ -10,21 +10,32 @@ use tokio::io::AsyncReadExt;
 
 /// Installs a real destination-type failure while retaining the fixture's old
 /// checkpoints for restoration before cleanup. Returns whether a directory moved.
-fn break_checkpoint_destination(root: &Path) -> bool {
-    let layouts = root.join("layouts");
-    let had_layouts = layouts.exists();
-    if had_layouts {
-        fs::rename(&layouts, root.join("layouts-before-fault")).unwrap();
+fn break_checkpoint_destination(root: &Path) -> (bool, bool) {
+    let mut had = (false, false);
+    for (index, name) in ["layouts", "host-checkpoints"].into_iter().enumerate() {
+        let destination = root.join(name);
+        let existed = destination.exists();
+        if existed {
+            fs::rename(&destination, root.join(format!("{name}-before-fault"))).unwrap();
+        }
+        fs::write(&destination, b"owned checkpoint destination fault").unwrap();
+        if index == 0 {
+            had.0 = existed;
+        } else {
+            had.1 = existed;
+        }
     }
-    fs::write(layouts, b"owned checkpoint destination fault").unwrap();
-    had_layouts
+    had
 }
 
 /// Restores only the original fixture-owned checkpoint path after observation.
-fn restore_checkpoint_destination(root: &Path, had_layouts: bool) {
-    fs::remove_file(root.join("layouts")).unwrap();
-    if had_layouts {
-        fs::rename(root.join("layouts-before-fault"), root.join("layouts")).unwrap();
+fn restore_checkpoint_destination(root: &Path, had: (bool, bool)) {
+    for (name, existed) in [("layouts", had.0), ("host-checkpoints", had.1)] {
+        let destination = root.join(name);
+        fs::remove_file(&destination).unwrap();
+        if existed {
+            fs::rename(root.join(format!("{name}-before-fault")), destination).unwrap();
+        }
     }
 }
 

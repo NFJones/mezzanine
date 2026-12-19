@@ -52,28 +52,53 @@ impl RuntimeSessionService {
         else {
             return Ok(None);
         };
-        let sender = envelope.sender.clone();
+        let dependency = self.source_unblocks_wait(self.message_source(source)?);
+        let waiting_for_registration = self.message_service().pending_native_continuity().is_some();
         let lower = if expect_reply {
-            MessageAdmission::Tracked(
-                self.prepare_tracked_runtime_message(&turn, envelope, scope, now_ms)?,
-            )
-        } else if self.source_unblocks_wait(self.message_source(source)?) {
-            MessageAdmission::Untracked(self.message_service_mut().prepare_dependency_reply(
-                &sender.agent_id,
-                envelope,
-                scope,
-                now_ms,
-                4096,
-            )?)
+            match self.prepare_tracked_runtime_message(&turn, envelope, scope, now_ms) {
+                Ok(ticket) => MessageAdmission::Tracked(ticket),
+                Err(error) if error.is_message_capacity() => {
+                    self.defer_after_prepared_capacity(
+                        source,
+                        dependency,
+                        waiting_for_registration,
+                    )?;
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            }
         } else {
-            MessageAdmission::Untracked(self.message_service_mut().prepare_acceptance(
-                &sender.agent_id,
-                envelope,
-                scope,
-                now_ms,
-                4096,
-                None,
-            )?)
+            let sender = envelope.sender.clone();
+            let prepared = if dependency {
+                self.message_service_mut().prepare_dependency_reply(
+                    &sender.agent_id,
+                    envelope,
+                    scope,
+                    now_ms,
+                    4096,
+                )
+            } else {
+                self.message_service_mut().prepare_acceptance(
+                    &sender.agent_id,
+                    envelope,
+                    scope,
+                    now_ms,
+                    4096,
+                    None,
+                )
+            };
+            match prepared {
+                Ok(ticket) => MessageAdmission::Untracked(ticket),
+                Err(error) if error.kind() == mez_agent::messaging::MessageErrorKind::Capacity => {
+                    self.defer_after_prepared_capacity(
+                        source,
+                        dependency,
+                        waiting_for_registration,
+                    )?;
+                    return Ok(None);
+                }
+                Err(error) => return Err(error.into()),
+            }
         };
         let identity = Arc::new(());
         let receipt = self
@@ -82,6 +107,10 @@ impl RuntimeSessionService {
             .messages
             .get_mut(&(source.turn_id.clone(), source.action_id.clone()))
             .ok_or_else(|| MezError::invalid_state("prepared message source disappeared"))?;
+        // Only an actual prepared lower reservation clears the pressure waiter;
+        // a capacity refusal below keeps its deadline for bounded recovery.
+        receipt.dependency = dependency;
+        receipt.pressure = None;
         receipt.admission_identity = Some(Arc::clone(&identity));
         receipt.prepared_lower = Some(lower.clone());
         receipt.phase = Phase::Prepared;
@@ -102,6 +131,10 @@ impl RuntimeSessionService {
     ) -> Result<bool> {
         let refusal = match self.select_original_send(source, now_ms) {
             Ok(Some(_)) => return Ok(true),
+            Err(error) if error.is_message_capacity() => MessageError::new(
+                mez_agent::messaging::MessageErrorKind::Capacity,
+                error.message(),
+            ),
             Err(error) => MessageError::invalid_state(error.message()),
             Ok(None) => {
                 if let Some(wait) = &self.message_source(source)?.pressure
@@ -283,53 +316,114 @@ impl RuntimeSessionService {
         let receipt = self.message_source(source)?;
         let dependency = self.source_unblocks_wait(receipt);
         let waiting_for_registration = self.message_service().pending_native_continuity().is_some();
-        if !self.message_service().pending_admission_ready(
+        let ready = match self.message_service().pending_admission_ready(
             &envelope,
             scope,
             &receipt.recipients,
             dependency,
-        )? || waiting_for_registration
-        {
-            if !self.pressure_wait_fits(receipt) {
-                return Ok(None);
-            }
-            let now = std::time::Instant::now();
-            let generation = self.message_service().pending_release_generation();
-            let spent =
-                self.agent.message_pressure_decisions.get(&source.turn_id) == Some(&generation);
-            let deadline = (!spent).then(|| {
-                receipt
-                    .pressure
-                    .as_ref()
-                    .and_then(|p| p.deadline)
-                    .unwrap_or_else(|| now + self.pressure_interval())
-            });
-            let receipt = self
-                .agent
-                .completion_settlements
-                .messages
-                .get_mut(&(source.turn_id.clone(), source.action_id.clone()))
-                .ok_or_else(|| MezError::invalid_state("queued message owner disappeared"))?;
-            receipt.pressure = Some(PendingAdmission {
-                generation,
-                waiting_for_registration,
-                deadline,
-            });
-            receipt.dependency = dependency;
-            receipt.budget_retry_at = None;
+        ) {
+            Ok(ready) => ready,
+            Err(error) if error.kind() == mez_agent::messaging::MessageErrorKind::Capacity => false,
+            Err(error) => return Err(error.into()),
+        };
+        if !ready || waiting_for_registration {
+            self.defer_message_admission(source, dependency, waiting_for_registration)?;
             return Ok(None);
         }
-        // Once pending space is available the accounting reader, not an old
-        // pressure deadline, owns the next wake. A denial must observe its
-        // full backoff even if the original capacity timer just expired.
-        if receipt.dependency != dependency || receipt.pressure.is_some() {
-            let key = (source.turn_id.clone(), source.action_id.clone());
-            if let Some(current) = self.agent.completion_settlements.messages.get_mut(&key) {
-                current.dependency = dependency;
-                current.pressure = None;
-            }
-        }
         Ok(Some((turn, envelope, scope, expect_reply)))
+    }
+
+    /// Retains an unissued original after temporary capacity pressure. The
+    /// exact source, turn and recipients stay owned; no acceptance is implied.
+    /// Returns typed provably-unaccepted capacity feedback when the bounded
+    /// waiter pool itself is full.
+    /// A ready preflight cannot issue while another root or budget owner is busy.
+    /// Clear its exhausted waiter so the actor sleeps on that owner wake
+    /// instead of treating the expired pressure timestamp as an immediate retry.
+    pub(crate) fn clear_pressure_waiter_after_ready_preflight(
+        &mut self,
+        source: &RuntimeMessageActionSource,
+    ) -> Result<()> {
+        if let Some(receipt) = self
+            .agent
+            .completion_settlements
+            .messages
+            .get_mut(&(source.turn_id.clone(), source.action_id.clone()))
+            && receipt.phase == Phase::Queued
+        {
+            receipt.pressure = None;
+        }
+        Ok(())
+    }
+
+    fn defer_after_prepared_capacity(
+        &mut self,
+        source: &RuntimeMessageActionSource,
+        dependency: bool,
+        waiting_for_registration: bool,
+    ) -> Result<()> {
+        let exhausted = {
+            let receipt = self.message_source(source)?;
+            let wait_exhausted = receipt.pressure.as_ref().is_some_and(|pressure| {
+                pressure
+                    .deadline
+                    .is_none_or(|deadline| deadline <= std::time::Instant::now())
+            });
+            wait_exhausted
+                || (receipt.pressure.is_none()
+                    && self.turn_has_spent_pressure_decision(&source.turn_id))
+        };
+        if exhausted {
+            let generation = self.message_service().pending_release_generation();
+            self.agent
+                .message_pressure_decisions
+                .insert(source.turn_id.clone(), generation);
+            return Err(MezError::invalid_state(
+                "message capacity unavailable; message not accepted",
+            )
+            .with_message_capacity());
+        }
+        self.defer_message_admission(source, dependency, waiting_for_registration)
+    }
+
+    fn defer_message_admission(
+        &mut self,
+        source: &RuntimeMessageActionSource,
+        dependency: bool,
+        waiting_for_registration: bool,
+    ) -> Result<()> {
+        let (fits, existing_deadline) = {
+            let receipt = self.message_source(source)?;
+            (
+                self.pressure_wait_fits(receipt),
+                receipt.pressure.as_ref().and_then(|p| p.deadline),
+            )
+        };
+        if !fits {
+            return Err(MezError::invalid_state(
+                "pending message admission waiters full; message not accepted",
+            )
+            .with_message_capacity());
+        }
+        let now = std::time::Instant::now();
+        let generation = self.message_service().pending_release_generation();
+        let spent = self.agent.message_pressure_decisions.get(&source.turn_id) == Some(&generation);
+        let deadline =
+            (!spent).then(|| existing_deadline.unwrap_or_else(|| now + self.pressure_interval()));
+        let receipt = self
+            .agent
+            .completion_settlements
+            .messages
+            .get_mut(&(source.turn_id.clone(), source.action_id.clone()))
+            .ok_or_else(|| MezError::invalid_state("queued message owner disappeared"))?;
+        receipt.pressure = Some(PendingAdmission {
+            generation,
+            waiting_for_registration,
+            deadline,
+        });
+        receipt.dependency = dependency;
+        receipt.budget_retry_at = None;
+        Ok(())
     }
 
     /// Checks the exact original source and this preparation allocation.
@@ -620,6 +714,30 @@ impl RuntimeSessionService {
 
     /// Validates original issued source/native metadata before bounded root retry.
     /// Retired senders remain valid historical owners of already-issued work.
+    /// Preserve qualified storage capacity before a forced shutdown recovery
+    /// that may not wait for the ordinary reconciliation deadline.
+    pub(crate) fn note_stored_message_quota_recovery(
+        &mut self,
+        admission: &RuntimeMessageActionAdmission,
+        quota: bool,
+    ) -> Result<()> {
+        if self.message_action_admission(admission)?.phase != Phase::Issued {
+            return Err(MezError::conflict("message retry has no issued original"));
+        }
+        if quota {
+            let source = admission.source();
+            if let Some(receipt) = self
+                .agent
+                .completion_settlements
+                .messages
+                .get_mut(&(source.turn_id.clone(), source.action_id.clone()))
+            {
+                receipt.quota_recovery = true;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn retry_stored_message_action(
         &mut self,
         admission: &RuntimeMessageActionAdmission,

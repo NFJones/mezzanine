@@ -1,10 +1,10 @@
 //! Qualified native custody before whole-session process/listener publication.
 //!
-//! This internal startup uses the actual private active metadata, existing
-//! original store and one owned recovery worker. The old active checkpoint is
-//! retained until matching opaque native results install. Generic startup never
-//! enters this path. Complete canonical dedup/journals/quotas still gate normal
-//! durable product activation; this entry does not resume tasks or providers.
+//! Hosted local assignments use this startup path with the actual private active
+//! metadata, existing original store and one owned recovery worker. The old
+//! active checkpoint is retained until matching opaque native results install.
+//! Non-hosted startup never enters this path. This entry does not resume tasks
+//! or providers.
 
 use super::*;
 use crate::host::async_runtime::mmp_custody::{

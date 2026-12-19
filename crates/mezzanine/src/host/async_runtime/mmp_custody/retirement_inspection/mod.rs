@@ -33,6 +33,13 @@ fn capture_error(error: MessageError) -> MezError {
 enum Mode {
     Inspect,
     Stage,
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "acknowledged source reclamation is exercised by custody tests"
+        )
+    )]
     ReclaimAcknowledged,
     ReclaimSettled,
 }
@@ -89,6 +96,7 @@ impl MmpCustodyRoot {
     /// Funds bounded bodyless evidence before starting I/O on the same owned
     /// lane. A small limit may produce typed refusal, never a partial result.
     /// This reserves RAM only, not physical staging/rewrite space or deletion.
+    #[cfg(test)]
     pub(crate) fn start_retirement_preservation(
         &self,
         service: &MessageService,
@@ -107,6 +115,7 @@ impl MmpCustodyRoot {
     /// Reserves shared physical rewrite headroom before worker issuance; the
     /// actual filesystem envelope is then checked on the owned blocking lane.
     /// This creates no file/intent and grants no native or deletion authority.
+    #[cfg(test)]
     pub(crate) fn start_retirement_rewrite_preparation(
         &self,
         service: &MessageService,
@@ -126,6 +135,7 @@ impl MmpCustodyRoot {
     /// Publishes only bounded non-destructive preparation. Success gates this
     /// live root until cold cancellation validates the intact originals; it is
     /// neither a native dependency-closed intent nor permission to delete mail.
+    #[cfg(test)]
     pub(crate) fn start_durable_retirement_preparation(
         &self,
         service: &MessageService,
@@ -145,6 +155,7 @@ impl MmpCustodyRoot {
     /// Atomically retires one absent, fully acknowledged payload. Native input
     /// requires exact committed journals; pending/terminal cases refuse. Uses
     /// the same source-absence capture, worker and actual root rewrite reserve.
+    #[cfg(test)]
     pub(crate) fn start_acknowledged_source_reclamation(
         &self,
         service: &MessageService,

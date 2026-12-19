@@ -295,6 +295,14 @@ show supported plain text and Markdown. Other message types can remain durable
 and model-visible without a normal log row; `agents.peer_message_log_mode =
 "verbose"` enables bounded raw-payload logging for them.
 
+Under pending pressure the actor may retain the original authorized send and
+release the provider slot. Do not reissue it. If pressure persists for 30
+seconds, a proven refusal returns `capacity` with `accepted: false` for a
+same-turn decision; inspect earlier results before choosing independent work or
+a new authorized message. Delivery depends on recipient availability and finite
+resources, so permanent storage exhaustion or outage can block delivery; a
+successful acceptance is not a guarantee of eventual completion.
+
 Use `wait` only when another agent has been explicitly instructed to communicate
 or reply over MMP and progress genuinely depends on that peer's answer. The
 agent sends the request in one batch and uses `wait` in the next. Ordinary
@@ -311,7 +319,9 @@ infers it. Selecting yourself or an untracked/unknown ID returns correctable
 feedback. Ordinary sends default to `expect_reply: false`.
 Receiver recovery after acceptance does not turn a successful send into failure
 or resend it. Keep its returned message ID; acceptance still does not prove that
-the recipient processed or answered it.
+the recipient processed or answered it. Hosted local sessions retain accepted
+custody through qualified restart recovery; non-hosted ephemeral sessions are
+same-runtime only.
 
 ```json
 {"type":"send_message","recipient":"agent:agent-worker","scope":"session","content_type":"text/plain; charset=utf-8","payload":"Review the assigned change.","expect_reply":true}

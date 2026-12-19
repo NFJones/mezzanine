@@ -819,7 +819,10 @@ impl RuntimeSessionService {
         // Generic bytes are validated but cannot replace an attached original
         // ledger or recreate its opaque storage scope and live capabilities.
         // Cold factory reconstruction has its own sealed root-bound path.
-        let restored = mez_agent::messaging::MessageService::from_snapshot_state(snapshot)?;
+        let restored =
+            mez_agent::messaging::MessageService::from_snapshot_state_for_ephemeral_restore(
+                snapshot,
+            )?;
         if self.message_service().payload_observer().is_some()
             || self.message_service().has_delivery_leases()
         {

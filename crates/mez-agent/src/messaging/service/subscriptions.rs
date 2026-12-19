@@ -106,6 +106,9 @@ impl MessageService {
             .filter(|(_, row)| {
                 self.accepted_recipient(row, recipient)
                     && !self.recipient_is_terminal(row, recipient)
+                    && !self
+                        .ephemeral_retired_obligations
+                        .contains(&(recipient.clone(), row.sequence))
             })
             .filter_map(|(_, row)| match super::offers::offered_at(row, recipient) {
                 Ok(Some(_)) => Some(row.envelope.resident().map(|envelope| SequencedEnvelope {
@@ -285,6 +288,11 @@ impl MessageService {
             .filter(|queued| self.accepted_recipient(queued, recipient))
             .filter(|queued| !self.recipient_is_terminal(queued, recipient))
             .filter(|queued| !self.terminal_protects(queued.sequence, recipient))
+            .filter(|queued| {
+                !self
+                    .ephemeral_retired_obligations
+                    .contains(&(recipient.clone(), queued.sequence))
+            })
             .filter(|queued| recipient_matches(identity, &queued.envelope.recipient))
             .filter(|queued| audience_matches(identity, &queued.audience))
             .filter(|queued| sequences.insert(queued.sequence))

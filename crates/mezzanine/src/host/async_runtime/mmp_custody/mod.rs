@@ -114,6 +114,8 @@ pub(crate) enum CustodyWorkerStatus {
     TerminalHandoffAwaitingAdoption,
     /// Same original sender fact may retry only after actual join and backoff.
     TerminalHandoffRetryAt(Instant),
+    /// Committed/refused fact was published; exact connection position retries later.
+    PositionRefreshRetryAt(Instant),
     /// Opening failed; no lower write was issued by this root.
     Unavailable,
 }
@@ -272,6 +274,18 @@ enum State {
         result: Result<Box<terminal_custody::Written>>,
         retry_at: Instant,
     },
+    /// Post-publication position refresh owns the retained original connection.
+    RefreshingPosition {
+        worker: JoinHandle<(MmpCustodyStore, Result<AcceptancePlan>)>,
+        failures: u32,
+    },
+    /// Exact committed/refused fact stays published while position backs off.
+    PositionRetry {
+        store: Option<MmpCustodyStore>,
+        error: MezError,
+        failures: u32,
+        retry_at: Instant,
+    },
     /// Bounded failed-open diagnostic; cannot imply any issued write was unsent.
     Unavailable(MezError),
     /// Optional read-only analysis holds the exclusive original connection.
@@ -368,6 +382,15 @@ impl MmpCustodyRoot {
         })
     }
 
+    /// Reports whether this original ever recorded a real capacity refusal,
+    /// including after qualified noncommit when shutdown forces recovery.
+    pub(crate) fn quota_refusal_recorded(&self) -> bool {
+        self.0.state.lock().is_ok_and(|state| {
+            matches!(&*state,
+            State::Joined { admission, .. } if admission.quota_refusals != 0)
+        })
+    }
+
     /// Reports whether an actually joined uncertain original may be considered
     /// for a guarded ACK. This status alone grants neither absence nor rebase.
     pub fn can_yield_acknowledgement(&self) -> Result<bool> {
@@ -387,6 +410,7 @@ impl MmpCustodyRoot {
 
     /// Starts private opening on one owned blocking worker before returning.
     /// Calling setup must use an existing Tokio runtime; no provider slot is used.
+    #[cfg(test)]
     pub fn open(root: PathBuf, owner: String, limits: CustodyStoreLimits, runtime: Handle) -> Self {
         Self::construct(
             Destination {
@@ -440,6 +464,7 @@ impl MmpCustodyRoot {
     }
 
     /// Registers the actual opening handle before observers can access the root.
+    #[cfg(test)]
     fn construct(
         destination: Destination,
         runtime: Handle,
@@ -554,6 +579,11 @@ impl MmpCustodyRoot {
             {
                 return Poll::Pending;
             }
+            if matches!(&*state, State::RefreshingPosition { .. })
+                && poll_position_refresh(&mut state, cx).is_pending()
+            {
+                return Poll::Pending;
+            }
             match &mut *state {
                 State::Opening(worker) => match Pin::new(worker).poll(cx) {
                     Poll::Pending => return Poll::Pending,
@@ -586,15 +616,12 @@ impl MmpCustodyRoot {
                         if failed {
                             admission.failures = admission.failures.saturating_add(1);
                         }
-                        if !admission.recovery {
-                            admission.quota_refusals = if matches!(&result, Ok(written)
-                                if written.unwritten && written.anchor.as_ref().is_ok_and(|anchor| anchor.same_position(&admission.plan))
-                                    && matches!(&written.outcome, MessageAcceptanceWriteOutcome::Unknown(error)
-                                        if error.error().kind() == mez_agent::messaging::MessageErrorKind::Capacity)) {
-                                admission.quota_refusals.saturating_add(1)
-                            } else {
-                                0
-                            };
+                        if !admission.recovery
+                            && matches!(&result, Ok(written)
+                                if matches!(&written.outcome, MessageAcceptanceWriteOutcome::Unknown(error)
+                                    if error.error().kind() == mez_agent::messaging::MessageErrorKind::Capacity))
+                        {
+                            admission.quota_refusals = admission.quota_refusals.saturating_add(1);
                         }
                         let retry_at = Instant::now() + retry_delay(admission.failures);
                         *state = State::Joined {
@@ -663,6 +690,7 @@ impl MmpCustodyRoot {
             | State::WrittenTerminalHandoff {
                 result: Err(error), ..
             } => Some(error.clone()),
+            State::PositionRetry { error, .. } => Some(error.clone()),
             _ => None,
         })
     }
@@ -849,12 +877,16 @@ impl MmpCustodyRoot {
             ..
         } = previous
         {
-            *state = match written.anchor {
-                Ok(anchor) => State::Idle(Opened {
-                    store: written.store,
-                    anchor,
-                }),
-                Err(error) => State::Unavailable(error),
+            let Written { store, anchor, .. } = *written;
+            *state = match anchor {
+                Ok(anchor) => State::Idle(Opened { store, anchor }),
+                Err(_) => {
+                    let worker = self.spawn_position_refresh(store);
+                    State::RefreshingPosition {
+                        worker,
+                        failures: 1,
+                    }
+                }
             };
         }
         Ok(delivery)
@@ -898,15 +930,85 @@ impl MmpCustodyRoot {
             ..
         } = previous
         {
-            *state = match written.anchor {
-                Ok(anchor) => State::Idle(Opened {
-                    store: written.store,
-                    anchor,
-                }),
-                Err(error) => State::Unavailable(error),
+            let Written { store, anchor, .. } = *written;
+            *state = match anchor {
+                Ok(anchor) => State::Idle(Opened { store, anchor }),
+                Err(_) => {
+                    let worker = self.spawn_position_refresh(store);
+                    State::RefreshingPosition {
+                        worker,
+                        failures: 1,
+                    }
+                }
             };
         }
         Ok(())
+    }
+
+    /// Re-reads the original connection position after a committed/refused
+    /// original was published. The accepted/refused fact is never republished.
+    pub(crate) fn retry_position_refresh(&self, now: Instant) -> Result<bool> {
+        let mut state = self.0.state.lock().map_err(|_| ownership_error())?;
+        let State::PositionRetry {
+            store,
+            retry_at,
+            failures,
+            ..
+        } = &*state
+        else {
+            return Ok(false);
+        };
+        if now < *retry_at || store.is_none() {
+            return Ok(false);
+        }
+        let failures = *failures;
+        let previous = std::mem::replace(&mut *state, State::Unavailable(ownership_error()));
+        let State::PositionRetry {
+            store: Some(store), ..
+        } = previous
+        else {
+            return Err(ownership_error());
+        };
+        let worker = self.spawn_position_refresh(store);
+        *state = State::RefreshingPosition { worker, failures };
+        Ok(true)
+    }
+
+    /// Recomputes only the next position off actor, retaining the exact store
+    /// and original ownership fence. No duplicate write or acceptance occurs.
+    fn spawn_position_refresh(
+        &self,
+        mut store: MmpCustodyStore,
+    ) -> JoinHandle<(MmpCustodyStore, Result<AcceptancePlan>)> {
+        let ownership = self.0.ownership.clone();
+        #[cfg(test)]
+        let probe = self.0.probe.clone();
+        self.0.runtime.spawn_blocking(move || {
+            let result = (|| -> Result<AcceptancePlan> {
+                let fence = ownership
+                    .lock()
+                    .map_err(|_| ownership_error())?
+                    .as_ref()
+                    .cloned()
+                    .ok_or_else(ownership_error)?;
+                fence.validate_root()?;
+                let anchor = {
+                    let _bound = fence.bind_store(&mut store)?;
+                    store.acceptance_plan(0)?
+                };
+                #[cfg(test)]
+                if probe
+                    .as_ref()
+                    .is_some_and(|probe| probe.take_acceptance_anchor_failure())
+                {
+                    return Err(MezError::invalid_state(
+                        "injected acceptance position-read failure",
+                    ));
+                }
+                Ok(anchor)
+            })();
+            (store, result)
+        })
     }
 
     /// Installs exactly one owned physical attempt, retaining the original plan
@@ -965,6 +1067,17 @@ impl MmpCustodyRoot {
                 let _bound = fence.bind_store(&mut store)?;
             }
             let anchor = store.acceptance_plan(0).map_err(Into::into);
+            #[cfg(test)]
+            let anchor = if probe
+                .as_ref()
+                .is_some_and(|probe| probe.take_acceptance_anchor_failure())
+            {
+                Err(MezError::invalid_state(
+                    "injected acceptance position-read failure",
+                ))
+            } else {
+                anchor
+            };
             Ok(Written {
                 store,
                 outcome,
@@ -1008,6 +1121,10 @@ impl Drop for Inner {
         self.runtime.spawn(async move {
             match state {
                 State::Opening(worker) => {
+                    let result = worker.await;
+                    let _ = runtime.spawn_blocking(move || drop(result)).await;
+                }
+                State::RefreshingPosition { worker, .. } => {
                     let result = worker.await;
                     let _ = runtime.spawn_blocking(move || drop(result)).await;
                 }
@@ -1123,6 +1240,39 @@ fn open_destination(
 }
 
 /// Provides bounded scheduling state without transferring original facts.
+fn poll_position_refresh(state: &mut State, cx: &mut std::task::Context<'_>) -> Poll<()> {
+    let State::RefreshingPosition { worker, .. } = state else {
+        return Poll::Ready(());
+    };
+    let result = match Pin::new(worker).poll(cx) {
+        Poll::Pending => return Poll::Pending,
+        Poll::Ready(result) => result,
+    };
+    let previous = std::mem::replace(state, State::Unavailable(ownership_error()));
+    let State::RefreshingPosition { failures, .. } = previous else {
+        return Poll::Ready(());
+    };
+    match result {
+        Ok((store, Ok(anchor))) => {
+            *state = State::Idle(Opened { store, anchor });
+        }
+        Ok((store, Err(error))) => {
+            let failures = failures.saturating_add(1);
+            let retry_at = Instant::now() + retry_delay(failures);
+            *state = State::PositionRetry {
+                store: Some(store),
+                error,
+                failures,
+                retry_at,
+            };
+        }
+        Err(_) => {
+            *state = State::Unavailable(worker_error());
+        }
+    }
+    Poll::Ready(())
+}
+
 fn status(state: &State) -> CustodyWorkerStatus {
     match state {
         State::Opening(_) | State::Running { .. } => CustodyWorkerStatus::Running,
@@ -1251,6 +1401,10 @@ fn status(state: &State) -> CustodyWorkerStatus {
             }) => CustodyWorkerStatus::TerminalAwaitingAdoption,
             _ => CustodyWorkerStatus::TerminalRetryAt(*retry_at),
         },
+        State::RefreshingPosition { .. } => CustodyWorkerStatus::Running,
+        State::PositionRetry { retry_at, .. } => {
+            CustodyWorkerStatus::PositionRefreshRetryAt(*retry_at)
+        }
         State::Unavailable(_) => CustodyWorkerStatus::Unavailable,
     }
 }

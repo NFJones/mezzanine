@@ -90,8 +90,6 @@ impl std::fmt::Debug for RuntimeCompletionHandler {
 #[derive(Debug, Clone)]
 pub(crate) struct SessionSupervisor {
     inner: Arc<SessionSupervisorInner>,
-    #[cfg(test)]
-    qualify_local_custody: bool,
 }
 
 #[derive(Debug)]
@@ -303,8 +301,6 @@ impl SessionSupervisor {
         runtime_completion_handler: Option<RuntimeCompletionHandler>,
     ) -> Self {
         Self {
-            #[cfg(test)]
-            qualify_local_custody: false,
             inner: Arc::new(SessionSupervisorInner {
                 entries: Mutex::new(HashMap::new()),
                 terminal: Mutex::new(VecDeque::with_capacity(terminal_history_limit)),
@@ -340,18 +336,13 @@ impl SessionSupervisor {
             .map(|(handle, _)| handle)
     }
 
-    /// No configuration, snapshot, or client request enables durable mode.
-    /// The trusted fixture exercises the same supervisor with an original root.
+    /// Retained for existing fixture setup; local custody is always enabled
+    /// for hosted local assignments.
     #[cfg(test)]
-    pub(in crate::host) fn qualify_local_custody_for_tests(&mut self) {
-        self.qualify_local_custody = true;
-    }
+    pub(in crate::host) fn qualify_local_custody_for_tests(&mut self) {}
 
     pub(in crate::host) fn local_custody_enabled(&self) -> bool {
-        #[cfg(test)]
-        return self.qualify_local_custody;
-        #[cfg(not(test))]
-        false
+        true
     }
 
     /// A failed assigned launch must release returned native panes before the

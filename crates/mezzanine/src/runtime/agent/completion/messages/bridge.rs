@@ -27,6 +27,7 @@ pub(in crate::runtime::agent) struct BridgeSource {
     recipient_incarnation: Option<MessageNativeIncarnation>,
     pub(super) sequence: u64,
     pub(in crate::runtime::agent) text_bytes: usize,
+    pub(in crate::runtime::agent) payload_bytes: usize,
 }
 
 /// Measures owned strings/vectors before retaining the code-owned envelope.
@@ -149,7 +150,7 @@ impl RuntimeSessionService {
                     .saturating_mul(4),
             );
         if text_bytes > MAX_BRIDGE_SOURCE_BYTES
-            || !self.message_source_capacity_available(text_bytes, false)
+            || !self.message_source_capacity_available(envelope.payload.len(), text_bytes, false)
         {
             return Err(MezError::conflict(
                 "runtime bridge source capacity; message not accepted",
@@ -180,6 +181,7 @@ impl RuntimeSessionService {
         self.agent.completion_settlements.next_message_source = sequence
             .checked_add(1)
             .ok_or_else(|| MezError::conflict("message source generation exhausted"))?;
+        let payload_bytes = envelope.payload.len();
         self.agent.completion_settlements.bridge_source = Some(Box::new(BridgeSource {
             envelope,
             sender,
@@ -192,6 +194,7 @@ impl RuntimeSessionService {
             recipient_incarnation,
             sequence,
             text_bytes,
+            payload_bytes,
         }));
         Ok(false)
     }

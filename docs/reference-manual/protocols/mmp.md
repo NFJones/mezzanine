@@ -304,7 +304,7 @@ from a snapshot's presentation outbox.
 Trusted in-process callers can narrow each custody budget using
 `PendingDeliveryLimits` with `MessageService::with_pending_limits`. Values must
 be positive and cannot exceed the ceilings above. No wire/config control is
-introduced. Policy is destination-owned, not saved in schema9 message state:
+introduced. Policy is destination-owned, not saved in schema11 message state:
 `from_snapshot_state` explicitly uses production defaults, while a narrowed
 destination must use `from_snapshot_state_with_pending_limits` with its policy.
 Over-cap current or reconstructed legacy custody is refused, never truncated.
@@ -346,7 +346,8 @@ None of these loans grants receive or canonical-commit authority.
 Separate ACK and reader allowances remain reserved; inventory,
 recovery indexes and registration-end intents remain independently charged.
 This reduces admission space within the same 8 MiB ceiling rather than enlarging
-it, and does not grant I/O authority or enable durable mode by default.
+it, and does not grant I/O authority by itself. Hosted local assignments select
+durable custody; non-hosted sessions keep the same-runtime-only contract.
 Stored cumulative ACKs use the original adoption-bound source digest, so an ACK
 can settle cold sources without loading an entire prefix.
 
@@ -367,8 +368,8 @@ the same 8 MiB ceiling and permits absence inspection under optional metadata
 pressure, not a guarantee of complete reclamation progress.
 Envelope-only delivery pins still charge
 the payload cache independently. Physical reclamation, dependency closure and
-crash-recoverable cleanup remain unfinished; this evidence does not enable them
-or default durable activation.
+crash-recoverable cleanup remain bounded operations; this evidence does not by
+itself authorize activation or deletion.
 
 Read-only original retirement inspection streams the same strict inventory
 validators in one owned store snapshot, retaining only one source's recipient
@@ -385,7 +386,7 @@ dependencies or larger closures without returning a partial candidate. Its
 result retains the charged original input; candidate metadata shares the existing
 256 KiB accumulator. Unsettled slots and native journals remain blockers. This
 does not install a runtime cleanup lane, resolve native dependency closure or
-authorize an intent, deletion, rewrite or default durable activation.
+authorize an intent, deletion or rewrite.
 Each inspected original now includes bounded commitments to its exact validated
 source-linked journal rows and to all preserved b1/n1/o1 registration provenance.
 They hash versioned domains, source identity, binary-ordered keys/checksums and row
@@ -414,7 +415,7 @@ Observer cancellation and Stop do not release the root's escrow early; returned
 records retain their charge until their last owner drops. Insufficient encoded
 space returns no partial result and does not declare a healthy store corrupt.
 This is in-memory preparation only, not disk staging, physical rewrite capacity,
-a durable cleanup intent or normal actor activation.
+a durable cleanup intent or actor activation by itself.
 An explicit rewrite-preparation variant additionally reserves shared root-owned
 physical headroom (at most 8 MiB across all live leases). A minimum 64 KiB charge
 per lease bounds independent containers to 128. The complete pool is kept inside
@@ -459,7 +460,7 @@ comparison plus the original committed publication-batch digest. Unknown,
 changed, partial or foreign evidence remains untouched and
 the affected root refuses. Cancellation is inert if already committed. This is
 not payload reclamation, native recovery authority or guaranteed progress at the
-SQL capacity limit; normal durable activation remains disabled.
+SQL capacity limit; storage exhaustion remains an explicit bounded failure.
 A separate explicit ACK-only non-native fast path can atomically replace one
 absent original's payload chunks and markers with a physically bound version-one
 `a1:<sequence>:retired` bodyless record. Its actual lower absence loan, original
@@ -475,7 +476,7 @@ again and recreate no payload, replay row, endpoint or obligation for it. Missin
 ordinary chunks remain corruption, not permission to invent retired history.
 The original trusted allocator watermark is preserved. Metadata/journal capacity
 and SQLite file size remain bounded costs, not reclaimed space guarantees; this
-does not supply general/native resumable cleanup or enable normal durable mode.
+does not supply general/native resumable cleanup.
 An additional `MMPRET02` form permits fully ACKed native-attributed payloads only
 when each native recipient also has its exact committed canonical-input `c1`
 journal and no pending `p1` or terminal handoff. All journals remain unchanged.
@@ -540,7 +541,7 @@ bytes, and its incarnation uses a complete 64-character SHA256 identity.
 Decoded attribution is quarantined evidence. It cannot recreate a live native
 binding or authenticate reconnect, canonical context commit or provider work.
 Schema1 sources keep legacy-unknown ownership; no missing evidence is inferred
-from current discovery. Generic schema9 capture refuses source state containing
+from current discovery. Generic schema11 capture refuses source state containing
 schema2 ownership/classification. The host checkpoint path now captures this
 state as schema10 cold-reference format1: original sequence/SHA256 references,
 receipt and original TTL basis, recipient delivery slots, allocator floor, and native registration
@@ -565,9 +566,12 @@ generation/watermark and directory/database identities. Verification and encodin
 copies share the finite metadata budget through publication; capacity refusal
 preserves accepted mail. Cancelled observers do not suppress requested writes,
 and actual worker loss retains the exact capture for joined, backed-off retry.
-Generic restore rejects schema10. These descriptive facts do not yet provide
-trusted whole-session cold reconstruction, context-commit-before-ACK dedup or
-native transport/disposition settlement; those remain activation gates.
+Generic restore rejects schema10 and, without original acceptance custody,
+MUST NOT recreate unacknowledged delivery obligations or invent ACK evidence;
+retained unacknowledged history stays excluded from live receive. Hosted local
+startup supplies trusted whole-session cold reconstruction,
+context-commit-before-ACK dedup and native transport/disposition settlement;
+descriptive facts alone do not grant it.
 
 The fenced storage recovery reader now checks cold references together with the
 complete inventory and ACK history in one SQLite snapshot. It preserves later
@@ -656,8 +660,9 @@ retirement and opaque proof; it leaves the terminal outcome pending. Cold lookup
 can finish u1 or retire an orphan h1 image without a live sender, task or another
 archive position. Historical proof after legitimate archive cleanup grants no
 fresh target or archive observation. The root retains actual positives and I/O
-ownership through lost replies, retry and Stop. These internal journal/root
-boundaries remain internal until all durable lifecycle and ingress gates pass.
+ownership through lost replies, retry and Stop. Hosted local assignments
+activate these bounded journal/root boundaries through qualified lifecycle and
+ingress wiring.
 The internal terminal lane now also supports separate canonical-proof-only s1
 consumption. Its 157-byte frame binds the original first terminal and source to
 the actual h1 row/digest. Commit and original adoption precede release; neither
@@ -712,9 +717,8 @@ silently acquire a fresh elapsed epoch. Unqualified internal legacy paths retain
 their wall policy without an elapsed guarantee.
 
 Validated retirement and elapsed clocks have internal implementations;
-reclamation remains unfinished. These internal operation bounds
-do not establish complete admitted-state capacity or enable normal host/all-
-ingress activation.
+reclamation remains bounded and finite. These internal operation bounds do not
+by themselves establish complete admitted-state capacity.
 
 Inventory and checkpoint/ACK, terminal, native-input and handoff proof validation
 now stream the original payload and retain its decoded length/SHA256 instead of
@@ -872,8 +876,8 @@ of returning a successful Noop. RPC keys stay pending until the final response
 is cached, and reply cancellation cannot detach an issued original. A step RPC
 keeps its consumed/application/view shape and refreshes the current view with
 empty input, without repeating input or resize. Deferred diagnostics publish
-actual outcomes. Clock/reboot, reclamation, complete resource/ingress and final
-whole-issue gates still precede normal durable activation.
+actual outcomes. Hosted local sessions use the qualified durable path; non-hosted
+sessions keep the same-runtime-only contract.
 
 Internal actor spill setup now enables a trusted native admission barrier. The
 actor journals current native intervals before selecting queued authorized
@@ -942,9 +946,9 @@ existing conversation bindings on refusal. This entry still needs trusted
 whole-session layout input on restart and a scoped active checkpoint no larger
 than 256 KiB. Changed, missing, corrupt or oversized private evidence refuses
 startup. Generic message restore still refuses schema10 and creates fresh native
-epochs. Complete native canonical commit recovery, terminal journals, reclaim,
-complete admitted-state resource/liveness coverage and normal host/all-ingress
-activation remain unfinished. No public option is added.
+epochs. Hosted local activation composes native canonical commit recovery,
+terminal journals, reclamation and bounded ingress; admitted-state
+resource/liveness limits remain finite and conditional. No public option is added.
 
 The internal root worker also has a canonical native-input storage boundary.
 It retains one actual source, original transcript target and first append plan
@@ -1045,15 +1049,15 @@ and explicit external harnesses remain excluded. A current proven native binding
 also preserves an originally absent project scope when its restored process has
 a working directory: receiving mail must not replace that registration through
 metadata enrichment. Terminal and clock journals remain subject to whole-issue
-qualification; reclamation, resource/liveness and normal all-ingress activation
-still require implementation and qualification.
+qualification; hosted local sessions activate the bounded durable path while
+resource and liveness limits remain conditional.
 
-Fresh opt-in requires an actually empty original store; only qualified recovery
-can install an existing store. Normal product construction keeps durable mode
-disabled: complete crash recovery/liveness, native restart deduplication and
-all ingress remain separate integration gates. Existing stores and saved
-snapshots cannot select this policy. No configuration schema or wire field changes.
-Normal product traffic retains the existing resident limits.
+Fresh custody requires an actually empty original store; only qualified recovery
+can install an existing store. Hosted local session assignments activate durable
+custody, including restart recovery, native deduplication and all bounded ingress;
+non-hosted sessions retain the same-runtime-only resident limits. Existing stores
+and saved snapshots cannot select this policy. No configuration schema or wire
+field changes.
 Replay limits and payload validation remain independent; a pending byte budget
 does not enlarge the maximum individually acceptable envelope.
 
@@ -1233,7 +1237,7 @@ at shutdown; independently registered pane-less identities remain untouched.
 Cleanup ownership corruption is critical and reaches completion after pane
 termination, rather than being reported as a successful peer closure.
 
-Private MMP snapshot schema9 retains schema4's distinction of fresh raw sender provenance from
+Private MMP snapshot schema11 retains schema4's distinction of fresh raw sender provenance from
 reusable delivery floors. It preserves the exact objective versions in retained
 authored mail, including when the current objective changed again without a
 send. Every version must be referenced by canonical mail and agree on immutable
@@ -1260,11 +1264,11 @@ The table is cross-checked against canonical envelopes and receipts and stays
 within their count/metadata reservations. It does not create live acceptance,
 recipient rights, socket credentials or restarted task authority.
 
-Valid legacy records are checked before being captured in schema9. A schema5–8
+Valid legacy records are checked before being captured in schema11. A schema5–8
 active identity with an exact redundant old retirement floor can omit that floor
 when its registration high-water proves the old interval ended. Unknown or
 conflicting legacy provenance remains an error; input snapshots are preserved.
-Missing, extra, reordered or contradictory schema9 provenance and future schemas
+Missing, extra, reordered or contradictory schema11 provenance and future schemas
 are rejected. This remains snapshot recovery, not acceptance-atomic disk storage.
 
 Schema5 records each active registration's acceptance sequence floor and each
@@ -1302,8 +1306,9 @@ starting generation form one retained plan. Partial writes remain unpublished;
 retry validates the actual dense prefix and bytes rather than repairing corrupt
 committed custody. This serialized plan must settle before later store work.
 Chunk rows count against the current private store row/encoded-byte limits; the
-full product envelope/obligation/cache and total physical quotas remain separate
-integration work. Current runtime acceptance remains in memory.
+full product envelope/obligation/cache and total physical quotas remain bounded
+by the documented limits. Hosted local assignments use this bounded store through
+the qualified root; non-hosted acceptance remains same-runtime-only.
 
 The async storage worker component retains actual opening/write handles and the
 original plan outside abortable observers. Tracked starts require the actual
@@ -1312,9 +1317,9 @@ Unknown results keep the linear input, while lost results require the exact actu
 worker join before reconciliation. Retry spacing is monotonic1s,2s,4s up to30s,
 with one worker per root and no provider slot. Stop closes new issuance and leaves
 issued work available for settlement. The supervising actor must retain this root;
-fallback last-root draining is not canonical acknowledgement. Ingress/supervisor
-wiring, later ACK/control scheduling, genuine storage
-change wakeups, full quotas and crash/restart recovery remain integration work.
+fallback last-root draining is not canonical acknowledgement. Hosted local
+assignments compose ingress/supervisor wiring, ACK/control scheduling, genuine
+storage change wakeups, bounded quotas and qualified crash/restart recovery.
 
 An explicit failed-stage recovery preserves a real accepted marker if one exists.
 Otherwise it validates the original private prefix and replaces its stage header
@@ -1327,13 +1332,13 @@ that same decision; it cannot switch back to acceptance. Only complete cleanup o
 exact untouched absence qualifies a refusal for paired actor adoption. The final
 bounded metadata tombstone stays charged, and later compaction must preserve
 allocator/terminal history. Reusing the existing header cell supports cleanup at
-the database page ceiling; total physical/quota qualification remains unfinished.
+the database page ceiling; total physical/quota limits remain bounded and finite.
 
 The internal cold worker checks that committed mail fits the destination before
 cleaning a single verified unpublished tail. A lost cleanup result must match
 the exact disk postimage before retry can advance. Recovery checks the whole
 store again, keeps the interrupted sequence reserved, and never resends it.
-This does not enable durable acceptance in ordinary sessions.
+This does not by itself enable durable acceptance in non-hosted sessions.
 
 The lower storage-qualified ACK path reserves the original recipient interval,
 offered cumulative prefix and endpoint clock without advancing the cursor. It
@@ -1350,8 +1355,8 @@ committing or reconciling exact ACK bytes. Missing, changed, future-format or
 memory-only source cannot qualify success. Only positive actor adoption advances
 slots/cursor; retired or replacement subscriptions cannot inherit that update.
 Actual canonical/application commit must precede this request. Owned actor/control
-scheduling, ACK headroom, journal compaction and restart folding remain unfinished;
-this storage component does not enable durable runtime mode by itself.
+scheduling, ACK headroom, journal compaction and restart folding use the same
+qualified root; this storage component does not grant activation by itself.
 
 Acceptance and ACK jobs share the same root-owned connection and settled store
 position. Busy checks precede lower issuance. The root retains the ACK's actual
@@ -1362,8 +1367,9 @@ storage run on the blocking worker. Stop closes new sends and permits ACK drains
 for already accepted/application-committed input. A known foreign connection is
 discarded off actor before reopening the trusted path under the original plan;
 returning the original allocation can recover without another record or write.
-This does not grant authority from a matching owner label or implement actor
-registry/supervisor, ingress, full control headroom or restart folding.
+This does not grant authority from a matching owner label. Hosted local
+assignments compose the actor registry/supervisor, ingress, bounded control
+headroom and restart folding.
 
 An internal actor ACK adapter retains the registered root and original reply,
 polling actual joins both under busy ingress and while idle. A qualified ACK
@@ -1383,15 +1389,16 @@ If a supervised actor exits during a write, the supervisor waits for the
 original storage worker to retire before publishing session completion.
 This is not a delivery ACK. Forced actor loss does not finish canonical
 settlement; recovery must consult the original store.
-Ordinary product construction still uses the in-memory path; the
-internal root is not enabled there until native/raw/bridge acceptance, restore,
-supervision and full storage quotas/control journals are integrated.
+Hosted local assignments activate this root with qualified native/bridge
+ingress, restore, supervision and bounded storage quotas; other sessions remain
+same-runtime only.
 
 The offline hosted-local tests use a private checkpoint before first discovery
 and reopen the original store on restart. A failed discovery write leaves an
 existing checkpoint available for retry. These checkpoints are not portable
-layouts. Neither importing a snapshot nor starting a new session enables this
-mode, and restoring message state does not resume a task or provider call.
+layouts. Importing a snapshot does not enable this mode; hosted local
+assignments enable it for their session, and restoring message state does not
+resume a task or provider call.
 An explicit primary `session/kill` terminalizes the local assignment even when
 it has a committed checkpoint, so explicit or default resolution cannot restore
 the killed identity. Forced host shutdown and runtime loss remain recoverable.
@@ -1451,18 +1458,18 @@ On graceful shutdown, exact failed-stage reconciliation preserves a committed
 acceptance or releases only a qualified noncommit/complete abort, then returns the
 original wire result. Explicit raw ACKs use the same physical lane as fanout ACKs
 and update the connection cursor only after adoption. Identity/discovery/presence/
-receive still use their ordinary audited adapter. Normal product construction
-continues without this internal root; native/bridge acceptance, native context/
-dedup/restore, supervisor retention and complete quota/control integration remain.
+receive still use their ordinary audited adapter. Hosted local assignments use
+this internal root; other sessions continue same-runtime only. Native/bridge
+acceptance, context/dedup/restore, supervisor retention and bounded quota/control
+limits are documented above.
 
 **Native pressure.** When pending recipients are full, the actor can park an
 authorized send without holding a provider slot. It keeps the same turn, action
 ID and recipient registrations. An ACK or terminal release can make the original
-eligible again. One waiter per turn shares the 64-source staging bound below;
-waiters additionally fit within 4 MiB of bodies and 1 MiB of metadata. Ordinary
-waiters leave two positions, 32 KiB of bodies and 8 KiB of metadata for replies.
-Ordinary staging and bridge reports also leave two positions and 40 KiB of the
-shared text budget for replies. A delayed accounting read can yield to another
+eligible again. One waiter per turn shares the 128-source staging bound below.
+All staged semantic sources, including bridge reports and pressure waiters, fit
+within 4 MiB of payload and 1 MiB of metadata in aggregate. Ordinary waiters
+leave two positions, 32 KiB of payload and 8 KiB of metadata for dependency replies and eligible recovery decisions. A delayed accounting read can yield to another
 destination, but not to a later send on an overlapping channel from that sender.
 When native senders are all waiting, the receiver can still commit their unread
 input and release capacity without a new prompt or another send.
@@ -1489,13 +1496,24 @@ A second choice that encounters the same full store can repark only after the
 store proves noncommit. It releases the writer and needs a fresh grant after
 an ACK, terminal release or verified reclamation makes a retry possible.
 Delivery still depends on the original recipient becoming available and making
-progress. Ordinary sessions have same-runtime custody, not restart survival.
+progress, and finite storage or permanent outage can block it; no path promises
+unconditional eventual delivery. Hosted local assignments use durable custody,
+while other sessions have same-runtime custody only. A real storage-full,
+read-only or permission failure after qualified noncommit uses the same bounded
+capacity decision; committed or ambiguous facts are never reclassified as
+unsent. A transient post-publication position-read failure retains the original
+connection and retries with bounded backoff without rewriting or republishing
+the occurrence. At most 16 queued admission candidates are exposed to one actor
+sweep. Semantic staging holds at most 128 sources, 4 MiB of payload and 1 MiB
+of metadata in aggregate; pressure waiters share that bound, and ordinary
+waiters leave two positions, 32 KiB of payload and 8 KiB of metadata for replies.
 
 When that internal actor root is explicitly registered, initial spawn status,
 later task status and terminal-result references now use its existing lower
 acceptance lane. A new child's native registration may not yet be durable, so
 one optional unaccepted bridge source can wait without holding a provider slot.
-It shares the native 64-source/8 MiB semantic budget and has a conservative
+It shares the native 128-source/4 MiB payload plus 1 MiB metadata semantic
+budget and has a conservative
 512 KiB charge ceiling including string/vector capacities and attribution.
 Later or oversized reports refuse without evicting the original. Bridge and
 eligible native action sources use the same FIFO allocator; selection checks
@@ -1505,8 +1523,9 @@ Never-issued sources may cancel on retirement/refusal/shutdown; issued originals
 retain the root's normal join/reconciliation/backoff/ACK/shutdown ownership.
 Terminal and joined-result authority is retained independently before this
 best-effort reference, including when capacity refuses it. Bridge delivery still
-cannot authorize inference, a plain wait or approval. Ordinary product activation
-remains off; this is not full restart, quota or reclamation qualification.
+cannot authorize inference, a plain wait or approval. Hosted local assignments
+use the qualified durable path; non-hosted construction remains same-runtime
+only and retains the finite quota limits.
 
 Tracked native storage preparation now retains original recipient-task slots,
 parent-process evidence and semantic fingerprint beside the lower reservation.
@@ -1528,16 +1547,16 @@ abort releases all reservations; generic error does not. Snapshot replacement
 refuses unsettled acceptance/ACK/native metadata before pane teardown, even if lower publication has
 already succeeded. This is a trusted harness receipt boundary, not permission
 capture, final native action-result publication or canonical received-input proof.
-Normal action/approval, untracked and bridge continuations still need integration;
-normal product construction continues without durable mode enabled.
+Hosted local assignments activate the durable path for action/approval, untracked
+and bridge continuations; non-hosted construction remains same-runtime only.
 
 Only a never-issued reservation or an exactly qualified noncommit can be called
 unaccepted. Ambiguous writes retain the same original for reconciliation. A lost
 worker result requires actual join evidence before a new attempt; generic errors
 or dropped observers do not prove absence. Repeated positive adoption reports the
-original fact without replaying mail. These are lower-layer contracts: the current
-runtime/native/socket ingresses still use in-memory acceptance until the durable
-storage integration is complete; no new restart guarantee is advertised here.
+original fact without replaying mail. These are lower-layer contracts; hosted
+local assignments compose them into durable native acceptance. Non-hosted
+sessions still use same-runtime-only acceptance.
 
 Schema6 additionally preserves exact offered-recipient subsets and their
 selection clock high-waters. Missing, duplicate, foreign and TTL-inconsistent

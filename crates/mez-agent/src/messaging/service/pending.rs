@@ -119,7 +119,10 @@ impl MessageService {
             ))
             .map(|(_, row)| row)
         {
-            if !self.accepted_recipient(queued, recipient)
+            if self
+                .ephemeral_retired_obligations
+                .contains(&(recipient.clone(), queued.sequence))
+                || !self.accepted_recipient(queued, recipient)
                 || self.recipient_is_terminal(queued, recipient)
             {
                 continue;
@@ -176,7 +179,9 @@ pub(super) fn validate_pending_snapshot(
     if snapshot.schema_version < 7 {
         if snapshot.custody_messages.is_some()
             || snapshot.canonical_messages().any(|row| {
-                row.acknowledged_recipients.is_some() || row.ack_expiry_observed_at_ms.is_some()
+                row.acknowledged_recipients.is_some()
+                    || row.ack_expiry_observed_at_ms.is_some()
+                    || row.ephemeral_retired_recipients.is_some()
             })
         {
             return Err(MessageError::invalid_args(
@@ -202,6 +207,15 @@ pub(super) fn validate_pending_snapshot(
             }
         }
         return Ok(());
+    }
+    if snapshot.schema_version < 11
+        && snapshot
+            .canonical_messages()
+            .any(|row| row.ephemeral_retired_recipients.is_some())
+    {
+        return Err(MessageError::invalid_args(
+            "snapshot MMP ephemeral retired recipients require schema version 11",
+        ));
     }
     let extra = snapshot
         .custody_messages
@@ -229,6 +243,26 @@ pub(super) fn validate_pending_snapshot(
         })?;
         let bindings = row.recipient_bindings.as_deref().unwrap_or(&[]);
         let offers = row.offered_recipients.as_deref().unwrap_or(&[]);
+        let ephemeral_retired = row.ephemeral_retired_recipients.as_deref().unwrap_or(&[]);
+        let mut retired_seen = HashSet::new();
+        for id in ephemeral_retired {
+            let index = bindings.iter().position(|binding| binding.recipient == *id);
+            let terminal_present = index.is_some_and(|index| {
+                row.terminal_recipients
+                    .as_ref()
+                    .and_then(|slots| slots.get(index))
+                    .is_some_and(Option::is_some)
+            });
+            if !retired_seen.insert(id)
+                || index.is_none()
+                || acknowledged.contains(id)
+                || terminal_present
+            {
+                return Err(MessageError::invalid_args(
+                    "snapshot MMP ephemeral retired recipient is invalid",
+                ));
+            }
+        }
         if row.ack_expiry_observed_at_ms.is_some_and(|observed| {
             row.envelope
                 .ttl_ms
@@ -246,6 +280,7 @@ pub(super) fn validate_pending_snapshot(
                     .as_ref()
                     .and_then(|slots| slots.get(index))
                     .is_some_and(Option::is_some)
+                && !ephemeral_retired.iter().any(|id| id == &binding.recipient)
                 && (row.ack_expiry_observed_at_ms.is_none()
                     || offers
                         .iter()

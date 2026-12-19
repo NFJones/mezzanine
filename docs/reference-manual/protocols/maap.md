@@ -397,6 +397,22 @@ pressure persists for 30 seconds, a proven refusal can return `capacity` with
 choosing independent work or a new authorized message. A successful acceptance
 is not a delivery receipt or evidence that the recipient finished its task.
 
+Pending admission shares the 128-source semantic staging bound with at most
+4 MiB payload and 1 MiB metadata in aggregate including pressure waiters;
+ordinary waiters leave two positions, 32 KiB payload and 8 KiB metadata for
+dependency replies and eligible recovery decisions. At most 16 queued candidates are exposed to one actor admission sweep.
+Hosted local sessions use durable custody bounded by 10,000 occurrences, 64 MiB
+pending payload, 40,000 recipient obligations, 1,024 obligations and 8 MiB per
+recipient interval, 8 MiB metadata and a 160 MiB physical envelope; other
+sessions retain the same-runtime-only resident ceilings. A real storage-full,
+read-only or permission failure after qualified noncommit uses the same bounded
+capacity decision and never reclassifies a committed or ambiguous occurrence as
+unsent. Delivery remains conditional on recipient availability and finite
+resources, and permanent exhaustion or outage can block it; no unconditional
+eventual delivery is promised. A structured capacity rejection uses `capacity`,
+`accepted:false`, `delivery_applied:false`, null `message_id` and
+`delivery_status:"rejected"`.
+
 The action's top-level `scope` selects the delivery audience independently of
 the `recipient` selector. Omitted or `null` scope means `project`: delivery is
 limited to the authenticated sender's trusted project membership. A sender

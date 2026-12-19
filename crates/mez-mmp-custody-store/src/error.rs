@@ -9,6 +9,8 @@ pub enum CustodyStoreError {
     InvalidState(String),
     #[error("Conflict: {0}")]
     Conflict(String),
+    #[error("Capacity: {0}")]
+    Capacity(String),
     #[error("Io: {0}")]
     Io(#[from] Arc<io::Error>),
     #[error(transparent)]
@@ -34,6 +36,12 @@ impl CustodyStoreError {
 
     pub(crate) fn conflict(message: impl Into<String>) -> Self {
         Self::Conflict(message.into())
+    }
+
+    /// Reports a real storage-full/read-only/permission refusal that a
+    /// caller may surface only after proving the original untouched.
+    pub(crate) fn is_capacity(&self) -> bool {
+        matches!(self, Self::Capacity(_))
     }
 
     pub(crate) fn io_kind(&self) -> Option<io::ErrorKind> {

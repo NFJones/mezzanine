@@ -94,9 +94,17 @@ impl MessageAcceptanceStore for RecoveryAcceptanceStore<'_> {
             Ok(false) => Err(MessageAcceptanceStoreError::NotCommitted(
                 MessageError::invalid_state("MMP original uncommitted stage released"),
             )),
-            Err(error) => Err(MessageAcceptanceStoreError::Unknown(
-                MessageError::invalid_state(error.to_string()),
-            )),
+            Err(error) => {
+                let kind = if error.is_capacity() {
+                    mez_agent::messaging::MessageErrorKind::Capacity
+                } else {
+                    mez_agent::messaging::MessageErrorKind::InvalidState
+                };
+                Err(MessageAcceptanceStoreError::Unknown(MessageError::new(
+                    kind,
+                    error.to_string(),
+                )))
+            }
         }
     }
 }

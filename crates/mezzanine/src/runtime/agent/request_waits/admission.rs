@@ -94,10 +94,6 @@ impl RuntimeSessionService {
     /// Prepares custody after trusted original permission/source capture and
     /// actual capacity selection. Caller must settle this exact owner even after
     /// issuance/teardown; no accepted receipt or task edge is visible yet.
-    #[allow(
-        dead_code,
-        reason = "native source activation continues under e048f9a8"
-    )]
     pub(crate) fn prepare_tracked_runtime_message(
         &mut self,
         turn: &AgentTurnRecord,

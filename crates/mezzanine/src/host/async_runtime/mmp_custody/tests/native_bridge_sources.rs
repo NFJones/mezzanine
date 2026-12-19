@@ -202,9 +202,9 @@ async fn qualify_shared_budget(bytes: bool, bridge_first: bool) {
                 .unwrap()
         );
     }
-    // Nine larger bodies reach the same aggregate byte boundary while
-    // avoiding 32 repeated full canonical transitions in this control.
-    let count = if bytes { 9 } else { 64 };
+    // Nine larger bodies reach the aggregate 4 MiB payload boundary while
+    // avoiding 128 repeated full canonical transitions in this control.
+    let count = if bytes { 9 } else { 128 };
     let template = execution.response.action_batch.as_ref().unwrap().actions[0].clone();
     let actions = (0..count)
         .map(|index| {
@@ -254,7 +254,7 @@ async fn qualify_shared_budget(bytes: bool, bridge_first: bool) {
     let queued = actor.service.staged_message_count_for_tests();
     assert_eq!(actor.service.pending_stored_message_actions().len(), 1);
     if !bridge_first {
-        assert!(
+        assert_eq!(
             actor
                 .service
                 .accept_runtime_bridge_message(
@@ -262,18 +262,24 @@ async fn qualify_shared_budget(bytes: bool, bridge_first: bool) {
                     envelope,
                     crate::runtime::current_unix_millis()
                 )
-                .is_err()
+                .is_ok(),
+            bytes,
+            "a full byte pool remains separate from the count position reserve"
         );
     }
     // Bridge and ordinary sources must both leave room for two replies.
-    let expected = count - usize::from(bridge_first) - if bytes { 0 } else { 2 };
+    let expected = if bytes {
+        4
+    } else {
+        count - usize::from(bridge_first) - 2
+    };
     assert_eq!(
         queued, expected,
         "bytes={bytes} bridge_first={bridge_first}"
     );
     assert_eq!(
         actor.service.has_pending_stored_bridge_message(),
-        bridge_first
+        bridge_first || bytes
     );
     assert_eq!(
         execution

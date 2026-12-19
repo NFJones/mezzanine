@@ -915,13 +915,24 @@ fn validate_record_totals(
 
 /// Preserves storage context and distinguishes contention from data corruption.
 fn database_error(error: rusqlite::Error) -> MezError {
-    if let rusqlite::Error::SqliteFailure(code, _) = &error
-        && matches!(
+    if let rusqlite::Error::SqliteFailure(code, _) = &error {
+        if matches!(
             code.code,
             rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
-        )
-    {
-        return MezError::conflict(format!("MMP custody database busy: {error}"));
+        ) {
+            return MezError::conflict(format!("MMP custody database busy: {error}"));
+        }
+        if matches!(
+            code.code,
+            rusqlite::ErrorCode::DiskFull
+                | rusqlite::ErrorCode::ReadOnly
+                | rusqlite::ErrorCode::PermissionDenied
+                | rusqlite::ErrorCode::CannotOpen
+                | rusqlite::ErrorCode::SystemIoFailure
+                | rusqlite::ErrorCode::OutOfMemory
+        ) {
+            return MezError::Capacity(format!("MMP custody storage unavailable: {error}"));
+        }
     }
     MezError::invalid_state(format!("MMP custody database: {error}"))
 }

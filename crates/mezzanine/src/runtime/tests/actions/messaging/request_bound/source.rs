@@ -278,6 +278,248 @@ fn native_message_mixed_pressure_admits_bulk_every_fourth_acceptance() {
     );
 }
 
+/// A prepare-stage hard capacity refusal cannot loop on an expired waiter
+/// deadline. It returns typed provably-unaccepted capacity feedback and records
+/// the spent pressure decision for the same release generation.
+#[test]
+fn native_message_hard_prepare_capacity_refusal_is_bounded_and_typed() {
+    let (mut service, parent, peer, _) =
+        fixture_with_primary_pending_limits(Some(mez_agent::messaging::PendingDeliveryLimits {
+            messages: 8,
+            payload_bytes: 16,
+            recipient_obligations: 8,
+            per_recipient: 4,
+            auxiliary_bytes: 16 * 1024,
+        }));
+    service.shorten_pressure_deadline_for_tests();
+    service.enable_message_pressure_admission();
+    service.enable_stored_message_actions().unwrap();
+    let action = AgentAction {
+        id: "hard-limit-source".into(),
+        payload: AgentActionPayload::SendMessage {
+            recipient: format!("agent:{}", peer.agent_id),
+            scope: Some("session".into()),
+            content_type: "text/plain; charset=utf-8".into(),
+            payload: "payload larger than the pending hard limit".into(),
+            correlation_id: None,
+            expect_reply: false,
+        },
+    };
+    let planned = mez_agent::plan_action_result(
+        &parent,
+        &action,
+        mez_agent::ActionPlanningInput {
+            approval_policy: mez_agent::ApprovalPolicy::AutoAllow,
+            message_rule_decision: Some(mez_agent::permissions::RuleDecision::Allow),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut execution =
+        messaging_test_execution(&parent, &action, planned, AgentTurnState::Running);
+    service
+        .append_agent_execution_chronology(&parent, &execution)
+        .unwrap();
+    service
+        .execute_running_message_actions_for_turn(&parent, &mut execution)
+        .unwrap();
+    let source = service.pending_stored_message_actions().pop().unwrap();
+    assert!(
+        service
+            .select_stored_message_action(&source, current_unix_millis())
+            .unwrap()
+            .is_none(),
+        "first hard-limit refusal parks one bounded pressure waiter"
+    );
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    let error = match service.select_stored_message_action(&source, current_unix_millis()) {
+        Err(error) => error,
+        Ok(_) => panic!("expired hard-limit waiter must refuse with capacity"),
+    };
+    assert!(
+        error.is_message_capacity(),
+        "expired hard-limit waiter must return typed capacity feedback"
+    );
+    assert!(service.current_pressure_decision_spent_for_tests(&parent.turn_id));
+    let error = match service.select_stored_message_action(&source, current_unix_millis()) {
+        Err(error) => error,
+        Ok(_) => panic!("spent pressure decision must remain bounded"),
+    };
+    assert!(error.is_message_capacity());
+    service
+        .reject_queued_stored_message_action(
+            &source,
+            mez_agent::messaging::MessageError::new(
+                mez_agent::messaging::MessageErrorKind::Capacity,
+                "payload exceeds pending hard capacity",
+            ),
+        )
+        .unwrap();
+}
+
+/// A readiness sweep never materializes an unbounded list of queued senders.
+/// Rotation still considers the bounded eligible set before exposing 16.
+#[test]
+fn native_message_admission_sweep_exposes_at_most_sixteen_candidates() {
+    let (mut service, parent, _, _) = fixture_with_primary();
+    service.configure_agent_scheduler_limit(20).unwrap();
+    service.enable_stored_message_actions().unwrap();
+    let destinations = (0..18)
+        .map(|index| {
+            service
+                .message_service_mut()
+                .register_agent(None, None, format!("sweep-{index}"), vec![])
+                .agent_id
+                .to_string()
+        })
+        .collect::<Vec<_>>();
+    let actions = destinations
+        .into_iter()
+        .enumerate()
+        .map(|(index, target)| AgentAction {
+            id: format!("sweep-action-{}", index + 1),
+            payload: AgentActionPayload::SendMessage {
+                recipient: format!("agent:{target}"),
+                scope: Some("session".into()),
+                content_type: "text/plain; charset=utf-8".into(),
+                payload: "bounded candidate".into(),
+                correlation_id: None,
+                expect_reply: false,
+            },
+        })
+        .collect::<Vec<_>>();
+    let queued = service
+        .execute_agent_turn_with_provider(
+            &parent.turn_id,
+            &RuntimeBatchProvider {
+                response: mez_agent::ModelResponse {
+                    provider: "runtime-batch".into(),
+                    model: "test".into(),
+                    raw_text: "bounded admission sweep".into(),
+                    usage: Default::default(),
+                    latest_request_usage: None,
+                    quota_usage: Default::default(),
+                    action_batch: Some(mez_agent::MaapBatch {
+                        rationale: "fill the bounded admission candidate set".into(),
+                        actions,
+                    }),
+                    provider_transcript_events: vec![],
+                },
+            },
+            runtime_model_profile("runtime-batch", "test"),
+        )
+        .unwrap();
+    assert_eq!(queued.action_results.len(), 18);
+    assert_eq!(service.staged_message_count_for_tests(), 18);
+    let candidates = service.pending_stored_message_actions();
+    assert_eq!(candidates.len(), 16);
+    assert_eq!(
+        candidates
+            .iter()
+            .map(|source| format!("{source:?}"))
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        16
+    );
+}
+
+/// A recoverable metadata budget is admission pressure, not a terminal
+/// transport failure. The exact original stays owned until a real recipient
+/// commit releases enough capacity.
+#[test]
+fn native_message_metadata_pressure_parks_and_recovers_original() {
+    let (mut service, parent, peer, _) =
+        fixture_with_primary_pending_limits(Some(mez_agent::messaging::PendingDeliveryLimits {
+            messages: 8,
+            payload_bytes: 16 * 1024,
+            recipient_obligations: 8,
+            per_recipient: 4,
+            auxiliary_bytes: 4_500,
+        }));
+    service.enable_message_pressure_admission();
+    let now = current_unix_millis();
+    let filler_sender =
+        service
+            .message_service_mut()
+            .register_agent(None, None, "metadata-filler-sender", vec![]);
+    let filler_target =
+        service
+            .message_service_mut()
+            .register_agent(None, None, "metadata-filler-target", vec![]);
+    service
+        .message_service_mut()
+        .subscribe(&filler_target.agent_id)
+        .unwrap();
+    service
+        .message_service_mut()
+        .accept_at_with_scope(
+            &filler_sender.agent_id,
+            Envelope {
+                protocol: "mmp/1",
+                id: "metadata-filler".into(),
+                message_type: "send".into(),
+                time: format!("runtime:{now}"),
+                sender: filler_sender.clone(),
+                recipient: mez_agent::messaging::Recipient::Agent(filler_target.agent_id.clone()),
+                correlation_id: None,
+                ttl_ms: None,
+                content_type: "text/plain; charset=utf-8".into(),
+                payload: "hold metadata capacity".into(),
+                extension_fields: vec![],
+            },
+            MessageScope::Session,
+            now,
+        )
+        .unwrap();
+    service.enable_stored_message_actions().unwrap();
+    let execution = execute(
+        &mut service,
+        &parent,
+        AgentAction {
+            id: "blocked-metadata-send".into(),
+            payload: AgentActionPayload::SendMessage {
+                expect_reply: false,
+                recipient: format!("agent:{}", peer.agent_id),
+                scope: Some("session".into()),
+                content_type: "text/plain; charset=utf-8".into(),
+                payload: "second authorized action body".into(),
+                correlation_id: None,
+            },
+        },
+    );
+    assert_eq!(execution.action_results[0].status, ActionStatus::Running);
+    let source = service.pending_stored_message_actions().pop().unwrap();
+    assert!(
+        service
+            .select_stored_message_action(&source, current_unix_millis())
+            .unwrap()
+            .is_none(),
+        "metadata pressure must retain the original as pending admission"
+    );
+    assert!(service.has_pending_stored_message_actions());
+    let selected = service
+        .message_service_mut()
+        .receive_subscribed(&filler_target.agent_id, current_unix_millis(), 10)
+        .unwrap();
+    assert_eq!(selected.messages.len(), 1);
+    let sequence = selected.messages[0].sequence;
+    service
+        .message_service_mut()
+        .advance_subscription(&filler_target.agent_id, sequence)
+        .unwrap();
+    let admission = service
+        .select_stored_message_action(&source, current_unix_millis())
+        .unwrap()
+        .expect("parked original must be admissible after capacity returns");
+    service
+        .cancel_stored_message_preparation(&admission)
+        .unwrap();
+    service
+        .cancel_queued_stored_message_actions(Some(&parent.turn_id))
+        .unwrap();
+    service.terminate_all_pane_processes().unwrap();
+}
+
 /// Synchronous lower port for admission ordering, not a disk durability proof.
 struct Commit;
 impl mez_agent::messaging::MessageAcceptanceStore for Commit {

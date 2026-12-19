@@ -201,6 +201,7 @@ impl MessageService {
             guards.push((queued, acknowledged, terminal));
         }
         let mut changed = 0;
+        let mut settled_retired = Vec::new();
         for (queued, acknowledged, mut terminals) in guards {
             for (index, (recipient, floor)) in queued.recipient_bindings.iter().enumerate() {
                 if acknowledged[index]
@@ -211,6 +212,7 @@ impl MessageService {
                 }
                 let terminal = &mut terminals[index];
                 if let Some(outcome) = terminal {
+                    settled_retired.push((recipient.clone(), queued.sequence));
                     // Saturating subtraction avoids overflow at u64::MAX and
                     // does not renew the horizon on wall-clock rollback.
                     // First settlement wins: an already settled slot keeps
@@ -244,9 +246,13 @@ impl MessageService {
                         released: false,
                         settled_by: None,
                     });
+                    settled_retired.push((recipient.clone(), queued.sequence));
                     changed += 1;
                 }
             }
+        }
+        for key in settled_retired {
+            self.ephemeral_retired_obligations.remove(&key);
         }
         self.release_completed_pending()?;
         Ok(changed)

@@ -65,6 +65,9 @@ impl MessageService {
         if !self.accepted_recipient(endpoint, recipient)
             || self.recipient_is_terminal(endpoint, recipient)
             || self.terminal_protects(endpoint.sequence, recipient)
+            || self
+                .ephemeral_retired_obligations
+                .contains(&(recipient.clone(), sequence))
         {
             return Err(invalid());
         }
@@ -73,6 +76,12 @@ impl MessageService {
             std::ops::Bound::Excluded(after),
             std::ops::Bound::Included(sequence),
         )) {
+            if self
+                .ephemeral_retired_obligations
+                .contains(&(recipient.clone(), queued.sequence))
+            {
+                continue;
+            }
             if self.accepted_recipient(queued, recipient)
                 && self.terminal_protects(queued.sequence, recipient)
             {

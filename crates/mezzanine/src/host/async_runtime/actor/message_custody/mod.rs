@@ -6,12 +6,10 @@
 //! metadata and its original reply. Graceful shutdown stops fresh acceptance but
 //! retains the actor/service/root until that ACK is canonically settled.
 //!
-//! Registration is deliberately internal and is not enabled by normal product
-//! construction yet: native/bridge acceptance, native input dedup, restore,
-//! durable retirement and total quotas must all be integrated before advertising
-//! durable mode. This owner handles graceful shutdown, not forced actor abort or
-//! runtime destruction. Native root jobs must acquire their own actor continuations
-//! before registration can be enabled for general ingress.
+//! Hosted local assignments register the root during qualified native custody
+//! startup; non-hosted session construction remains same-runtime only. This owner
+//! handles graceful shutdown, not forced actor abort or runtime destruction.
+//! Native root jobs acquire their own actor continuations before registration.
 
 use std::future::{Future, pending};
 
@@ -55,6 +53,8 @@ enum Wake {
     Observe,
     /// Wait until the original monotonic retry is eligible.
     Retry(Instant),
+    /// Wait until a post-publication position refresh is eligible.
+    PositionRefresh(Instant),
     /// No physical input was issued; try current native/end metadata after delay.
     MetadataCaptureRetry(Instant),
 }
@@ -81,6 +81,8 @@ pub(super) enum CustodyEvent {
     StoredSendBudgetRetry,
     /// Original job's backoff expired; no new admission may replace it.
     Retry,
+    /// Post-publication position retry is due; no acceptance is repeated.
+    PositionRefreshRetry,
     /// A pre-issuance metadata refusal can recheck current bounded state.
     MetadataCaptureRetry,
 }
@@ -401,10 +403,6 @@ impl AsyncRuntimeSessionActor {
     /// Transfers exclusive scheduling of one root before its first actor claim.
     /// Rejects replacing an existing root, preserving its actual handles/replies.
     /// Trusted setup must not schedule external jobs on a clone after transfer.
-    #[allow(
-        dead_code,
-        reason = "durable ingress activation continues under e048f9a8"
-    )]
     pub(in crate::host) fn register_message_custody(&mut self, root: MmpCustodyRoot) -> Result<()> {
         if self.message_custody.is_some() {
             return Err(MezError::conflict("MMP custody root already registered"));
@@ -664,6 +662,10 @@ impl AsyncRuntimeSessionActor {
                 Some((_, Wake::Retry(at))) => {
                     tokio::time::sleep_until(at).await;
                     CustodyEvent::Retry
+                }
+                Some((_, Wake::PositionRefresh(at))) => {
+                    tokio::time::sleep_until(at).await;
+                    CustodyEvent::PositionRefreshRetry
                 }
                 Some((_, Wake::MetadataCaptureRetry(_)))
                     if registration_preflight && sources_ready =>
@@ -941,6 +943,10 @@ impl AsyncRuntimeSessionActor {
                 }
                 Ok(())
             }
+            CustodyEvent::PositionRefreshRetry => owner
+                .root
+                .retry_position_refresh(Instant::now())
+                .map(|_| owner.wake = Some(Wake::Observe)),
             CustodyEvent::PayloadCapacityReady => {
                 owner.payload_retry_at = None;
                 capacity_ready = true;
@@ -1160,7 +1166,7 @@ impl AsyncRuntimeSessionActor {
                         .map(|_| {
                             owner.pending.take();
                             owner.failure = None;
-                            owner.wake = None;
+                            owner.wake = Some(Wake::Observe);
                             native_adopted = true;
                         })
                 } else if matches!(&owner.pending, Some(Pending::Acceptance(_))) {
@@ -1223,10 +1229,10 @@ impl AsyncRuntimeSessionActor {
                         .map(|_| {
                             owner.pending.take();
                             owner.failure = None;
-                            owner.wake = None;
+                            owner.wake = Some(Wake::Observe);
                         })
                 } else if matches!(&owner.pending, Some(Pending::Acceptance(_))) {
-                    let quota = owner.root.repeated_transport_quota_refusal();
+                    let quota = owner.root.quota_refusal_recorded();
                     owner
                         .root
                         .release_rejected(self.service.message_service_mut(), None)
@@ -1345,6 +1351,22 @@ impl AsyncRuntimeSessionActor {
                 owner.wake = Some(Wake::Retry(at));
                 Ok(())
             }
+            CustodyEvent::Observed(Ok(CustodyWorkerStatus::PositionRefreshRetryAt(at)))
+                if owner.pending.is_none() && owner.parked_ack.is_none() =>
+            {
+                if owner.shutdown.is_some() {
+                    owner.failure = owner
+                        .root
+                        .failure()
+                        .ok()
+                        .flatten()
+                        .or_else(|| owner.failure.take());
+                    owner.wake = None;
+                } else {
+                    owner.wake = Some(Wake::PositionRefresh(at));
+                }
+                Ok(())
+            }
             CustodyEvent::Observed(Ok(CustodyWorkerStatus::AcknowledgementRetryAt(at)))
                 if owner.parked_ack.is_some()
                     || matches!(&owner.pending, Some(Pending::Acknowledgement(_))) =>
@@ -1357,6 +1379,9 @@ impl AsyncRuntimeSessionActor {
             )) => Err(MezError::invalid_state(
                 "MMP retry has no matching original actor continuation",
             )),
+            CustodyEvent::Observed(Ok(CustodyWorkerStatus::PositionRefreshRetryAt(_))) => Err(
+                MezError::invalid_state("MMP position refresh has no idle original continuation"),
+            ),
             CustodyEvent::Retry if owner.parked_ack.is_some() => owner
                 .root
                 .retry_acknowledgement(self.service.message_service_mut(), Instant::now())
@@ -1391,17 +1416,25 @@ impl AsyncRuntimeSessionActor {
                     .retry_payload_load(self.service.message_service_mut(), Instant::now())
                     .map(|_| owner.wake = Some(Wake::Observe)),
                 Some(Pending::Action(ref admission)) => {
-                    let reconcile = owner.shutdown.is_some()
-                        || self
-                            .service
-                            .reconcile_stored_send(admission, owner.root.joined_quota_refusal());
-                    self.service
-                        .retry_stored_message_action(admission, |messages| {
-                            if reconcile {
-                                owner.root.recover_failed_stage(messages, Instant::now())
-                            } else {
-                                owner.root.retry(messages, Instant::now())
-                            }
+                    let quota = owner.root.joined_quota_refusal();
+                    let marked = if owner.shutdown.is_some() {
+                        self.service
+                            .note_stored_message_quota_recovery(admission, quota)
+                    } else {
+                        Ok(())
+                    };
+                    marked
+                        .and_then(|()| {
+                            let reconcile = owner.shutdown.is_some()
+                                || self.service.reconcile_stored_send(admission, quota);
+                            self.service
+                                .retry_stored_message_action(admission, |messages| {
+                                    if reconcile {
+                                        owner.root.recover_failed_stage(messages, Instant::now())
+                                    } else {
+                                        owner.root.retry(messages, Instant::now())
+                                    }
+                                })
                         })
                         .map(|_| owner.wake = Some(Wake::Observe))
                 }
@@ -1765,6 +1798,15 @@ impl AsyncRuntimeSessionActor {
                 )));
             } else {
                 owner.shutdown = Some(reply);
+                if owner.pending.is_none() && matches!(owner.wake, Some(Wake::PositionRefresh(_))) {
+                    owner.failure = owner
+                        .root
+                        .failure()
+                        .ok()
+                        .flatten()
+                        .or_else(|| owner.failure.take());
+                    owner.wake = None;
+                }
             }
             false
         } else {
