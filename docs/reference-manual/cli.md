@@ -342,6 +342,11 @@ server-scoped observational telemetry only and grants no pane authority,
 approval, continuation or provider replay. Wrong UID, config root, protocol,
 forged/stale receipts and reused process identities are rejected; direct curated
 hook and shared-server refusal behavior remains unchanged without the association.
+Content-free pairing diagnostics are published under the owner-private
+`harness-pairing/diagnostics/` config-root directory for paired-original,
+rehomed, waiting/no-server, stale or incompatible pairing, missing/expired
+association, spool-gap and spool-overflow states; no prompts, paths, tool
+content or credentials enter these codes.
 `--root` is an optional override, not a prerequisite: compiled adapters select
 their documented user root from vendor environment/defaults. Those selected roots
 may be absent: inspection stays write-free and accepted installation creates only

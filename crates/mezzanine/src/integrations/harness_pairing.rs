@@ -430,7 +430,28 @@ pub(crate) fn write_diagnostic(
     if let Some(parent) = path.parent() {
         ensure_private_directory(parent)?;
     }
-    write_private_atomic(&path, code.as_bytes())
+    let mut codes = read_private(&path, 1024)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .map(|text| {
+            text.lines()
+                .filter(|line| {
+                    !line.is_empty()
+                        && line.len() <= 64
+                        && line.bytes().all(|byte| {
+                            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'
+                        })
+                })
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    codes.retain(|existing| existing != code);
+    codes.push(code.to_owned());
+    if codes.len() > 8 {
+        codes.drain(0..codes.len() - 8);
+    }
+    write_private_atomic(&path, codes.join("\n").as_bytes())
 }
 
 pub(crate) fn spool_directory(

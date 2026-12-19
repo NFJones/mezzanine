@@ -399,7 +399,7 @@ impl RuntimeSessionService {
             "original_server": receipt.original_server,
             "original_socket": receipt.original_socket,
             "created_at_unix_seconds": self.session.created_at_unix_seconds(),
-            "started_at_unix_seconds": self.session.created_at_unix_seconds(),
+            "started_at_unix_seconds": self.session.started_at_unix_seconds(),
             "session_id": self.session.id.to_string(),
             "last_attach_at_unix_seconds": self.session.last_attach_at_unix_seconds(),
         })
@@ -789,7 +789,12 @@ impl RuntimeSessionService {
                         }
                         false
                     } else {
-                        if state.children.len() >= 128 {
+                        let aggregate = state
+                            .children
+                            .values()
+                            .map(|child| child.seen_turns.len())
+                            .sum::<usize>();
+                        if state.children.len() >= 128 || aggregate >= MAX_TURNS {
                             return Err(MezError::forbidden(
                                 "Codex child fence capacity unavailable",
                             ));

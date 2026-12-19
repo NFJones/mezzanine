@@ -23,6 +23,7 @@ pub(crate) struct RuntimeSessionComponent {
     explicitly_killed: bool,
     socket_path: PathBuf,
     created_at_unix_seconds: u64,
+    started_at_unix_seconds: u64,
     last_attach_at_unix_seconds: Option<u64>,
 }
 
@@ -42,6 +43,10 @@ impl RuntimeSessionComponent {
             explicitly_killed: false,
             socket_path,
             created_at_unix_seconds,
+            started_at_unix_seconds: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_secs())
+                .unwrap_or(created_at_unix_seconds),
             last_attach_at_unix_seconds: None,
         }
     }
@@ -91,6 +96,11 @@ impl RuntimeSessionComponent {
     /// Returns the session creation timestamp.
     pub(crate) fn created_at_unix_seconds(&self) -> u64 {
         self.created_at_unix_seconds
+    }
+
+    /// Returns the captured wall-clock server startup timestamp.
+    pub(crate) fn started_at_unix_seconds(&self) -> u64 {
+        self.started_at_unix_seconds
     }
 
     /// Returns the most recent primary-client attachment timestamp.

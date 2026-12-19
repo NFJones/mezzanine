@@ -601,41 +601,53 @@ fn spool_payload(root: &Path, uid: u32, daemon: &ProcessParentIdentity, value: &
         .is_err()
     {
         record_diagnostic(root, uid, daemon, "spool-overflow");
+    } else {
+        record_diagnostic(root, uid, daemon, "spool-gap");
     }
 }
 
 fn groom_dead_pairing_records(root: &Path, uid: u32) {
-    let directory = harness_pairing::state_directory(root);
-    let Ok(entries) = std::fs::read_dir(&directory) else {
-        return;
-    };
-    for entry in entries.filter_map(std::result::Result::ok) {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+    for directory in [
+        harness_pairing::state_directory(root),
+        root.join("harness-pairing").join("diagnostics"),
+        root.join("harness-pairing").join("workers"),
+    ] {
+        let Ok(entries) = std::fs::read_dir(&directory) else {
             continue;
         };
-        let Some(stem) = name.strip_suffix(".json") else {
-            continue;
-        };
-        let mut parts = stem.split('-');
-        let (Some(file_uid), Some(pid), Some(start)) = (parts.next(), parts.next(), parts.next())
-        else {
-            continue;
-        };
-        let (Ok(file_uid), Ok(pid), Ok(start)) = (
-            file_uid.parse::<u32>(),
-            pid.parse::<u32>(),
-            start.parse::<u64>(),
-        ) else {
-            continue;
-        };
-        if file_uid != uid || process_matches_identity(pid, start) {
-            continue;
-        }
-        let _ = std::fs::remove_file(&path);
-        let spool = harness_pairing::spool_directory(root, uid, pid, start);
-        if spool.exists() {
-            let _ = std::fs::remove_dir_all(spool);
+        for entry in entries.filter_map(std::result::Result::ok) {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let Some(stem) = name
+                .strip_suffix(".json")
+                .or_else(|| name.strip_suffix(".txt"))
+                .or_else(|| name.strip_suffix(".lock"))
+            else {
+                continue;
+            };
+            let mut parts = stem.split('-');
+            let (Some(file_uid), Some(pid), Some(start)) =
+                (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            let (Ok(file_uid), Ok(pid), Ok(start)) = (
+                file_uid.parse::<u32>(),
+                pid.parse::<u32>(),
+                start.parse::<u64>(),
+            ) else {
+                continue;
+            };
+            if file_uid != uid || process_matches_identity(pid, start) {
+                continue;
+            }
+            let _ = std::fs::remove_file(&path);
+            let spool = harness_pairing::spool_directory(root, uid, pid, start);
+            if spool.exists() {
+                let _ = std::fs::remove_dir_all(spool);
+            }
         }
     }
 }
@@ -710,6 +722,18 @@ fn spawn_pairing_worker(envelope: &LaunchEnvelope, daemon: &ProcessParentIdentit
         if pid == 0 {
             // SAFETY: the child only performs a fixed execve before exiting.
             unsafe {
+                let devnull = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
+                if devnull >= 0 {
+                    let _ = libc::dup2(devnull, 0);
+                    let _ = libc::dup2(devnull, 1);
+                    let _ = libc::dup2(devnull, 2);
+                    if devnull > 2 {
+                        let _ = libc::close(devnull);
+                    }
+                }
+                for descriptor in 3..256 {
+                    let _ = libc::close(descriptor);
+                }
                 libc::execv(executable.as_ptr(), argv.as_ptr());
                 libc::_exit(127);
             }
@@ -801,10 +825,7 @@ async fn run_paired<W: Write>(
     let selection = resolve_pairing(&envelope, &daemon, previous.as_ref()).await;
     match selection {
         PairedSelection::Target { socket, reply } => {
-            let rehomed = previous
-                .as_ref()
-                .and_then(|state| state.current_server.as_deref())
-                .is_some_and(|server| server != reply.server_instance.as_str());
+            let rehomed = reply.server_instance != envelope.original_server;
             if let Ok(state) =
                 persist_selection(&envelope, &daemon, &state_path, previous, &reply, &socket)
             {
@@ -938,19 +959,46 @@ async fn run_pairing_worker() -> Result<()> {
         } else {
             idle_since = None;
             let previous = harness_pairing::read_state(&state_path).unwrap_or(None);
-            if let PairedSelection::Target { socket, reply } =
-                resolve_pairing(&envelope, &daemon, previous.as_ref()).await
-                && let Ok(state) =
-                    persist_selection(&envelope, &daemon, &state_path, previous, &reply, &socket)
-            {
-                let _ = flush_spool(
-                    &envelope,
-                    &daemon,
-                    state.generation,
-                    &reply.server_instance,
-                    &socket,
-                )
-                .await;
+            match resolve_pairing(&envelope, &daemon, previous.as_ref()).await {
+                PairedSelection::Target { socket, reply } => {
+                    let rehomed = reply.server_instance != envelope.original_server;
+                    if let Ok(state) = persist_selection(
+                        &envelope,
+                        &daemon,
+                        &state_path,
+                        previous,
+                        &reply,
+                        &socket,
+                    ) {
+                        record_diagnostic(
+                            &root,
+                            uid,
+                            &daemon,
+                            if rehomed {
+                                "rehomed"
+                            } else {
+                                "paired-original"
+                            },
+                        );
+                        let _ = flush_spool(
+                            &envelope,
+                            &daemon,
+                            state.generation,
+                            &reply.server_instance,
+                            &socket,
+                        )
+                        .await;
+                    }
+                }
+                PairedSelection::Transient => {
+                    record_diagnostic(&root, uid, &daemon, "waiting-for-server-transient-timeout");
+                }
+                PairedSelection::NoServer => {
+                    record_diagnostic(&root, uid, &daemon, "waiting-for-server");
+                }
+                PairedSelection::Rejected => {
+                    record_diagnostic(&root, uid, &daemon, "stale-or-incompatible-pairing");
+                }
             }
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
