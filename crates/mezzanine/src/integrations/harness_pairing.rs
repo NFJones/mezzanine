@@ -82,6 +82,7 @@ pub(crate) struct ProbeReply {
     pub(crate) original_server: String,
     pub(crate) original_socket: String,
     pub(crate) created_at_unix_seconds: u64,
+    pub(crate) started_at_unix_seconds: u64,
     pub(crate) session_id: String,
     pub(crate) last_attach_at_unix_seconds: Option<u64>,
 }
@@ -381,10 +382,21 @@ pub(crate) fn read_source_state<T: serde::de::DeserializeOwned>(
     Ok(Some(decode_strict(&bytes)?))
 }
 
+const MAX_SOURCE_STATE_BYTES: usize = 256 * 1024;
+
 pub(crate) fn write_source_state<T: Serialize>(path: &Path, state: &T) -> Result<()> {
     let bytes = serde_json::to_vec(state)
         .map_err(|_| MezError::invalid_state("source pairing state encoding unavailable"))?;
+    if bytes.len() > MAX_SOURCE_STATE_BYTES {
+        return Err(MezError::invalid_state(
+            "source pairing state exceeds bound",
+        ));
+    }
     write_private_atomic(path, &bytes)
+}
+
+pub(crate) fn source_state_limit() -> usize {
+    MAX_SOURCE_STATE_BYTES
 }
 
 pub(crate) fn spool_directory(
@@ -444,11 +456,16 @@ pub(crate) fn write_spool_payload(
             "pairing spool capacity unavailable",
         ));
     }
-    let now_ms = std::time::SystemTime::now()
+    static SPOOL_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let sequence = SPOOL_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
+        .map(|duration| duration.as_nanos())
         .unwrap_or_default();
-    let path = directory.join(format!("{now_ms:020}-{:016x}.json", rand::random::<u64>()));
+    let path = directory.join(format!(
+        "{nanos:030}-{sequence:010}-{:016x}.json",
+        rand::random::<u64>()
+    ));
     write_private_atomic(&path, &bytes)?;
     Ok(path)
 }

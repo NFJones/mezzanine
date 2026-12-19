@@ -21,7 +21,7 @@ use std::time::Duration;
 
 const WORKER_ENV_DAEMON_PID: &str = "MEZ_PAIRING_DAEMON_PID";
 const WORKER_ENV_DAEMON_START: &str = "MEZ_PAIRING_DAEMON_START";
-const MAX_CANDIDATES: usize = 8;
+const MAX_CANDIDATES: usize = 64;
 
 /// Runs exact fixed argv before HOME/config/CPU discovery using only a bounded
 /// current-thread I/O runtime. Missing route/runtime/input is neutral telemetry
@@ -49,13 +49,21 @@ pub(crate) fn run_internal_process(arguments: &[std::ffi::OsString]) -> Option<u
         Ok(Some(socket)) => Some(socket),
         _ => None,
     };
-    if (pairing.as_deref().is_some_and(|value| !value.is_empty()) || socket.is_some())
+    let paired_daemon = pairing
+        .as_deref()
+        .is_some_and(|value| !value.is_empty())
+        .then(paired_daemon)
+        .flatten();
+    if (paired_daemon.is_some() || socket.is_some())
         && let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
     {
-        let result = if let Some(pairing) = pairing.as_deref().filter(|value| !value.is_empty()) {
-            runtime.block_on(run_paired(pairing, &mut stdout))
+        let result = if let (Some(pairing), Some(daemon)) = (
+            pairing.as_deref().filter(|value| !value.is_empty()),
+            paired_daemon,
+        ) {
+            runtime.block_on(run_paired(pairing, daemon, &mut stdout))
         } else {
             let pane = std::env::var("MEZ_PANE").ok();
             match socket.as_ref() {
@@ -365,8 +373,8 @@ async fn failover_selection(envelope: &LaunchEnvelope, uid: u32) -> PairedSelect
     }
     reachable.sort_by(|(left_record, left), (right_record, right)| {
         right
-            .created_at_unix_seconds
-            .cmp(&left.created_at_unix_seconds)
+            .started_at_unix_seconds
+            .cmp(&left.started_at_unix_seconds)
             .then_with(|| {
                 right_record
                     .created_at_unix_seconds
@@ -554,6 +562,13 @@ fn paired_delivery_complete(event: &str, reply: &serde_json::Value) -> bool {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PairedDelivery {
+    Complete,
+    Rejected,
+    Unavailable,
+}
+
 async fn deliver_paired(
     socket: &Path,
     envelope: &LaunchEnvelope,
@@ -562,9 +577,9 @@ async fn deliver_paired(
     server_instance: &str,
     observation: &serde_json::Value,
     worker: bool,
-) -> bool {
+) -> PairedDelivery {
     let Some(event) = observation.get("event").and_then(serde_json::Value::as_str) else {
-        return false;
+        return PairedDelivery::Rejected;
     };
     let Ok(body) = paired_body(
         envelope,
@@ -574,7 +589,7 @@ async fn deliver_paired(
         observation,
         worker,
     ) else {
-        return false;
+        return PairedDelivery::Rejected;
     };
     let attempts = if matches!(event, "PreModelRequest" | "PostModelRequest") {
         2
@@ -582,14 +597,68 @@ async fn deliver_paired(
         1
     };
     for _ in 0..attempts {
-        if super::harness_event::exchange_result(socket, &body, "codex-hook")
-            .await
-            .is_ok_and(|reply| paired_delivery_complete(event, &reply))
-        {
-            return true;
+        match super::harness_event::exchange_event_result(socket, &body, "codex-hook").await {
+            Ok(super::harness_event::EventExchangeResult::Observed(reply)) => {
+                if paired_delivery_complete(event, &reply) {
+                    return PairedDelivery::Complete;
+                }
+                return PairedDelivery::Rejected;
+            }
+            Ok(super::harness_event::EventExchangeResult::Rejected) => {
+                return PairedDelivery::Rejected;
+            }
+            Err(_) => {}
         }
     }
-    false
+    PairedDelivery::Unavailable
+}
+
+fn parse_worker_lock_identity(contents: &str) -> Option<(u32, u64)> {
+    let (pid, start) = contents.trim().split_once(':')?;
+    let pid = pid.parse::<u32>().ok().filter(|pid| *pid > 0)?;
+    let start = start.parse::<u64>().ok().filter(|start| *start > 0)?;
+    Some((pid, start))
+}
+
+fn process_matches_identity(pid: u32, start: u64) -> bool {
+    mez_mux::process::process_parent_identity_for_pid(pid)
+        .is_some_and(|identity| identity.process_id == pid && identity.start_token == start)
+}
+
+fn groom_dead_pairing_records(root: &Path, uid: u32) {
+    let directory = harness_pairing::state_directory(root);
+    let Ok(entries) = std::fs::read_dir(&directory) else {
+        return;
+    };
+    for entry in entries.filter_map(std::result::Result::ok) {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let Some(stem) = name.strip_suffix(".json") else {
+            continue;
+        };
+        let mut parts = stem.split('-');
+        let (Some(file_uid), Some(pid), Some(start)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let (Ok(file_uid), Ok(pid), Ok(start)) = (
+            file_uid.parse::<u32>(),
+            pid.parse::<u32>(),
+            start.parse::<u64>(),
+        ) else {
+            continue;
+        };
+        if file_uid != uid || process_matches_identity(pid, start) {
+            continue;
+        }
+        let _ = std::fs::remove_file(&path);
+        let spool = harness_pairing::spool_directory(root, uid, pid, start);
+        if spool.exists() {
+            let _ = std::fs::remove_dir_all(spool);
+        }
+    }
 }
 
 fn spawn_pairing_worker(envelope: &LaunchEnvelope, daemon: &ProcessParentIdentity) {
@@ -606,9 +675,8 @@ fn spawn_pairing_worker(envelope: &LaunchEnvelope, daemon: &ProcessParentIdentit
     }
     if lock_path.exists() {
         if let Ok(contents) = std::fs::read_to_string(&lock_path)
-            && let Ok(pid) = contents.trim().parse::<u32>()
-            && pid > 0
-            && mez_mux::process::process_parent_identity_for_pid(pid).is_some()
+            && let Some((pid, start)) = parse_worker_lock_identity(&contents)
+            && process_matches_identity(pid, start)
         {
             return;
         }
@@ -649,7 +717,9 @@ fn spawn_pairing_worker(envelope: &LaunchEnvelope, daemon: &ProcessParentIdentit
         .spawn();
     match spawned {
         Ok(mut child) => {
-            let _ = std::fs::write(&lock_path, child.id().to_string());
+            let start = mez_mux::process::process_parent_identity_for_pid(child.id())
+                .map_or(0, |identity| identity.start_token);
+            let _ = std::fs::write(&lock_path, format!("{}:{start}", child.id()));
             let _ = child.try_wait();
         }
         Err(_) => {
@@ -676,7 +746,7 @@ async fn flush_spool(
         return false;
     };
     for (path, observation) in entries {
-        if !deliver_paired(
+        match deliver_paired(
             socket,
             envelope,
             daemon,
@@ -687,14 +757,20 @@ async fn flush_spool(
         )
         .await
         {
-            return false;
+            PairedDelivery::Complete | PairedDelivery::Rejected => {
+                let _ = harness_pairing::remove_spool_payload(&path);
+            }
+            PairedDelivery::Unavailable => return false,
         }
-        let _ = harness_pairing::remove_spool_payload(&path);
     }
     true
 }
 
-async fn run_paired<W: Write>(raw_envelope: &str, stdout: &mut W) -> Result<()> {
+async fn run_paired<W: Write>(
+    raw_envelope: &str,
+    daemon: ProcessParentIdentity,
+    stdout: &mut W,
+) -> Result<()> {
     let Ok(bytes) =
         super::harness_event::read_input_from(&std::io::stdin(), Duration::from_millis(250))
     else {
@@ -709,12 +785,9 @@ async fn run_paired<W: Write>(raw_envelope: &str, stdout: &mut W) -> Result<()> 
         writeln!(stdout, "{{}}")?;
         return Ok(());
     };
-    let Some(daemon) = paired_daemon() else {
-        writeln!(stdout, "{{}}")?;
-        return Ok(());
-    };
     let root = PathBuf::from(&envelope.root);
     let uid = crate::runtime::current_effective_uid();
+    groom_dead_pairing_records(&root, uid);
     let state_path =
         harness_pairing::state_file_path(&root, uid, daemon.process_id, daemon.start_token);
     let previous = match harness_pairing::read_state(&state_path) {
@@ -740,8 +813,8 @@ async fn run_paired<W: Write>(raw_envelope: &str, stdout: &mut W) -> Result<()> 
                     false,
                 )
                 .await;
-                let delivered = spooled
-                    && deliver_paired(
+                let delivered = if spooled {
+                    deliver_paired(
                         &socket,
                         &envelope,
                         &daemon,
@@ -750,8 +823,11 @@ async fn run_paired<W: Write>(raw_envelope: &str, stdout: &mut W) -> Result<()> 
                         &observation,
                         false,
                     )
-                    .await;
-                if !delivered {
+                    .await
+                } else {
+                    PairedDelivery::Unavailable
+                };
+                if delivered == PairedDelivery::Unavailable {
                     let _ = harness_pairing::write_spool_payload(
                         &root,
                         uid,
@@ -759,8 +835,8 @@ async fn run_paired<W: Write>(raw_envelope: &str, stdout: &mut W) -> Result<()> 
                         daemon.start_token,
                         &observation,
                     );
+                    spawn_pairing_worker(&envelope, &daemon);
                 }
-                spawn_pairing_worker(&envelope, &daemon);
             }
         }
         PairedSelection::Transient | PairedSelection::NoServer => {
@@ -796,13 +872,13 @@ async fn run_pairing_worker() -> Result<()> {
         worker_daemon().ok_or_else(|| MezError::forbidden("pairing worker daemon unavailable"))?;
     let root = PathBuf::from(&envelope.root);
     let uid = crate::runtime::current_effective_uid();
+    groom_dead_pairing_records(&root, uid);
     let lock_path =
         harness_pairing::worker_lock_path(&root, uid, daemon.process_id, daemon.start_token);
     if let Ok(contents) = std::fs::read_to_string(&lock_path)
-        && let Ok(pid) = contents.trim().parse::<u32>()
-        && pid > 0
+        && let Some((pid, start)) = parse_worker_lock_identity(&contents)
         && pid != std::process::id()
-        && mez_mux::process::process_parent_identity_for_pid(pid).is_some()
+        && process_matches_identity(pid, start)
     {
         return Ok(());
     }
@@ -817,7 +893,9 @@ async fn run_pairing_worker() -> Result<()> {
         };
         drop(lock);
     }
-    let _ = std::fs::write(&lock_path, std::process::id().to_string());
+    let self_start = mez_mux::process::process_parent_identity_for_pid(std::process::id())
+        .map_or(0, |identity| identity.start_token);
+    let _ = std::fs::write(&lock_path, format!("{}:{self_start}", std::process::id()));
     let _lock = WorkerLock(lock_path);
     let state_path =
         harness_pairing::state_file_path(&root, uid, daemon.process_id, daemon.start_token);

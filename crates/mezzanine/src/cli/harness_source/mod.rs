@@ -229,6 +229,7 @@ pub(crate) fn run_internal_process(arguments: &[std::ffi::OsString]) -> Option<u
                 super::harness_event::HeartbeatExchange::Forbidden => {
                     Some(serde_json::json!({"observed":false,"terminal":true}))
                 }
+                super::harness_event::HeartbeatExchange::Rejected => None,
                 super::harness_event::HeartbeatExchange::Observed(response) => {
                     heartbeat.receipt(&response)
                 }

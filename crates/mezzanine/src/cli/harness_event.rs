@@ -210,8 +210,28 @@ pub(super) async fn exchange_result(
     body: &str,
     expected_id: &str,
 ) -> Result<serde_json::Value> {
-    match exchange_result_mode(socket, body, expected_id, false).await? {
+    match exchange_result_mode(socket, body, expected_id, false, false).await? {
         HeartbeatExchange::Observed(value) => Ok(value),
+        HeartbeatExchange::Rejected => Err(MezError::invalid_state("event rejected")),
+        HeartbeatExchange::Forbidden => Err(MezError::invalid_state("event rejected")),
+    }
+}
+
+/// Classified bounded exchange: a strict matching-ID JSON-RPC error envelope is
+/// a deterministic server rejection, while transport/timeout failures remain Err.
+pub(super) enum EventExchangeResult {
+    Observed(serde_json::Value),
+    Rejected,
+}
+
+pub(super) async fn exchange_event_result(
+    socket: &std::path::Path,
+    body: &str,
+    expected_id: &str,
+) -> Result<EventExchangeResult> {
+    match exchange_result_mode(socket, body, expected_id, false, true).await? {
+        HeartbeatExchange::Observed(value) => Ok(EventExchangeResult::Observed(value)),
+        HeartbeatExchange::Rejected => Ok(EventExchangeResult::Rejected),
         HeartbeatExchange::Forbidden => Err(MezError::invalid_state("event rejected")),
     }
 }
@@ -220,6 +240,8 @@ pub(super) async fn exchange_result(
 pub(super) enum HeartbeatExchange {
     /// Ordinary RPC success still requires the caller's exact receipt validation.
     Observed(serde_json::Value),
+    /// Strict matching-ID server error envelope when requested by classified callers.
+    Rejected,
     /// Only a strict matching-ID authenticated forbidden envelope supplies this.
     Forbidden,
 }
@@ -231,7 +253,7 @@ pub(super) async fn exchange_heartbeat_result(
     socket: &std::path::Path,
     body: &str,
 ) -> Result<HeartbeatExchange> {
-    exchange_result_mode(socket, body, "harness-source", true).await
+    exchange_result_mode(socket, body, "harness-source", true, false).await
 }
 
 /// Recognizes only the exact bounded control authorization-error schema.
@@ -261,6 +283,7 @@ async fn exchange_result_mode(
     body: &str,
     expected_id: &str,
     heartbeat: bool,
+    classify_rejected: bool,
 ) -> Result<HeartbeatExchange> {
     tokio::time::timeout(EXCHANGE_DEADLINE, async {
         let mut stream = tokio::net::UnixStream::connect(socket).await?;
@@ -291,6 +314,14 @@ async fn exchange_result_mode(
                     .map_err(|_| MezError::invalid_state("event reply unavailable"))?;
                 if heartbeat && heartbeat_forbidden(&value, expected_id) {
                     return Ok(HeartbeatExchange::Forbidden);
+                }
+                if classify_rejected
+                    && value.get("jsonrpc").and_then(serde_json::Value::as_str) == Some("2.0")
+                    && value.get("id").and_then(serde_json::Value::as_str) == Some(expected_id)
+                    && value.get("result").is_none()
+                    && value.get("error").is_some_and(serde_json::Value::is_object)
+                {
+                    return Ok(HeartbeatExchange::Rejected);
                 }
                 if value.get("jsonrpc").and_then(serde_json::Value::as_str) != Some("2.0")
                     || value.get("id").and_then(serde_json::Value::as_str) != Some(expected_id)
@@ -409,7 +440,7 @@ mod tests {
                         .unwrap();
                 };
                 let (result, ()) = tokio::join!(
-                    exchange_result_mode(&socket, "{}", "harness-source", heartbeat),
+                    exchange_result_mode(&socket, "{}", "harness-source", heartbeat, false),
                     server
                 );
                 assert_eq!(
