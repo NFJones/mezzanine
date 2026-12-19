@@ -1143,6 +1143,12 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
         expected: Box<mez_agent::AgentTurnExecution>,
         reply: oneshot::Sender<bool>,
     },
+    /// Reads the full retained normal-screen history of one presented pane.
+    #[cfg(test)]
+    PaneScreenTextForTests {
+        pane_id: String,
+        reply: oneshot::Sender<String>,
+    },
     /// Captures a bounded root-policy read without doing actor filesystem I/O.
     PrepareBudgetActivityRead {
         turn_id: String,
@@ -2308,6 +2314,8 @@ impl AsyncRuntimeRequest {
             Self::BudgetMcpSchemaProbeForTests { .. } => Family::Provider,
             #[cfg(test)]
             Self::RetainsPaneActionForTests { .. } => Family::Provider,
+            #[cfg(test)]
+            Self::PaneScreenTextForTests { .. } => Family::Terminal,
             #[cfg(test)]
             Self::ProviderPersistenceAuditProbeForTests { .. } => Family::Provider,
             #[cfg(test)]

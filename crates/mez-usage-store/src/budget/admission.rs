@@ -37,7 +37,11 @@ pub struct BudgetAdmissionWaitState {
     pub revisions: BudgetAdmissionRevisions,
     pub limits: Option<BudgetLimits>,
     pub known: UsageTotals,
+    pub coverage: UsageCoverage,
     pub root_outstanding: bool,
+    /// Outstanding admissions/attempts for this root only.
+    pub root_unsettled_attempts: i64,
+    /// Store-global outstanding attempts for capacity pacing.
     pub outstanding_attempts: i64,
 }
 
@@ -178,6 +182,24 @@ fn activity_state(
         [member.root.as_str()],
         |r| r.get(0),
     )?;
+    let unsettled: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM budget_attempts WHERE root=?1 AND terminal=0)",
+        [member.root.as_str()],
+        |r| r.get(0),
+    )?;
+    let coverage = if unsettled {
+        UsageCoverage::default()
+    } else {
+        account.coverage
+    };
+    let root_unsettled_attempts = tx.query_row(
+        "SELECT COUNT(*) FROM (
+             SELECT id FROM budget_attempts WHERE root=?1 AND terminal=0
+             UNION SELECT attempt FROM budget_admissions WHERE root=?1 AND retired_receipt IS NULL
+         )",
+        [member.root.as_str()],
+        |r| r.get(0),
+    )?;
     let state = BudgetAdmissionWaitState {
         revisions: BudgetAdmissionRevisions {
             projection: projection.revision,
@@ -186,7 +208,9 @@ fn activity_state(
         },
         limits,
         known: account.known,
+        coverage,
         root_outstanding,
+        root_unsettled_attempts,
         outstanding_attempts: receipts::outstanding_attempts(tx)?,
     };
     lease.revalidate()?;

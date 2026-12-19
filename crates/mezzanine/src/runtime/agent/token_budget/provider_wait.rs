@@ -86,8 +86,21 @@ pub(super) struct ProviderWait {
 }
 
 impl ProviderWait {
-    /// Includes reacquisition and active delivery: neither settles the result.
-    /// A lost producer witness does not prove positive retirement either.
+    /// Original root attribution, including a retained inference hold and a
+    /// settled original result. The label never grants admission.
+    pub(super) fn original_budget_member(&self) -> Option<&super::BudgetMembership> {
+        match &self.capture {
+            RuntimeBudgetProviderCapture::Inference(capture) => {
+                Some(capture.original_budget_member())
+            }
+            RuntimeBudgetProviderCapture::Settled(capture) => {
+                Some(capture.original_budget_member())
+            }
+        }
+    }
+
+    /// Only a retained settled result is issued draining custody. An unissued
+    /// inference hold is not an issued effect or retained provider result.
     pub(super) fn settled_budget_member(&self) -> Option<&super::BudgetMembership> {
         match &self.capture {
             RuntimeBudgetProviderCapture::Settled(capture) => {
@@ -131,12 +144,25 @@ impl RuntimeSessionService {
             pane,
             &format!(
                 "agent: session token budget draining; original provider result retained; \
-                 root {}; observed known input {}/{}, output {}/{}; Stop remains available",
+                 root {}; observed known input {}/{}, output {}/{}; exhausted input={} output={}; \
+                 coverage input {}, output {}; Stop remains available",
                 member.root.as_str(),
                 observed.known.input,
                 limit_text(limits.input),
                 observed.known.output,
                 limit_text(limits.output),
+                limits.input.exhausted(observed.known.input),
+                limits.output.exhausted(observed.known.output),
+                if observed.coverage.input_complete {
+                    "complete"
+                } else {
+                    "incomplete"
+                },
+                if observed.coverage.output_complete {
+                    "complete"
+                } else {
+                    "incomplete"
+                },
             ),
         )
     }
@@ -258,6 +284,8 @@ impl RuntimeSessionService {
         let should_publish = !wait.draining_notice_published;
         let record = self.budget_wait_turn(agent, turn, generation, capture)?;
         self.retain_budget_completion_crossing(member, crossing);
+        let root = (member.namespace.clone(), member.root.as_str().to_owned());
+        self.sync_budget_root_drain_notice(&root);
         // Already parked: rendering cannot cancel the original result or
         // block its deny-only fence. Another genuine poll may repaint on error.
         if should_publish
@@ -327,18 +355,22 @@ impl RuntimeSessionService {
             RuntimeBudgetProviderCapture::Settled(settled) => settled.crossing(),
             RuntimeBudgetProviderCapture::Inference(_) => None,
         };
-        if let Some((member, observed)) = crossing {
-            self.append_provider_draining_notice(&record.pane_id, member, observed)?;
+        // Local presentation cannot block retention of the original claim or
+        // receipt. A failed status append is retried on the normal observation
+        // path; no admission authority is inferred from the notice.
+        let draining_notice_published = if let Some((member, observed)) = crossing {
+            self.append_provider_draining_notice(&record.pane_id, member, observed)
+                .is_ok()
         } else {
-            self.append_budget_hold_notice(&record.pane_id)?;
-        }
+            let _ = self.append_budget_hold_notice(&record.pane_id);
+            false
+        };
         self.agent.agent_scheduler.wait_running(turn)?;
         // The exact live claim was qualified above. Publish its crossing
         // before the host can pump any sibling into the released capacity.
         if let Some((member, crossing)) = crossing {
             self.retain_budget_completion_crossing(member, crossing);
         }
-        let draining_notice_published = crossing.is_some();
         self.agent.budget_memberships.provider_waits.insert(
             turn.into(),
             ProviderWait {
@@ -350,6 +382,16 @@ impl RuntimeSessionService {
                 pump_failure: None,
             },
         );
+        if let Some(member) = self
+            .agent
+            .budget_memberships
+            .provider_waits
+            .get(turn)
+            .and_then(ProviderWait::original_budget_member)
+            .map(|member| (member.namespace.clone(), member.root.as_str().to_owned()))
+        {
+            self.sync_budget_root_drain_notice(&member);
+        }
         self.park_agent_turn_deadline(turn, now_ms);
         Ok(RuntimeTransition {
             applied: true,
@@ -567,5 +609,6 @@ impl RuntimeSessionService {
 
     pub(crate) fn retire_budget_provider_wait(&mut self, turn: &str) {
         self.agent.budget_memberships.provider_waits.remove(turn);
+        self.refresh_budget_drain_transition_notices();
     }
 }

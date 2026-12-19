@@ -15,7 +15,9 @@ fn budget_wait_capacity_count_cycle_is_not_an_unchanged_refusal() {
         },
         limits: Some(Default::default()),
         known: Default::default(),
+        coverage: mez_agent::token_budget::UsageCoverage::default(),
         root_outstanding: false,
+        root_unsettled_attempts: 0,
         outstanding_attempts: 4095,
     };
     // A observed 4095, another root claimed the last slot before A's

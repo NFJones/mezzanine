@@ -1303,6 +1303,7 @@ impl RuntimeSessionService {
                     .issued
                     .remove(&(action_id.to_string(), attempt.to_string()));
             }
+            self.refresh_budget_drain_transition_notices();
         }
     }
 
@@ -1327,6 +1328,7 @@ impl RuntimeSessionService {
         }
         self.agent.completion_settlements.external.remove(key);
         self.retire_completion_group_after_transfer(&key.0);
+        self.refresh_budget_drain_transition_notices();
         Ok(())
     }
 }

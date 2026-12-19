@@ -66,6 +66,7 @@ impl RuntimeSessionService {
                 entry.child_cleanup = None;
             }
         }
+        self.refresh_budget_drain_transition_notices();
     }
 
     /// Only the supervisor's internal clean JoinSet receipt may supply this
@@ -81,6 +82,7 @@ impl RuntimeSessionService {
                 }
             }
         }
+        self.refresh_budget_drain_transition_notices();
     }
 
     pub(super) fn budget_child_cleanup_pending(&self, root: &RootKey) -> bool {

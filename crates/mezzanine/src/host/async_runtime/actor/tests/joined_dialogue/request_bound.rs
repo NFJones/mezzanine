@@ -618,7 +618,7 @@ async fn request_bound_actor_exhausted_root_settles_original_reply_without_reacq
 async fn qualify_exhausted_request_wait(enroll_before_wait: bool, storeless: bool) {
     use mez_agent::messaging::{Envelope, MessageScope, Recipient};
 
-    let (mut actor, parent, _, mut generations, _) = Box::pin(actor_fixture_with_lifetime(
+    let (mut actor, parent, _, mut generations, primary) = Box::pin(actor_fixture_with_lifetime(
         2,
         Vec::new(),
         mez_agent::SubagentLifetime::Persistent,
@@ -704,6 +704,24 @@ async fn qualify_exhausted_request_wait(enroll_before_wait: bool, storeless: boo
         .await
         .unwrap();
     assert!(actor.service.apply_budget_activity_read(*read));
+    let report = actor
+        .service
+        .runtime_budget_root_report(&root)
+        .expect("exhausted root report");
+    assert_eq!(
+        report.state,
+        if enroll_before_wait {
+            crate::runtime::RuntimeBudgetRootState::BudgetExhaustedDraining
+        } else {
+            crate::runtime::RuntimeBudgetRootState::BudgetExhaustedQuiescent
+        }
+    );
+    assert!(report.exhausted_input);
+    assert_eq!(
+        report.pending_components.contains(&"targeted wait"),
+        enroll_before_wait
+    );
+    assert!(report.limits.is_some());
     let notice = format!(
         "sessiontokenbudgetdraining;root{};originaltargetedwaitsettlementpending",
         root.1
@@ -722,6 +740,26 @@ async fn qualify_exhausted_request_wait(enroll_before_wait: bool, storeless: boo
         usize::from(enroll_before_wait),
         "{screen}"
     );
+    assert_eq!(
+        screen.matches("BudgetExhausted/Draining").count(),
+        usize::from(enroll_before_wait),
+        "{screen}"
+    );
+    assert_eq!(
+        screen.matches("BudgetExhausted/Quiescent").count(),
+        usize::from(!enroll_before_wait),
+        "{screen}"
+    );
+    assert!(
+        report.coverage.input_complete && report.coverage.output_complete,
+        "verified root coverage missing: {:?}",
+        report.coverage
+    );
+    // Manual terminal control remains usable while the root is draining.
+    actor
+        .service
+        .execute_terminal_command(&primary, "list-panes")
+        .unwrap();
     let now = async_runtime_current_unix_millis();
     actor
         .service
@@ -773,6 +811,32 @@ async fn qualify_exhausted_request_wait(enroll_before_wait: bool, storeless: boo
     assert_eq!(
         actor.service.tracked_message_request_usage(),
         ((0, 0, 0), 0)
+    );
+    let report = actor
+        .service
+        .runtime_budget_root_report(&root)
+        .expect("settled exhausted root report");
+    assert_eq!(
+        report.state,
+        crate::runtime::RuntimeBudgetRootState::BudgetExhaustedQuiescent
+    );
+    assert!(report.is_quiescent());
+    assert!(report.pending_components.is_empty());
+    // Repeated settlement sweeps must not duplicate the proved transition.
+    actor.service.refresh_budget_drain_transition_notices();
+    let screen: String = actor
+        .service
+        .pane_screen(&parent.pane_id)
+        .unwrap()
+        .normal_content_lines()
+        .join("\n")
+        .chars()
+        .filter(|ch| !ch.is_whitespace() && *ch != '│')
+        .collect();
+    assert_eq!(
+        screen.matches("BudgetExhausted/Quiescent").count(),
+        1,
+        "{screen}"
     );
     Box::pin(assert_budget_held_reacquisition(&mut actor, &parent)).await;
 }

@@ -1073,6 +1073,15 @@ impl AsyncRuntimeSessionHandle {
         .await
     }
 
+    #[cfg(test)]
+    pub(crate) async fn pane_screen_text_for_tests(&self, pane_id: &str) -> Result<String> {
+        self.request(|reply| AsyncRuntimeRequest::PaneScreenTextForTests {
+            pane_id: pane_id.to_string(),
+            reply,
+        })
+        .await
+    }
+
     /// Park the exact held auxiliary, never its retained late expense owner.
     pub(crate) async fn park_budget_auxiliary_claim(
         &self,

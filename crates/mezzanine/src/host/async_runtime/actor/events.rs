@@ -361,6 +361,7 @@ impl AsyncRuntimeSessionActor {
             crate::host::async_runtime::AsyncRuntimeLatencyPhase::EventBatchApply,
             u64::try_from(batch_started.elapsed().as_millis()).unwrap_or(u64::MAX),
         );
+        self.service.refresh_budget_drain_transition_notices();
         Ok(report)
     }
 

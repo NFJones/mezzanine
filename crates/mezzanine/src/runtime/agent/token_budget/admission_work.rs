@@ -14,6 +14,7 @@ use crate::error::{MezError, Result};
 use crate::storage::token_usage::budget::admission::{
     BudgetAdmissionHold, BudgetAdmissionOutcome, BudgetAdmissionWaitState, BudgetSendPermit,
 };
+use crate::storage::token_usage::budget::membership::BudgetMembership;
 use std::sync::{Arc, Weak};
 use tokio::{sync::Mutex, task::JoinHandle};
 
@@ -108,6 +109,10 @@ impl RuntimeBudgetHeldAttempt {
 
     pub(super) fn root(&self) -> &mez_agent::token_budget::BudgetRootId {
         self.work.root()
+    }
+
+    pub(super) fn original_budget_member(&self) -> &BudgetMembership {
+        self.work.original_budget_member()
     }
 
     pub(super) fn ordinary_subject(&self) -> Option<(&str, &str, u64)> {

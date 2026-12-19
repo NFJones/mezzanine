@@ -18,7 +18,7 @@ mod repository_tests;
 
 use std::path::{Path, PathBuf};
 
-use mez_agent::token_budget::{BudgetOverride, BudgetRootId, UsageTotals};
+use mez_agent::token_budget::{BudgetOverride, BudgetRootId, UsageCoverage, UsageTotals};
 use rusqlite::{Connection, Transaction};
 use serde::{Deserialize, Serialize};
 
@@ -87,6 +87,10 @@ pub(crate) fn initialize_retirement_schema(transaction: &Transaction<'_>) -> Res
 pub struct BudgetAccount {
     pub root: BudgetRootId,
     pub known: UsageTotals,
+    /// Per-dimension completeness of lifetime usage. Missing fields in older
+    /// stored accounts default to incomplete, never to fabricated zero coverage.
+    #[serde(default)]
+    pub coverage: UsageCoverage,
     pub input_override: BudgetOverride,
     pub output_override: BudgetOverride,
     pub accounting_revision: u64,

@@ -81,6 +81,7 @@ impl BudgetStore {
                 let mut root = account(&tx, &member.root)?;
                 if !root.legacy_coverage_gap {
                     root.legacy_coverage_gap = true;
+                    root.coverage = UsageCoverage::default();
                     root.accounting_revision =
                         root.accounting_revision.checked_add(1).ok_or_else(|| {
                             MezError::invalid_state("budget accounting revision overflow")
@@ -95,6 +96,14 @@ impl BudgetStore {
             let original = BudgetAccount {
                 root: member.root.clone(),
                 known: UsageTotals::default(),
+                coverage: if member.legacy_coverage_gap {
+                    UsageCoverage::default()
+                } else {
+                    UsageCoverage {
+                        input_complete: true,
+                        output_complete: true,
+                    }
+                },
                 input_override: BudgetOverride::Inherit,
                 output_override: BudgetOverride::Inherit,
                 accounting_revision: 0,

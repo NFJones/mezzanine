@@ -16,6 +16,7 @@ use std::sync::{Arc, Weak};
 
 mod native_claim;
 mod policy_notice;
+mod root_drain;
 pub(in crate::runtime::agent) use native_claim::RuntimeBudgetConfigEffectPermit;
 pub(in crate::runtime::agent) use native_claim::RuntimeBudgetMetadataEffectPermit;
 pub(in crate::runtime::agent) use native_claim::RuntimeBudgetPaneWorkloadPermit;
@@ -27,6 +28,7 @@ pub(crate) use native_claim::{
 pub(crate) use policy_notice::RuntimeBudgetPolicyNotice;
 #[cfg(test)]
 pub(crate) use policy_notice::RuntimeBudgetPolicyRevision;
+pub(crate) use root_drain::{RuntimeBudgetRootReport, RuntimeBudgetRootState};
 
 pub(in crate::runtime::agent) type RootKey = (String, String);
 
@@ -61,6 +63,9 @@ pub(super) struct RootActivity {
     pending: Option<Weak<()>>,
     observed: Option<BudgetAdmissionWaitState>,
     failure: Option<MezError>,
+    pane: Option<String>,
+    drain_state: Option<root_drain::RuntimeBudgetRootState>,
+    drain_notice_pending: bool,
     accounting_drain_notified: bool,
     transcript_drain_notified: bool,
     sqlite_drain_notified: bool,
@@ -81,6 +86,7 @@ pub(super) struct RootActivity {
 pub(super) struct CompletionCrossing {
     revisions: crate::storage::token_usage::budget::admission::BudgetAdmissionRevisions,
     known: mez_agent::token_budget::UsageTotals,
+    coverage: mez_agent::token_budget::UsageCoverage,
 }
 
 impl CompletionCrossing {
@@ -344,6 +350,10 @@ impl RuntimeSessionService {
                         input: 11,
                         output: 3,
                     },
+                    coverage: mez_agent::token_budget::UsageCoverage {
+                        input_complete: true,
+                        output_complete: true,
+                    },
                 },
             );
         }
@@ -550,6 +560,7 @@ impl RuntimeSessionService {
         let floor = CompletionCrossing {
             revisions: settled.revisions,
             known: settled.known,
+            coverage: settled.coverage,
         };
         if budgets
             .activity
@@ -560,6 +571,8 @@ impl RuntimeSessionService {
             return;
         }
         if let Some(previous) = budgets.completion_crossings.get_mut(&root) {
+            let floor_supersedes_accounting =
+                floor.revisions.accounting >= previous.revisions.accounting;
             previous.revisions.projection = previous
                 .revisions
                 .projection
@@ -574,6 +587,13 @@ impl RuntimeSessionService {
                 .max(floor.revisions.accounting);
             previous.known.input = previous.known.input.max(floor.known.input);
             previous.known.output = previous.known.output.max(floor.known.output);
+            if floor_supersedes_accounting {
+                // Coverage is a property of one accounting revision, not a
+                // permanent AND across receipts. A transient incomplete
+                // observation while another attempt settles must not mask a
+                // later complete terminal observation at a newer revision.
+                previous.coverage = floor.coverage;
+            }
         } else {
             // The current capture has an activated member, so at least one
             // slot belongs to this root after pruning at the membership bound.
@@ -630,6 +650,7 @@ impl RuntimeSessionService {
             return false;
         }
         state.pending = None;
+        state.pane = Some(work.turn.pane_id.clone());
         let crossing = budgets.completion_crossings.get(&root);
         let was_exhausted = crossing.is_some() || state.exhausted();
         let mut policy_advanced = false;
@@ -715,30 +736,37 @@ impl RuntimeSessionService {
         if adopted {
             self.present_budget_effect_drains(&root, &work.turn.pane_id);
         }
+        self.sync_budget_root_drain_notice(&root);
         true
     }
 
     /// Positive component evidence only; missing receipts cannot establish
     /// physical retirement, required bookkeeping, or whole-root quiescence.
     fn present_budget_effect_drains(&mut self, root: &RootKey, pane: &str) {
+        // A live accounting owner still owns issued expense; a stale
+        // observed snapshot alone is not positive settlement evidence.
         let accounting = self
             .agent
-            .budget_memberships
-            .activity
-            .get(root)
-            .and_then(|state| state.observed.as_ref())
-            .is_some_and(|state| state.root_outstanding)
-            // A durable receipt can settle before the original result reaches
-            // actor ingress. Use its frozen transfer owner, not current membership.
+            .provider_accounting_owners
+            .values()
+            .any(|owner| owner.budget_root.as_ref() == Some(root))
             || self
                 .agent
-                .provider_accounting_owners
+                .compaction_accounting_owners
                 .values()
-                .any(|owner| owner.budget_root.as_ref() == Some(root))
-            || self.agent.compaction_accounting_owners.values()
                 .any(|owner| owner.registered_budget_root() == Some(root))
-            || self.agent.remember_accounting_owners.values()
-                .any(|owner| owner.registered_budget_root() == Some(root));
+            || self
+                .agent
+                .remember_accounting_owners
+                .values()
+                .any(|owner| owner.registered_budget_root() == Some(root))
+            || self
+                .agent
+                .budget_memberships
+                .activity
+                .get(root)
+                .and_then(|state| state.observed.as_ref())
+                .is_some_and(|state| state.root_unsettled_attempts > 0);
         let filesystem = self.filesystem_budget_settlement_pending(root);
         let native_shell =
             self.native_budget_settlement_pending(root) || self.native_shell_join_pending(root);
@@ -850,7 +878,7 @@ impl RuntimeSessionService {
     /// Only descriptive actor metadata is reclaimed, and only under pressure.
     /// Membership/preparation custody and durable accounts remain untouched.
     /// Existing qualified settlement owners pin the original slot even after
-    /// membership departure. This is not a complete root drain inventory.
+    /// membership departure; activity metadata is descriptive only.
     fn reclaim_detached_budget_activity(&mut self) {
         self.reclaim_retired_replay_writers();
         let mut roots = self.agent.budget_memberships.retained_activity_roots();
@@ -889,15 +917,21 @@ impl RuntimeSessionService {
                 )
                 .cloned(),
         );
-        // The retained response owns a result even after accounting reached
-        // its terminal receipt and while the same claim is reacquired.
+        roots.extend(
+            self.agent
+                .agent_provider_persistence_generations
+                .values()
+                .filter_map(|owner| self.budget_activity_key_for_turn(&owner.turn.turn_id)),
+        );
+        // Retained inference holds and settled responses both own original
+        // root custody, including after membership departure.
         roots.extend(
             self.agent
                 .budget_memberships
                 .provider_waits
                 .values()
-                .filter_map(super::provider_wait::ProviderWait::settled_budget_member)
-                .map(key),
+                .filter_map(super::provider_wait::ProviderWait::original_budget_member)
+                .map(|member| (member.namespace.clone(), member.root.as_str().to_owned())),
         );
         let budgets = &mut self.agent.budget_memberships;
         budgets.activity.retain(|root, state| {
@@ -949,6 +983,18 @@ impl RuntimeSessionService {
     #[cfg(test)]
     pub(crate) fn native_shell_join_pending_for_tests(&self, root: &RootKey) -> bool {
         self.native_shell_join_pending(root)
+    }
+
+    /// Installs one host-owned join witness through the production capacity and
+    /// tracking checks for root drain regressions.
+    #[cfg(test)]
+    pub(crate) fn track_native_shell_join_for_tests(
+        &mut self,
+        root: &(String, String),
+        join: crate::runtime::RuntimeNativeShellJoinWitness,
+    ) {
+        assert!(self.can_track_native_shell_join(root));
+        self.track_native_shell_join(root, join);
     }
 
     /// Descriptive ownership only. A later enrollment or replacement cannot

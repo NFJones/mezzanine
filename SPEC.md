@@ -17088,6 +17088,26 @@ original writer-qualified claim. While that receipt still owns settlement, an
 exhausted root MAY report a deduplicated local draining notice without implying
 transport retirement, durable archive acknowledgment, or whole-root quiescence.
 
+The runtime MUST project one bounded local root budget report from the current
+observed policy/accounting observation and the canonical issued-work inventory:
+retained provider results and persistence owners, targeted request waits, joined
+task results, child cleanup, required transcript/archive writes, provider
+accounting, SQLite actions, filesystem work, native-shell receipts/joins, and
+external actions. The report MAY include root identity, known input/output usage,
+effective per-dimension limits, exhausted dimensions, per-dimension usage
+coverage, accounting revisions and outstanding attempts. It MUST NOT include
+peer payloads, private paths, credentials or a model explanation.
+
+Only a qualified observation with available policy may report
+`BudgetExhausted/Draining` or `BudgetExhausted/Quiescent`. Pending reads, read
+failures, unavailable policy and unresolved operational holds are distinct
+operational holds, never fabricated usage or quiescence. An exhausted root MUST
+remain `BudgetExhausted/Draining` while any canonical inventory component still
+owns settlement; `BudgetExhausted/Quiescent` MAY be reported only after that
+inventory is positively empty. Local transition notices MUST be deduplicated by
+proved phase transition and MUST NOT grant admission, cancel issued work,
+replay effects or substitute for original completion/retirement witnesses.
+
 Deliveries cloned from one captured provider-persistence phase MUST share a
 permanent single-use issuance identity. Only one delivery MAY execute its
 captured reads or writes. Duplicate deliveries MUST emit neither settlement nor

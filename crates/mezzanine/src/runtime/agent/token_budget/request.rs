@@ -295,6 +295,10 @@ impl RuntimeBudgetAttemptWork {
         &self.0.owner.member.root
     }
 
+    pub(super) fn original_budget_member(&self) -> &BudgetMembership {
+        &self.0.owner.member
+    }
+
     /// Original actor identity, not the router's derived physical wire turn.
     /// Only the code-owned Routing purpose can strip this exact final suffix.
     pub(crate) fn ordinary_subject(&self) -> Option<(&str, &str, u64)> {

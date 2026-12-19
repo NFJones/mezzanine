@@ -126,6 +126,7 @@ impl RuntimeSessionService {
         // existing ordinary group intent; a suffix failure stays latched in its
         // original group and cannot undo this handoff or replay the native work.
         self.recover_filesystem_transfer_suffix(&key.0);
+        self.refresh_budget_drain_transition_notices();
         Ok(Some(accepted))
     }
     /// Resumes only retained ordinary intent after own historical handoff.

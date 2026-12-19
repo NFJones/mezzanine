@@ -145,24 +145,16 @@ async fn native_filesystem_budget_drain_keeps_original_archive_obligation() {
         input: mez_agent::token_budget::TokenLimit::Unlimited,
         output: mez_agent::token_budget::TokenLimit::Limited(0),
     };
-    let notice_count = || async {
-        let view = actor
-            .handle
-            .render_client_view(
-                mez_mux::presentation::ClientViewRole::Primary,
-                mez_mux::layout::Size::new(160, 60).unwrap(),
-                crate::host::terminal::TerminalClientLoopConfig::default(),
-            )
-            .await
-            .unwrap()
-            .unwrap()
-            .lines;
-        // Required transcript settlement can also be draining. Only the
-        // filesystem component is expected to track this producer's lifetime.
-        view.iter()
+    let notice_text = || async {
+        let text = actor.handle.pane_screen_text_for_tests("%1").await.unwrap();
+        text.lines()
             .map(|line| line.trim().trim_start_matches('│').trim())
             .collect::<Vec<_>>()
             .join(" ")
+    };
+    let notice_count = || async {
+        notice_text()
+            .await
             .matches("; original filesystem settlement pending")
             .count()
     };
@@ -243,7 +235,8 @@ async fn native_filesystem_budget_drain_keeps_original_archive_obligation() {
             assert_eq!(
                 notice_count().await,
                 2,
-                "joined result still needs its archive"
+                "joined result still needs its archive: {}",
+                notice_text().await
             );
             assert!(producer.transfer_acknowledgement().unwrap().is_none());
 
@@ -266,6 +259,11 @@ async fn native_filesystem_budget_drain_keeps_original_archive_obligation() {
                 .unwrap()
                 .unwrap();
             assert!(repeated.acknowledges(&producer));
+            assert!(
+                notice_text().await.contains("BudgetExhausted/Quiescent"),
+                "transferred receipt must publish quiescence: {}",
+                notice_text().await
+            );
             policy(&store, BudgetLimits::default()).await;
             refresh().await;
             policy(&store, zero_output).await;

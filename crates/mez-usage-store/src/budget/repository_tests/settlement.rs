@@ -189,3 +189,61 @@ fn budget_settlement_refuses_changed_indexed_attempt_provenance() {
         "current settlement observation accepted changed attempt provenance"
     );
 }
+
+#[test]
+fn budget_coverage_tracks_unsettled_and_unknown_terminal_dimensions() {
+    use mez_agent::token_budget::UsageCoverage;
+
+    let f = Fixture::new();
+    let member = f.member("coverage-root", None);
+    f.active(&member);
+    assert_eq!(
+        f.store.budget_account(&member.root).unwrap().coverage,
+        UsageCoverage {
+            input_complete: true,
+            output_complete: true,
+        }
+    );
+    let original = attempt(&member, "coverage-original");
+    f.store.register_budget_attempt(&original).unwrap();
+    let partial = receipt(&original, "coverage-partial", Some(4), None, false);
+    f.store.commit_budget_receipt(&partial).unwrap();
+    assert_eq!(
+        f.store
+            .budget_receipt_settlement(&partial)
+            .unwrap()
+            .unwrap()
+            .coverage,
+        UsageCoverage::default(),
+        "unsettled attempt must not claim complete usage"
+    );
+    let terminal = receipt(&original, "coverage-terminal", Some(7), None, true);
+    f.store.commit_budget_receipt(&terminal).unwrap();
+    assert_eq!(
+        f.store
+            .budget_receipt_settlement(&terminal)
+            .unwrap()
+            .unwrap()
+            .coverage,
+        UsageCoverage {
+            input_complete: true,
+            output_complete: false,
+        }
+    );
+    let later = attempt(&member, "coverage-later");
+    f.store.register_budget_attempt(&later).unwrap();
+    let complete = receipt(&later, "coverage-complete", Some(2), Some(1), true);
+    f.store.commit_budget_receipt(&complete).unwrap();
+    assert_eq!(
+        f.store
+            .budget_receipt_settlement(&complete)
+            .unwrap()
+            .unwrap()
+            .coverage,
+        UsageCoverage {
+            input_complete: true,
+            output_complete: false,
+        },
+        "a later complete attempt cannot repair unknown historical output"
+    );
+}

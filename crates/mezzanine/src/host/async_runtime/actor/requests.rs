@@ -3936,6 +3936,16 @@ impl AsyncRuntimeSessionActor {
                 false
             }
             #[cfg(test)]
+            AsyncRuntimeRequest::PaneScreenTextForTests { pane_id, reply } => {
+                let text = self
+                    .service
+                    .pane_screen(&pane_id)
+                    .map(|screen| screen.normal_content_lines().join("\n"))
+                    .unwrap_or_default();
+                let _ = reply.send(text);
+                false
+            }
+            #[cfg(test)]
             AsyncRuntimeRequest::BudgetTitleClaimIsQuiescent {
                 conversation,
                 reply,

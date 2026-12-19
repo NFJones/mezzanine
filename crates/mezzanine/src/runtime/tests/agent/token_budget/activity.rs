@@ -614,6 +614,260 @@ async fn runtime_budget_activity_pressure_refuses_live_queries_then_recovers() {
     scene.service.stop_agent_turn_for_pane("%1").unwrap();
 }
 
+#[tokio::test]
+async fn runtime_budget_root_report_waits_for_native_worker_join_before_quiescence() {
+    let mut scene = Scene::new();
+    let turn = scene.start();
+    prepare(&mut scene, &turn).await;
+    policy(&scene, BudgetLimits::default()).await;
+    observe(&mut scene, &turn).await;
+    let member = scene
+        .store
+        .budget_membership(&turn.conversation_id)
+        .unwrap()
+        .unwrap()
+        .0;
+    let root = (member.namespace.clone(), member.root.as_str().to_owned());
+    let join = crate::runtime::RuntimeNativeShellJoinWitness::default();
+    assert!(join.register_host());
+    assert!(join.claim_handle());
+    scene
+        .service
+        .track_native_shell_join_for_tests(&root, join.clone());
+    policy(
+        &scene,
+        BudgetLimits {
+            input: TokenLimit::Limited(0),
+            output: TokenLimit::Unlimited,
+        },
+    )
+    .await;
+    observe(&mut scene, &turn).await;
+    let report = scene
+        .service
+        .runtime_budget_root_report(&root)
+        .expect("active exhausted root report");
+    assert_eq!(
+        report.state,
+        crate::runtime::RuntimeBudgetRootState::BudgetExhaustedDraining
+    );
+    assert!(report.pending_components.contains(&"native shell"));
+    assert!(report.exhausted_input && !report.exhausted_output);
+    assert!(report.limits.is_some());
+    assert!(report.coverage.input_complete && report.coverage.output_complete);
+    let screen = |service: &RuntimeSessionService| -> String {
+        service
+            .pane_screen(&turn.pane_id)
+            .unwrap()
+            .normal_content_lines()
+            .join("\n")
+            .chars()
+            .filter(|ch| !ch.is_whitespace() && *ch != '│')
+            .collect()
+    };
+    let text = screen(&scene.service);
+    assert_eq!(
+        text.matches("BudgetExhausted/Draining").count(),
+        1,
+        "{text}"
+    );
+    scene.service.refresh_budget_drain_transition_notices();
+    assert_eq!(
+        screen(&scene.service)
+            .matches("BudgetExhausted/Draining")
+            .count(),
+        1
+    );
+    scene
+        .service
+        .inject_budget_activity_fault(turn.turn_id.clone(), false);
+    assert!(matches!(
+        scene.service.prepare_budget_activity_claim(&turn.turn_id),
+        crate::runtime::RuntimeBudgetActivityPreparation::Refused
+    ));
+    scene.service.refresh_budget_drain_transition_notices();
+    assert_eq!(
+        scene
+            .service
+            .runtime_budget_root_report(&root)
+            .unwrap()
+            .state,
+        crate::runtime::RuntimeBudgetRootState::OperationalHold
+    );
+    observe(&mut scene, &turn).await;
+    let text = screen(&scene.service);
+    assert_eq!(
+        text.matches("BudgetExhausted/Draining").count(),
+        1,
+        "transient operational hold duplicated the drain transition: {text}"
+    );
+    // The worker join witness is the last issued obligation: until the host
+    // observes retirement, quiescence must remain false.
+    assert!(
+        !scene
+            .service
+            .runtime_budget_root_report(&root)
+            .unwrap()
+            .is_quiescent()
+    );
+    join.observe_joined(true);
+    scene.service.refresh_budget_drain_transition_notices();
+    let report = scene
+        .service
+        .runtime_budget_root_report(&root)
+        .expect("settled exhausted root report");
+    assert_eq!(
+        report.state,
+        crate::runtime::RuntimeBudgetRootState::BudgetExhaustedQuiescent
+    );
+    assert!(report.is_quiescent());
+    assert!(report.pending_components.is_empty());
+    let text = screen(&scene.service);
+    assert_eq!(
+        text.matches("BudgetExhausted/Quiescent").count(),
+        1,
+        "{text}"
+    );
+    assert_eq!(
+        text.matches("BudgetExhausted/Draining").count(),
+        1,
+        "{text}"
+    );
+    scene.service.refresh_budget_drain_transition_notices();
+    assert_eq!(
+        screen(&scene.service)
+            .matches("BudgetExhausted/Quiescent")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn runtime_budget_root_report_capture_failure_is_an_operational_hold() {
+    let mut scene = Scene::new();
+    let turn = scene.start();
+    prepare(&mut scene, &turn).await;
+    policy(
+        &scene,
+        BudgetLimits {
+            input: TokenLimit::Limited(0),
+            output: TokenLimit::Unlimited,
+        },
+    )
+    .await;
+    observe(&mut scene, &turn).await;
+    let member = scene
+        .store
+        .budget_membership(&turn.conversation_id)
+        .unwrap()
+        .unwrap()
+        .0;
+    let root = (member.namespace.clone(), member.root.as_str().to_owned());
+    assert!(
+        scene
+            .service
+            .runtime_budget_root_report(&root)
+            .unwrap()
+            .is_quiescent()
+    );
+    scene
+        .service
+        .inject_budget_activity_fault(turn.turn_id.clone(), false);
+    assert!(matches!(
+        scene.service.prepare_budget_activity_claim(&turn.turn_id),
+        crate::runtime::RuntimeBudgetActivityPreparation::Refused
+    ));
+    let report = scene.service.runtime_budget_root_report(&root).unwrap();
+    assert_eq!(
+        report.state,
+        crate::runtime::RuntimeBudgetRootState::OperationalHold
+    );
+    assert!(!report.is_quiescent());
+    scene.service.stop_agent_turn_for_pane("%1").unwrap();
+}
+
+#[tokio::test]
+async fn runtime_budget_root_report_keeps_newer_incomplete_crossing_coverage() {
+    let mut scene = Scene::new();
+    let turn = scene.start();
+    prepare(&mut scene, &turn).await;
+    policy(
+        &scene,
+        BudgetLimits {
+            input: TokenLimit::Limited(0),
+            output: TokenLimit::Unlimited,
+        },
+    )
+    .await;
+    observe(&mut scene, &turn).await;
+    let (member, _) = scene
+        .store
+        .budget_membership(&turn.conversation_id)
+        .unwrap()
+        .unwrap();
+    let mut crossing = fixture_crossing(&member);
+    crossing.coverage.output_complete = false;
+    scene
+        .service
+        .project_budget_completion_crossing_for_tests(&member, &crossing);
+    let root = (member.namespace.clone(), member.root.as_str().to_owned());
+    let report = scene.service.runtime_budget_root_report(&root).unwrap();
+    assert!(report.coverage.input_complete);
+    assert!(!report.coverage.output_complete);
+    assert_eq!(report.known.input, 11);
+    assert_eq!(report.known.output, 3);
+    let mut complete = fixture_crossing(&member);
+    complete.revisions.accounting = 3;
+    scene
+        .service
+        .project_budget_completion_crossing_for_tests(&member, &complete);
+    let report = scene.service.runtime_budget_root_report(&root).unwrap();
+    assert!(report.coverage.input_complete && report.coverage.output_complete);
+    scene.service.stop_agent_turn_for_pane("%1").unwrap();
+}
+
+#[tokio::test]
+async fn runtime_budget_root_report_counts_durable_unsettled_attempts() {
+    use crate::storage::token_usage::budget::receipts::{BudgetAttempt, BudgetAttemptPurpose};
+    let mut scene = Scene::new();
+    let turn = scene.start();
+    prepare(&mut scene, &turn).await;
+    let (member, _) = scene
+        .store
+        .budget_membership(&turn.conversation_id)
+        .unwrap()
+        .unwrap();
+    let attempt = BudgetAttempt {
+        namespace: member.namespace.clone(),
+        id: mez_agent::token_budget::BudgetAttemptId::new("root-outstanding-attempt").unwrap(),
+        root: member.root.clone(),
+        conversation: turn.conversation_id.clone(),
+        model: mez_agent::ModelTokenUsageKey::new("fake", "offline"),
+        purpose: BudgetAttemptPurpose::Execution,
+        reporting_origin: None,
+    };
+    scene.store.register_budget_attempt(&attempt).unwrap();
+    policy(
+        &scene,
+        BudgetLimits {
+            input: TokenLimit::Limited(0),
+            output: TokenLimit::Unlimited,
+        },
+    )
+    .await;
+    observe(&mut scene, &turn).await;
+    let root = (member.namespace.clone(), member.root.as_str().to_owned());
+    let report = scene.service.runtime_budget_root_report(&root).unwrap();
+    assert_eq!(
+        report.state,
+        crate::runtime::RuntimeBudgetRootState::BudgetExhaustedDraining
+    );
+    assert!(report.root_outstanding);
+    assert_eq!(report.outstanding_attempts, 1);
+    assert!(report.pending_components.contains(&"provider accounting"));
+    scene.service.stop_agent_turn_for_pane("%1").unwrap();
+}
+
 /// Synthetic receipt evidence exercises projection only. The connected child
 /// tests establish that the actor qualifies actual receipts before projecting.
 #[tokio::test]
@@ -724,6 +978,10 @@ fn fixture_crossing(
             reporting: None,
         },
         known,
+        coverage: mez_agent::token_budget::UsageCoverage {
+            input_complete: true,
+            output_complete: true,
+        },
         revisions: BudgetAdmissionRevisions {
             projection: 1,
             root_policy: 1,

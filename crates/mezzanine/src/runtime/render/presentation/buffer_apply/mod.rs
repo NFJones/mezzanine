@@ -1467,6 +1467,80 @@ impl RuntimeSessionService {
         )
     }
 
+    /// Appends local ephemeral status rows without creating a persisted
+    /// presentation occurrence or queuing transcript/write side effects.
+    pub(crate) fn append_ephemeral_agent_status_text_to_terminal_buffer(
+        &mut self,
+        pane_id: &str,
+        text: &str,
+    ) -> Result<()> {
+        let lines = text
+            .trim_end_matches(['\r', '\n'])
+            .lines()
+            .map(sanitized_agent_terminal_line)
+            .filter(|line| !line.trim().is_empty())
+            .collect::<Vec<_>>();
+        if lines.is_empty() {
+            return Ok(());
+        }
+        let content_width = self.agent_terminal_markdown_frame_width(pane_id)?;
+        let mut wrapped_styled_lines = Vec::new();
+        let mut wrapped_copy_lines = Vec::new();
+        for line in &lines {
+            let wrapped = wrap_rich_text_line_to_width_with_source_ranges_hard(
+                RichTextLine {
+                    display: line.clone(),
+                    style_spans: Vec::new(),
+                    copy_text: None,
+                    kind: RichTextLineKind::Normal,
+                },
+                content_width,
+            );
+            wrapped_copy_lines.extend((0..wrapped.len()).map(|index| {
+                if index == 0 {
+                    line.clone()
+                } else {
+                    AGENT_COPY_SKIP_LINE.to_string()
+                }
+            }));
+            wrapped_styled_lines.extend(
+                wrapped
+                    .into_iter()
+                    .map(|line| (AgentTerminalPresentationStyle::Status, line.line.display)),
+            );
+        }
+        let ui_theme = self.presentation.settings.ui_theme.clone();
+        let (conversation_id, mut screen, presentation) =
+            self.agent_shell_preview_write_base(pane_id)?;
+        let bytes = {
+            let mut bytes = String::new();
+            let cursor = screen.cursor_state();
+            let current_line_has_content = screen
+                .visible_lines()
+                .get(cursor.row)
+                .is_some_and(|line| !line.trim().is_empty());
+            if cursor.column == 0 && !current_line_has_content {
+                bytes.push('\r');
+            } else {
+                bytes.push_str("\r\n");
+            }
+            for (style, line) in &wrapped_styled_lines {
+                append_styled_agent_terminal_line(&mut bytes, *style, line, &ui_theme);
+                bytes.push_str("\x1b[0m\r\n");
+            }
+            Self::feed_presentation_ranges(
+                &mut screen,
+                bytes.as_bytes(),
+                &[],
+                "appending ephemeral agent status lines",
+            )?;
+            screen.set_recent_normal_copy_texts(&wrapped_copy_lines, AGENT_COPY_SKIP_LINE);
+            bytes
+        };
+        let _ = bytes;
+        self.install_agent_shell_preview_write(pane_id, &conversation_id, screen, presentation)
+    }
+
     /// Appends one bounded sandbox-mapping warning to the retained agent log.
     ///
     /// Warning identities are deduplicated for the lifetime of the active pane

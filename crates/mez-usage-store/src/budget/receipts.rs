@@ -69,6 +69,7 @@ pub struct BudgetReceiptOutcome {
 pub struct BudgetReceiptSettlement {
     pub receipt: BudgetReceiptOutcome,
     pub known: UsageTotals,
+    pub coverage: UsageCoverage,
     pub revisions: super::admission::BudgetAdmissionRevisions,
     pub limits: Option<mez_agent::token_budget::BudgetLimits>,
 }
@@ -208,9 +209,19 @@ impl BudgetStore {
                     input: account.input_override.resolve(defaults.input),
                     output: account.output_override.resolve(defaults.output),
                 });
+        let unsettled: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM budget_attempts WHERE root=?1 AND terminal=0)",
+            [receipt.attempt.root.as_str()],
+            |r| r.get(0),
+        )?;
         Ok(Some(BudgetReceiptSettlement {
             receipt: original,
             known: account.known,
+            coverage: if unsettled {
+                UsageCoverage::default()
+            } else {
+                account.coverage
+            },
             revisions: super::admission::BudgetAdmissionRevisions {
                 projection: projection.revision,
                 root_policy: account.policy_revision,
@@ -328,6 +339,14 @@ impl BudgetStore {
             previous.reporting_baseline,
         )?;
         account.known = totals;
+        if receipt.snapshot.terminal {
+            if receipt.snapshot.input.is_none() {
+                account.coverage.input_complete = false;
+            }
+            if receipt.snapshot.output.is_none() {
+                account.coverage.output_complete = false;
+            }
+        }
         account.accounting_revision = account
             .accounting_revision
             .checked_add(1)

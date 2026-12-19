@@ -425,6 +425,17 @@ session budgets. The provider waiting, accounting and retirement paths above mus
 still be assembled with root-wide activity inhibition and persistent policy/UI
 controls and their connected acceptance; the ports alone are not a spending cap.
 
+When activated, the runtime's local root-budget report distinguishes an available
+policy with usable known allowance (`Open`), numeric exhaustion with issued
+settlement still owned (`BudgetExhausted/Draining`), and an exhausted root whose
+canonical issued-work inventory is positively empty
+(`BudgetExhausted/Quiescent`). Pending reads, read failures and unavailable
+policy remain operational holds. The report includes bounded known input/output
+usage, effective limits, exhausted dimensions, per-dimension usage coverage,
+accounting revisions and outstanding attempts. Local transition notices are
+deduplicated by proved phase transition and never grant admission, cancel issued
+work, replay effects or replace original completion/retirement witnesses.
+
 ## Maintain the catalog
 
 Configured model records under `providers.<name>.models` hold reusable IDs,

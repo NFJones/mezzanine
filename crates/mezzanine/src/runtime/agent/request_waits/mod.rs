@@ -1210,6 +1210,7 @@ impl RuntimeSessionService {
     /// accepted request receipts or allowing a later task to inherit its edge.
     pub(super) fn retire_request_wait_edge(&mut self, turn: &str) {
         self.agent.request_waits.edges.remove(turn);
+        self.refresh_budget_drain_transition_notices();
     }
 
     /// Selected edges own context and wake settlement, not new execution.

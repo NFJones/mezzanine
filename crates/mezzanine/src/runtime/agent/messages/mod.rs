@@ -271,6 +271,7 @@ impl RuntimeSessionService {
             return Ok(committed);
         }
         self.retire_memory_peer_handoffs()?;
+        self.refresh_budget_drain_transition_notices();
         Ok(committed)
     }
 
