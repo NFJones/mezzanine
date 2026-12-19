@@ -1819,6 +1819,7 @@ mod tests {
             generation: 3,
             state: SessionSupervisorState::Running,
             runtime_state: Some(RuntimeLifecycleState::Detached),
+            explicitly_killed: false,
             power_inhibition: Some(crate::runtime::RuntimePowerInhibitionStatus {
                 configured_policy: ActiveTurnSleepInhibition::SystemAndDisplay,
                 snapshot: crate::host::power_inhibition::PowerInhibitionSnapshot {
@@ -1870,6 +1871,7 @@ mod tests {
             generation: 4,
             state: SessionSupervisorState::Failed,
             runtime_state: None,
+            explicitly_killed: false,
             power_inhibition: None,
             failure: Some("secret raw diagnostic".to_string()),
         };

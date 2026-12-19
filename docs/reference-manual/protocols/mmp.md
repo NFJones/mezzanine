@@ -1392,6 +1392,9 @@ and reopen the original store on restart. A failed discovery write leaves an
 existing checkpoint available for retry. These checkpoints are not portable
 layouts. Neither importing a snapshot nor starting a new session enables this
 mode, and restoring message state does not resume a task or provider call.
+An explicit primary `session/kill` terminalizes the local assignment even when
+it has a committed checkpoint, so explicit or default resolution cannot restore
+the killed identity. Forced host shutdown and runtime loss remain recoverable.
 Private refreshes use a fresh capture ID, so an interrupted attempt cannot
 block a later refresh or supply its contents. Once issued, a refresh continues
 through the assignment update even if its caller disconnects. Recovery uses the

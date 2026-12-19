@@ -1970,7 +1970,15 @@ fn reconcile_runtime_completion(
         return Ok(());
     }
     let now = follow_up_instant_unix_seconds(assignment.updated_at_unix_seconds);
-    if assignment.checkpoint.is_some() {
+    if completion.explicitly_killed {
+        local_assignments.mark_failed(
+            &assignment.session_id,
+            assignment.boot_generation,
+            assignment.assignment_generation,
+            now,
+            format!("local runtime was explicitly killed: {diagnostic}"),
+        )?;
+    } else if assignment.checkpoint.is_some() {
         local_assignments.mark_recoverable_after_runtime_exit(
             &assignment.session_id,
             assignment.boot_generation,
@@ -2932,6 +2940,88 @@ pub(super) mod tests {
         assert_eq!(recovered_state.next_sequence, first_state.next_sequence + 1);
 
         restarted
+            .shutdown_all(true, Duration::from_secs(2))
+            .await
+            .unwrap();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// An explicit session kill is terminal for its local assignment. The
+    /// committed checkpoint must not make the killed identity recoverable or
+    /// eligible for default resolve-or-create reuse.
+    #[tokio::test(flavor = "current_thread")]
+    async fn explicit_kill_terminalizes_hosted_local_assignment() {
+        use crate::control::{ControlConnectionState, decode_control_frame, encode_control_body};
+        let root = test_root("killed-assignment");
+        let config = test_config(&root);
+        let router = offline_custody_router(config);
+        let created = router
+            .create_local(Some("kill-local".into()), Size::new(80, 24).unwrap())
+            .await
+            .unwrap();
+        let id = created.session_id.clone();
+        let assignment = router.local_assignments.get(&id).unwrap().unwrap();
+        assert_eq!(assignment.state, LocalSessionAssignmentState::Active);
+        assert!(assignment.checkpoint.is_some());
+        let runtime = router.supervisor.lookup(&id).unwrap();
+        let mut connection = ControlConnectionState::new(true, true);
+        let initialize = encode_control_body(
+            r#"{"jsonrpc":"2.0","id":"init","method":"control/initialize","params":{"requested_role":"primary","requested_version":2,"client_name":"kill-test","client":{"name":"kill-test","interactive":true,"terminal":{"columns":80,"rows":24,"term":"xterm-256color"}}}}"#,
+        );
+        let initialized = runtime
+            .actor()
+            .handle_control_input_for_connection(initialize, 4096, connection)
+            .await
+            .unwrap();
+        connection = initialized.connection;
+        let (body, _) = decode_control_frame(&initialized.output, 4096).unwrap();
+        let initialized_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(initialized_json["result"]["granted_role"], "primary");
+        let kill = encode_control_body(
+            r#"{"jsonrpc":"2.0","id":"kill","method":"session/kill","params":{"force":true,"idempotency_key":"explicit-kill-once"}}"#,
+        );
+        let killed = runtime
+            .actor()
+            .handle_control_input_for_connection(kill, 4096, connection)
+            .await
+            .unwrap();
+        let (body, _) = decode_control_frame(&killed.output, 4096).unwrap();
+        let killed_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(killed_json["result"]["killed"], true);
+        drop(killed);
+        let terminal = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let current = router.local_assignments.get(&id).unwrap().unwrap();
+                if current.state != LocalSessionAssignmentState::Active {
+                    break current;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(terminal.state, LocalSessionAssignmentState::Failed);
+        assert!(
+            terminal
+                .failure
+                .as_deref()
+                .is_some_and(|failure| failure.contains("explicitly killed")),
+            "{:?}",
+            terminal.failure
+        );
+        assert!(
+            router
+                .list_recoverable_local_assignments()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(router.resolve_local(Some(&id), "primary").await.is_err());
+        let fresh = router
+            .resolve_or_create_local(Size::new(80, 24).unwrap())
+            .await
+            .unwrap();
+        assert_ne!(fresh.session_id, id);
+        router
             .shutdown_all(true, Duration::from_secs(2))
             .await
             .unwrap();

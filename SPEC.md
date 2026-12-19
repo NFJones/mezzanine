@@ -18631,6 +18631,10 @@ all-producer acceptance, native dedup/restore, supervisory abort retention and f
 quota/control integration remain required before enabling durable product mode.
 
 Hosted-local discovery MUST follow activation of the exact assignment generation.
+An explicit primary `session/kill` MUST terminalize its active local assignment
+even when a committed checkpoint exists; neither explicit resolution nor default
+resolve-or-create may restore that killed identity. Forced host shutdown and
+runtime loss retain their existing recoverable-checkpoint behavior.
 In offline original-store qualification, the first activation MUST reference a
 committed private checkpoint. Recovery MUST validate the original session and
 store before serving. An unavailable original MUST NOT become an empty session.

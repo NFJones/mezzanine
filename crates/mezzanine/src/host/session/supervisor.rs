@@ -63,6 +63,8 @@ pub(crate) struct SessionSupervisorSnapshot {
     pub(crate) state: SessionSupervisorState,
     /// Actor lifecycle when a live handle is available.
     pub(crate) runtime_state: Option<RuntimeLifecycleState>,
+    /// Whether the attached primary explicitly killed this runtime.
+    pub(crate) explicitly_killed: bool,
     /// Actor-owned power status while a live runtime handle is available.
     pub(crate) power_inhibition: Option<RuntimePowerInhibitionStatus>,
     /// Private operator failure diagnostic; public/model status projections
@@ -253,6 +255,7 @@ impl Drop for NativeRuntimeCompletionGuard {
                     generation,
                     SessionSupervisorState::Failed,
                     None,
+                    false,
                     Some("session runtime task was cancelled before completion".to_string()),
                 );
             };
@@ -721,27 +724,41 @@ impl SessionSupervisor {
                 let _ = arrived.send(());
                 let _ = release.await;
             }
-            let (state, runtime_state, failure) = match completion {
+            let (state, runtime_state, failure, explicitly_killed) = match completion {
                 Ok(completion) => {
                     let runtime_state = completion.service.lifecycle_state();
+                    let explicitly_killed = completion.service.explicitly_killed();
                     if runtime_state == RuntimeLifecycleState::Failed {
                         (
                             SessionSupervisorState::Failed,
                             Some(runtime_state),
                             Some("session runtime entered failed state".to_string()),
+                            explicitly_killed,
                         )
                     } else {
-                        (SessionSupervisorState::Stopped, Some(runtime_state), None)
+                        (
+                            SessionSupervisorState::Stopped,
+                            Some(runtime_state),
+                            None,
+                            explicitly_killed,
+                        )
                     }
                 }
                 Err(error) => (
                     SessionSupervisorState::Failed,
                     None,
                     Some(error.to_string()),
+                    false,
                 ),
             };
-            let _ =
-                inner.finish_runtime(&task_session_id, generation, state, runtime_state, failure);
+            let _ = inner.finish_runtime(
+                &task_session_id,
+                generation,
+                state,
+                runtime_state,
+                explicitly_killed,
+                failure,
+            );
             completion_guard.disarm();
         });
 
@@ -953,6 +970,7 @@ impl SessionSupervisor {
                 generation,
                 SessionSupervisorState::Failed,
                 None,
+                false,
                 Some(failure),
             )
         } else {
@@ -1042,6 +1060,7 @@ impl SessionSupervisor {
                 generation: 0,
                 state: SessionSupervisorState::Failed,
                 runtime_state: Some(RuntimeLifecycleState::Failed),
+                explicitly_killed: false,
                 power_inhibition: None,
                 failure: Some(
                     "PRIVATE_NATIVE_HOST_TERMINAL_CANARY /private/host-terminal".to_string(),
@@ -1618,6 +1637,7 @@ impl SessionSupervisor {
                 generation,
                 SessionSupervisorState::Failed,
                 None,
+                false,
                 Some(failure),
             )?;
         }
@@ -1688,6 +1708,7 @@ impl SessionSupervisor {
                 generation,
                 state,
                 runtime_state,
+                explicitly_killed: false,
                 power_inhibition,
                 failure,
             });
@@ -1812,6 +1833,7 @@ impl SessionSupervisorInner {
                 generation,
                 state: SessionSupervisorState::Failed,
                 runtime_state: None,
+                explicitly_killed: false,
                 power_inhibition: None,
                 failure: Some(failure),
             })?;
@@ -1826,6 +1848,7 @@ impl SessionSupervisorInner {
         generation: u64,
         state: SessionSupervisorState,
         runtime_state: Option<RuntimeLifecycleState>,
+        explicitly_killed: bool,
         failure: Option<String>,
     ) -> Result<()> {
         if self.retain_native_pending(
@@ -1855,6 +1878,7 @@ impl SessionSupervisorInner {
             generation,
             state,
             runtime_state,
+            explicitly_killed,
             power_inhibition: None,
             failure,
         };
@@ -1979,6 +2003,7 @@ mod tests {
             generation: 7,
             state: SessionSupervisorState::Failed,
             runtime_state: Some(RuntimeLifecycleState::Failed),
+            explicitly_killed: false,
             power_inhibition: None,
             failure: Some("terminal failure".to_string()),
         };
@@ -2827,6 +2852,7 @@ mod tests {
                 current.generation.saturating_sub(1),
                 SessionSupervisorState::Failed,
                 Some(RuntimeLifecycleState::Failed),
+                false,
                 Some("stale callback".to_string()),
             )
             .unwrap();

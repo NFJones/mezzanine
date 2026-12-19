@@ -44,6 +44,11 @@ impl RuntimeSessionService {
         self.session.lifecycle_state()
     }
 
+    /// Reports whether the attached primary explicitly invoked session kill.
+    pub(crate) fn explicitly_killed(&self) -> bool {
+        self.session.explicitly_killed()
+    }
+
     /// Sets lifecycle metadata in inert owner tests without native teardown or hooks.
     #[cfg(test)]
     pub(crate) fn set_lifecycle_state_for_tests(&mut self, state: RuntimeLifecycleState) {
@@ -417,6 +422,7 @@ impl RuntimeSessionService {
         let cleared_memory = self.integration.session_memory_mut().clear_all();
         self.session
             .set_lifecycle_state(RuntimeLifecycleState::Killed);
+        self.session.mark_explicitly_killed();
         self.run_configured_completed_hooks(
             HookEvent::SessionStop,
             &format!(

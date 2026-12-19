@@ -20,6 +20,7 @@ pub(crate) struct RuntimeSessionComponent {
     session: Session,
     window_created_at_unix_seconds: BTreeMap<String, u64>,
     lifecycle_state: RuntimeLifecycleState,
+    explicitly_killed: bool,
     socket_path: PathBuf,
     created_at_unix_seconds: u64,
     last_attach_at_unix_seconds: Option<u64>,
@@ -38,6 +39,7 @@ impl RuntimeSessionComponent {
             session,
             window_created_at_unix_seconds,
             lifecycle_state,
+            explicitly_killed: false,
             socket_path,
             created_at_unix_seconds,
             last_attach_at_unix_seconds: None,
@@ -67,6 +69,18 @@ impl RuntimeSessionComponent {
     /// Replaces the application lifecycle state after a validated transition.
     pub(crate) fn set_lifecycle_state(&mut self, state: RuntimeLifecycleState) {
         self.lifecycle_state = state;
+    }
+
+    /// Reports whether the attached primary explicitly invoked session kill.
+    /// Supervisor shutdown and process loss use the same terminal state without
+    /// setting this provenance.
+    pub(crate) fn explicitly_killed(&self) -> bool {
+        self.explicitly_killed
+    }
+
+    /// Marks a successful explicit session kill for terminal publication.
+    pub(crate) fn mark_explicitly_killed(&mut self) {
+        self.explicitly_killed = true;
     }
 
     /// Returns the canonical control socket path.
