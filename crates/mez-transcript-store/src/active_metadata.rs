@@ -367,6 +367,47 @@ impl AgentTranscriptStore {
             records,
         ))
     }
+
+    /// Bounds a prospective native registration checkpoint before installing a
+    /// live binding. Reads at most the native checkpoint budget, matches the
+    /// existing recovery framing and does not mutate, lock or publish anything.
+    /// The actual writer still revalidates and publishes under its session lock.
+    pub fn preflight_native_session_metadata(
+        &self,
+        id: &str,
+        records: &[AgentSessionMetadata],
+    ) -> Result<()> {
+        validate_session_id(id)?;
+        for record in records {
+            record.validate()?;
+            if record.mezzanine_session_id != id {
+                return Err(TranscriptStoreError::invalid_args(
+                    "agent session metadata belongs to a different Mezzanine session",
+                ));
+            }
+        }
+        let path = self.agent_session_metadata_checkpoint_file(id);
+        let legacy_recovery = read_checkpoint_bounded(&path, id, NATIVE_MAX_BYTES)?
+            .and_then(|previous| previous.legacy_recovery);
+        let checkpoint = Checkpoint {
+            version: NATIVE_VERSION,
+            mezzanine_session_id: id.to_string(),
+            rows: records
+                .iter()
+                .map(encode_agent_session_metadata)
+                .collect::<Result<Vec<_>>>()?,
+            legacy_recovery,
+        };
+        let bytes = serde_json::to_vec(&checkpoint).map_err(|_| {
+            TranscriptStoreError::invalid_state("active metadata checkpoint encoding failed")
+        })?;
+        if bytes.len() as u64 > NATIVE_MAX_BYTES {
+            return Err(TranscriptStoreError::invalid_args(
+                "native active metadata candidate exceeds its finite size bound",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Produces content-free row diagnostics, never the rejected field values.
@@ -429,20 +470,9 @@ fn checkpoint_records(
         .collect()
 }
 
-/// Decodes a current envelope without exposing JSON payloads in errors.
-fn read_checkpoint(path: &Path, id: &str) -> Result<Option<Checkpoint>> {
-    let Some(bytes) = read_snapshot(path)? else {
-        return Ok(None);
-    };
-    let checkpoint: Checkpoint = serde_json::from_slice(&bytes).map_err(|error| {
-        TranscriptStoreError::invalid_args(format!(
-            "active metadata {}: malformed checkpoint envelope at JSON line {} column {}",
-            path.display(),
-            error.line(),
-            error.column()
-        ))
-    })?;
-    checkpoint_records(path, &checkpoint, id)?;
+/// Validates the complete decoded envelope and any preserved legacy provenance.
+fn validate_checkpoint(path: &Path, checkpoint: &Checkpoint, id: &str) -> Result<()> {
+    checkpoint_records(path, checkpoint, id)?;
     if let Some(recovery) = &checkpoint.legacy_recovery
         && (recovery.line == 0
             || recovery.digest.len() != 64
@@ -470,7 +500,29 @@ fn read_checkpoint(path: &Path, id: &str) -> Result<Option<Checkpoint>> {
             ));
         }
     }
+    Ok(())
+}
+
+/// Decodes a bounded current envelope with the same recovery checks as writers.
+fn read_checkpoint_bounded(path: &Path, id: &str, limit: u64) -> Result<Option<Checkpoint>> {
+    let Some(bytes) = read_snapshot_bounded(path, false, limit)? else {
+        return Ok(None);
+    };
+    let checkpoint: Checkpoint = serde_json::from_slice(&bytes).map_err(|error| {
+        TranscriptStoreError::invalid_args(format!(
+            "active metadata {}: malformed checkpoint envelope at JSON line {} column {}",
+            path.display(),
+            error.line(),
+            error.column()
+        ))
+    })?;
+    validate_checkpoint(path, &checkpoint, id)?;
     Ok(Some(checkpoint))
+}
+
+/// Decodes a current envelope without exposing JSON payloads in errors.
+fn read_checkpoint(path: &Path, id: &str) -> Result<Option<Checkpoint>> {
+    read_checkpoint_bounded(path, id, MAX_BYTES)
 }
 
 /// Transaction-owned staging inode, removed on prepublication error only.

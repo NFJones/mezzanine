@@ -889,6 +889,10 @@ Existing genuine ACKs remain settleable, including when a metadata capture was
 refused before issuing I/O. Actual issued workers retain their actor/root owner
 through loss, backed-off retry and shutdown. Replacements require their own
 journal adoption. Qualified internal session startup retains the same barrier.
+A new native identity whose projected active metadata exceeds the 256 KiB
+checkpoint bound is refused before its binding becomes current, so it cannot
+fence already registered channels. Existing peers retain admission through the
+unchanged barrier; the real writer still revalidates the full checkpoint.
 
 A dedicated internal SessionFactory path now qualifies original custody
 and native observations in the same SQLite snapshot, then registers the actual

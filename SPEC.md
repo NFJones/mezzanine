@@ -19533,6 +19533,11 @@ Repeated guard setup MUST preserve already recorded guarded markers.
 An entry with a replaced registration token MUST remain pending until the
 actual native view is reconciled and journaled; its missing current token MUST
 NOT temporarily downgrade that known endpoint to unbound/raw admission.
+Before a new native identity or binding becomes current, its projected active
+metadata checkpoint MUST fit the native writer bound. An unpublishable candidate
+MUST be refused without installing that interval, reserving a sequence or
+fencing unrelated registered channels. The actual writer still revalidates
+and publishes the complete checkpoint under its session lock.
 
 The actor MUST journal one current interval at a time before preparing queued
 authorized actions. Those actions MUST retain their existing source ownership

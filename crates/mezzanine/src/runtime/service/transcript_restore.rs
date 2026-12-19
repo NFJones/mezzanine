@@ -868,7 +868,21 @@ impl RuntimeSessionService {
         &mut self,
         commit: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<usize> {
-        self.checkpoint_agent_session_metadata_with_qualification(None, None, None, commit)
+        self.checkpoint_agent_session_metadata_with_qualification(None, None, None, false, commit)
+    }
+
+    /// Refuses metadata that cannot fit the native checkpoint writer before a
+    /// new live binding can open the session-wide registration barrier. This
+    /// projects only; it does not queue, publish or commit any metadata.
+    pub(crate) fn preflight_native_registration_metadata(&mut self) -> Result<()> {
+        self.checkpoint_agent_session_metadata_with_qualification(
+            None,
+            None,
+            None,
+            true,
+            |_| Ok(()),
+        )
+        .map(|_| ())
     }
 
     /// Publishes qualified native epochs only if the original private checkpoint
@@ -906,6 +920,7 @@ impl RuntimeSessionService {
             restoring,
             fresh,
             native_origin,
+            false,
             |_| Ok(()),
         )
     }
@@ -915,6 +930,7 @@ impl RuntimeSessionService {
         restoring: Option<&std::collections::BTreeSet<(String, String)>>,
         fresh: Option<(&crate::runtime::agent::RuntimePreparedCleanupParent, &str)>,
         native_origin: Option<&crate::storage::transcript::NativeMetadataOrigin>,
+        preflight: bool,
         commit: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<usize> {
         let Some(store) = self.persistence.cloned_transcript_store() else {
@@ -1107,6 +1123,10 @@ impl RuntimeSessionService {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        if preflight {
+            store.preflight_native_session_metadata(&mezzanine_session_id, &records)?;
+            return Ok(0);
+        }
         if self.persistence.transcript_uses_adapter() {
             if native_origin.is_some() {
                 return Err(MezError::invalid_state(

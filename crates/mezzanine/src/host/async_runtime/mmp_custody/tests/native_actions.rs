@@ -547,6 +547,128 @@ async fn hosted_local_registration_progresses_past_settled_replay() {
     hosted_window_registration(false, true).await;
 }
 
+/// A new shell whose private checkpoint cannot fit must not install an
+/// unpublishable interval and fence the already registered sender forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_local_oversized_new_binding_preserves_existing_channel() {
+    let fixture = Fixture::new(true);
+    let (_handle, mut actor, root, turn, target, primary) =
+        actor_fixture_with_transcript(&fixture, mez_agent::ApprovalPolicy::AutoAllow, true).await;
+    actor
+        .enable_message_payload_spill(Default::default())
+        .unwrap();
+    let id = actor.service.session().id.to_string();
+    actor.service.checkpoint_agent_session_metadata().unwrap();
+    let store = actor.service.agent_transcript_store().unwrap().clone();
+    let (origin, initial) = store.capture_native_session_metadata(&id).unwrap();
+    store
+        .save_agent_session_metadata_checkpoint_checked(&id, &initial, Some(&origin))
+        .unwrap();
+    let (prior, _) = store.capture_native_session_metadata(&id).unwrap();
+    actor.poll_message_custody_for_tests();
+    actor.observe_message_custody_for_tests().await.unwrap();
+    let sender = actor
+        .service
+        .message_service()
+        .registered_identity(&mez_core::ids::AgentId::opaque(turn.agent_id).unwrap())
+        .unwrap()
+        .clone();
+    assert!(
+        actor
+            .service
+            .message_service()
+            .native_continuity_is_recorded(&sender.agent_id)
+    );
+    actor
+        .service
+        .session_mut_for_tests()
+        .new_window(&primary, "oversized", true)
+        .unwrap();
+    let pane = actor.service.session().active_window().unwrap().panes()[0]
+        .id
+        .clone();
+    actor
+        .service
+        .agent_shell_store_mut()
+        .enter_or_resume(pane.as_str())
+        .unwrap();
+    let original = actor
+        .service
+        .agent_shell_store()
+        .get(pane.as_str())
+        .unwrap()
+        .clone();
+    let mut oversized = original.clone();
+    oversized
+        .prompt_cache_lineage_id
+        .push_str(&"x".repeat(256 * 1024));
+    actor
+        .service
+        .agent_shell_store_mut()
+        .restore_session(pane.as_str(), oversized)
+        .unwrap();
+    let register = |service: &mut crate::runtime::RuntimeSessionService| {
+        service.ensure_runtime_message_identity(
+            &format!("agent-{pane}"),
+            Some(pane.clone()),
+            "agent",
+            &["agent-harness"],
+            101,
+        )
+    };
+    let before = fixture.disk();
+    let refused = register(&mut actor.service);
+    assert!(
+        refused.is_err(),
+        "unpublishable native identity became current"
+    );
+    prior.revalidate().unwrap();
+    let service = actor.service.message_service_mut();
+    assert!(service.pending_native_continuity().is_none());
+    assert!(
+        service
+            .registered_identity(&mez_core::ids::AgentId::opaque(format!("agent-{pane}")).unwrap())
+            .is_none()
+    );
+    assert_eq!(fixture.disk(), before);
+    let mut mail = envelope(&sender, &target, "existing-channel");
+    mail.ttl_ms = None;
+    mail.payload = "still available".into();
+    let ticket = service
+        .prepare_acceptance(
+            &sender.agent_id,
+            mail,
+            MessageScope::Session,
+            102,
+            4096,
+            None,
+        )
+        .unwrap();
+    assert_eq!(ticket.sequence(), 1);
+    root.start(service, &ticket, None).unwrap();
+    root.observe().await.unwrap();
+    root.adopt(service, None).unwrap();
+    assert_eq!(
+        service
+            .receive_subscribed(&target.agent_id, 103, 1)
+            .unwrap()
+            .messages
+            .len(),
+        1
+    );
+    actor
+        .service
+        .agent_shell_store_mut()
+        .restore_session(pane.as_str(), original)
+        .unwrap();
+    let peer = register(&mut actor.service).unwrap();
+    assert_eq!(
+        actor.service.message_service().pending_native_continuity(),
+        Some(&peer.agent_id)
+    );
+    actor.service.terminate_all_pane_processes().unwrap();
+}
+
 async fn fill_settled_replay(
     root: &MmpCustodyRoot,
     service: &mut MessageService,

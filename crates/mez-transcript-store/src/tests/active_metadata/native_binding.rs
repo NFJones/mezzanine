@@ -190,7 +190,16 @@ fn native_metadata_writer_preserves_restart_limit_across_reopen() {
     let store = AgentTranscriptStore::new(root.clone());
     let (origin, rows) = store.capture_native_session_metadata("$scope").unwrap();
     assert_eq!(rows, vec![row.clone()]);
+    store
+        .preflight_native_session_metadata("$scope", &[row.clone()])
+        .unwrap();
     row.prompt_cache_lineage_id.push('x');
+    assert!(
+        store
+            .preflight_native_session_metadata("$scope", &[row.clone()])
+            .is_err()
+    );
+    assert_eq!(fs::read(&path).unwrap(), original);
     assert!(
         store
             .save_agent_session_metadata("$scope", &[row.clone()])
@@ -217,4 +226,34 @@ fn native_metadata_writer_preserves_restart_limit_across_reopen() {
             .unwrap(),
         vec![row]
     );
+}
+
+/// A malformed recovery marker or missing backup is not a publishable original.
+/// Preflight must apply the same complete envelope checks as the real writer.
+#[test]
+fn native_metadata_preflight_rejects_invalid_legacy_recovery() {
+    let root = temp_root("native-preflight-recovery");
+    let store = AgentTranscriptStore::new(root);
+    store.initialize_native_session_metadata("$scope").unwrap();
+    let mut row = agent_session_metadata("$scope", "bounded-native");
+    row.native_message_incarnation =
+        Some(mez_agent::messaging::MessageNativeIncarnation::default().snapshot_identity());
+    store
+        .save_agent_session_metadata("$scope", std::slice::from_ref(&row))
+        .unwrap();
+    let path = store.agent_session_metadata_checkpoint_file("$scope");
+    let mut envelope: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    envelope["legacy_recovery"] = serde_json::json!({
+        "digest": "0".repeat(64),
+        "line": 1,
+    });
+    fs::write(&path, serde_json::to_vec(&envelope).unwrap()).unwrap();
+    let original = fs::read(&path).unwrap();
+    assert!(
+        store
+            .preflight_native_session_metadata("$scope", &[row])
+            .is_err()
+    );
+    assert_eq!(fs::read(&path).unwrap(), original);
 }

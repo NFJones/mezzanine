@@ -107,16 +107,20 @@ impl MessageService {
         Ok(())
     }
 
+    /// Reports whether this actual storage owner enabled the native barrier.
+    /// The flag is never restored from snapshot or wire data.
+    pub fn native_continuity_required(&self) -> bool {
+        self.storage_custody
+            .as_ref()
+            .is_some_and(|policy| policy.native_continuity_required)
+    }
+
     /// Borrows one known native endpoint requiring current observation/journaling.
     /// Lexical order is stable without allocating a side list or retaining
     /// identity copies. Primitive storage owners without the product barrier
     /// report none; actual product composition must explicitly enable it.
     pub fn pending_native_continuity(&self) -> Option<&AgentId> {
-        if !self
-            .storage_custody
-            .as_ref()
-            .is_some_and(|p| p.native_continuity_required)
-        {
+        if !self.native_continuity_required() {
             return None;
         }
         self.native_bindings

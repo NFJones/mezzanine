@@ -1348,6 +1348,15 @@ impl RuntimeSessionService {
         });
         let generic_refresh =
             role == "agent" && (capabilities.is_empty() || capabilities == ["agent-harness"]);
+        if actor_owned_native
+            && self.control.message_service().native_continuity_required()
+            && !self
+                .control
+                .message_service()
+                .native_continuity_is_recorded(&agent_id)
+        {
+            self.preflight_native_registration_metadata()?;
+        }
         let mut incoming_role = Some(role.to_string());
         let mut incoming_capabilities = capabilities
             .iter()
