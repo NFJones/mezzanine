@@ -130,7 +130,9 @@ from the last reported State. Ordinary observers report `enrolled` while their
 qualified transport remains live or `connection-lost` during a remaining lease;
 legacy launches report `lease-active`. These are not process-death or completion
 claims. Ordinary usage starts as `unavailable-source-continuity` and becomes
-`request-bound-external-reported` only after an actual durable request report.
+`request-bound-external-reported` after an actual durable request report, or
+`completed-message-external-reported` after an actual durable finalized
+OpenCode assistant-message report.
 Neither this coverage nor legacy `external-reported` proves exhaustive billing
 or recovery of never-received reports. Reads do not renew
 leases, and dead ordinary producers are omitted even before maintenance retires

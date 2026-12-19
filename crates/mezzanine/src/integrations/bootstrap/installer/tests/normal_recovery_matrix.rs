@@ -47,6 +47,7 @@ recovery_cases! {
         pi_02: 2, pi_03: 3, pi_04: 4, pi_05: 5, pi_06: 6, pi_07: 7,
         pi_08: 8, pi_09: 9, pi_10: 10, pi_11: 11, pi_12: 12, pi_13: 13,
         pi_14: 14, pi_15: 15, pi_16: 16, pi_17: 17, pi_18: 18, pi_19: 19,
+        pi_20: 20,
     },
     "opencode" => {
         opencode_01: 1, opencode_02: 2, opencode_03: 3,

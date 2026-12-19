@@ -178,6 +178,15 @@ pub fn compiled_history(manifest: &installer::Manifest) -> Vec<installer::Manife
     .into_iter()
     .map(opencode_artifact::historical_receipt_manifest)
     .any(|candidate| candidate == *manifest);
+    let usage_opencode = [
+        opencode_artifact::manifest(),
+        opencode_artifact::jsonc_manifest(),
+        opencode_artifact::nested_manifest(false),
+        opencode_artifact::nested_manifest(true),
+    ]
+    .into_iter()
+    .map(opencode_artifact::historical_usage_manifest)
+    .any(|candidate| candidate == *manifest);
     let one_shot_opencode = [
         opencode_artifact::manifest(),
         opencode_artifact::jsonc_manifest(),
@@ -198,6 +207,7 @@ pub fn compiled_history(manifest: &installer::Manifest) -> Vec<installer::Manife
     .any(|candidate| candidate == *manifest);
     // Current, one-shot and pre-end layouts share the same resume ancestry.
     let current_opencode = compiled_variant_matches(manifest, &opencode_artifact::manifest())
+        || usage_opencode
         || receipt_opencode
         || one_shot_opencode
         || bounded_opencode
@@ -230,6 +240,7 @@ pub fn compiled_history(manifest: &installer::Manifest) -> Vec<installer::Manife
     }
     let current_pi = manifest.harness == "pi"
         && (*manifest == pi_artifact::candidate_manifest()
+            || *manifest == pi_artifact::historical_client_manifest()
             || *manifest == pi_artifact::historical_redisclosure_manifest()
             || *manifest == pi_artifact::historical_auxiliary_manifest()
             || *manifest == pi_artifact::historical_receipt_manifest()
@@ -259,6 +270,9 @@ pub fn compiled_history(manifest: &installer::Manifest) -> Vec<installer::Manife
         };
         snapshot.revision = 8;
         history::freeze_revision8_request_client(&mut snapshot);
+        if manifest.harness == "opencode" {
+            history::freeze_opencode_pre_usage_tui(&mut snapshot);
+        }
         Some(snapshot)
     } else {
         None
@@ -271,6 +285,9 @@ pub fn compiled_history(manifest: &installer::Manifest) -> Vec<installer::Manife
         };
         snapshot.revision = 7;
         history::freeze_pre_request_client(&mut snapshot);
+        if manifest.harness == "opencode" {
+            history::freeze_opencode_pre_usage_tui(&mut snapshot);
+        }
         Some(snapshot)
     } else {
         None
@@ -366,6 +383,7 @@ pub fn compiled_history(manifest: &installer::Manifest) -> Vec<installer::Manife
         }
         if manifest.harness == "pi"
             && (*manifest == pi_artifact::candidate_manifest()
+                || *manifest == pi_artifact::historical_client_manifest()
                 || *manifest == pi_artifact::historical_redisclosure_manifest()
                 || *manifest == pi_artifact::historical_auxiliary_manifest()
                 || *manifest == pi_artifact::historical_receipt_manifest()
@@ -376,6 +394,7 @@ pub fn compiled_history(manifest: &installer::Manifest) -> Vec<installer::Manife
         }
         if manifest.harness == "pi"
             && (*manifest == pi_artifact::candidate_manifest()
+                || *manifest == pi_artifact::historical_client_manifest()
                 || *manifest == pi_artifact::historical_redisclosure_manifest()
                 || *manifest == pi_artifact::historical_auxiliary_manifest()
                 || *manifest == pi_artifact::historical_receipt_manifest()
@@ -385,6 +404,7 @@ pub fn compiled_history(manifest: &installer::Manifest) -> Vec<installer::Manife
         }
         if manifest.harness == "pi"
             && (*manifest == pi_artifact::candidate_manifest()
+                || *manifest == pi_artifact::historical_client_manifest()
                 || *manifest == pi_artifact::historical_redisclosure_manifest()
                 || *manifest == pi_artifact::historical_auxiliary_manifest()
                 || *manifest == pi_artifact::historical_receipt_manifest())
@@ -393,6 +413,7 @@ pub fn compiled_history(manifest: &installer::Manifest) -> Vec<installer::Manife
         }
         if manifest.harness == "pi"
             && (*manifest == pi_artifact::candidate_manifest()
+                || *manifest == pi_artifact::historical_client_manifest()
                 || *manifest == pi_artifact::historical_redisclosure_manifest()
                 || *manifest == pi_artifact::historical_auxiliary_manifest())
         {
@@ -400,12 +421,19 @@ pub fn compiled_history(manifest: &installer::Manifest) -> Vec<installer::Manife
         }
         if manifest.harness == "pi"
             && (*manifest == pi_artifact::candidate_manifest()
+                || *manifest == pi_artifact::historical_client_manifest()
                 || *manifest == pi_artifact::historical_redisclosure_manifest())
         {
             history.insert(0, pi_artifact::historical_auxiliary_manifest());
         }
-        if manifest.harness == "pi" && *manifest == pi_artifact::candidate_manifest() {
+        if manifest.harness == "pi"
+            && (*manifest == pi_artifact::candidate_manifest()
+                || *manifest == pi_artifact::historical_client_manifest())
+        {
             history.insert(0, pi_artifact::historical_redisclosure_manifest());
+        }
+        if manifest.harness == "pi" && *manifest == pi_artifact::candidate_manifest() {
+            history.insert(0, pi_artifact::historical_client_manifest());
         }
         if opencode_history {
             history.insert(
@@ -451,6 +479,12 @@ pub fn compiled_history(manifest: &installer::Manifest) -> Vec<installer::Manife
                     opencode_artifact::historical_receipt_manifest(manifest.clone()),
                 );
             }
+            if compiled_variant_matches(manifest, &opencode_artifact::manifest()) {
+                history.insert(
+                    0,
+                    opencode_artifact::historical_usage_manifest(manifest.clone()),
+                );
+            }
             // The newly effective loader layout cannot redefine which shipped
             // predecessors are recognized. Only the four compiled JSONC-era
             // layouts are eligible; receipt-selected paths/pointers and former
@@ -462,14 +496,17 @@ pub fn compiled_history(manifest: &installer::Manifest) -> Vec<installer::Manife
                 opencode_artifact::nested_manifest(false),
                 opencode_artifact::nested_manifest(true),
             ] {
-                for revision in [7, 8, 9, 10, 11, 12, 13, 14] {
+                for revision in [7, 8, 9, 10, 11, 12, 13, 14, 15] {
                     if revision >= manifest.revision {
                         continue;
                     }
                     let mut snapshot = layout.clone();
                     snapshot.revision = revision;
-                    if revision == 14 {
+                    if revision == 15 {
+                        history::freeze_opencode_pre_usage_surface(&mut snapshot);
+                    } else if revision == 14 {
                         history::freeze_pre_receipt_bound(&mut snapshot);
+                        history::freeze_opencode_pre_usage_surface(&mut snapshot);
                     } else if revision == 13 {
                         history::freeze_bounded_end_transport(&mut snapshot);
                     } else if revision == 12 {
@@ -484,6 +521,9 @@ pub fn compiled_history(manifest: &installer::Manifest) -> Vec<installer::Manife
                         history::freeze_revision8_request_client(&mut snapshot);
                     } else {
                         history::freeze_pre_request_client(&mut snapshot);
+                    }
+                    if revision < 15 {
+                        history::freeze_opencode_pre_usage_tui(&mut snapshot);
                     }
                     if !history.contains(&snapshot) {
                         alternatives.push(snapshot);

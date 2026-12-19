@@ -47,6 +47,9 @@ pub(super) struct LaunchBinding {
     pub(super) harness: String,
     pub(super) version: String,
     pub(super) expires: u64,
+    /// Wall-clock seconds when this ordinary source was enrolled. Used only as
+    /// supplementary historical exclusion; durable identity fences remain primary.
+    pub(super) enrolled_at_unix_seconds: u64,
     pub(super) registration: Option<Registration>,
     pub(super) retired: bool,
     pub(super) accounting_owner: String,
@@ -137,6 +140,12 @@ impl LaunchBinding {
             .is_some_and(|enrollment| enrollment.request_reports_seen)
         {
             "request-bound-external-reported"
+        } else if self
+            .enrollment
+            .as_ref()
+            .is_some_and(|enrollment| enrollment.completed_message_reports_seen)
+        {
+            "completed-message-external-reported"
         } else if self.enrollment.is_some() {
             "unavailable-source-continuity"
         } else {
@@ -281,6 +290,7 @@ impl RuntimeSessionService {
                 harness,
                 version,
                 expires,
+                enrolled_at_unix_seconds: current_unix_seconds(),
                 registration: None,
                 retired: false,
                 accounting_owner: crate::storage::token_usage::new_token_usage_event_id(),

@@ -10,7 +10,7 @@ pub fn manifest() -> Manifest {
     let mut manifest = Manifest {
         harness: "opencode".into(),
         vendor_version: "best-effort".into(),
-        revision: 15,
+        revision: 16,
         entries: vec![
             Entry {
                 path: "plugins/mezzanine.js".into(),
@@ -80,6 +80,15 @@ pub fn nested_manifest(jsonc: bool) -> Manifest {
 pub fn historical_receipt_manifest(mut candidate: Manifest) -> Manifest {
     candidate.revision = 14;
     super::history::freeze_pre_receipt_bound(&mut candidate);
+    super::history::freeze_opencode_pre_usage_surface(&mut candidate);
+    candidate
+}
+
+/// Exact revision-15 settled-receipt transport before ordinary OpenCode
+/// completed-message accounting was installed.
+pub fn historical_usage_manifest(mut candidate: Manifest) -> Manifest {
+    candidate.revision = 15;
+    super::history::freeze_opencode_pre_usage_surface(&mut candidate);
     candidate
 }
 
@@ -87,6 +96,7 @@ pub fn historical_receipt_manifest(mut candidate: Manifest) -> Manifest {
 pub fn historical_bounded_end_manifest(mut candidate: Manifest) -> Manifest {
     candidate.revision = 13;
     super::history::freeze_bounded_end_transport(&mut candidate);
+    super::history::freeze_opencode_pre_usage_tui(&mut candidate);
     candidate
 }
 
@@ -94,6 +104,7 @@ pub fn historical_bounded_end_manifest(mut candidate: Manifest) -> Manifest {
 pub fn historical_one_shot_end_manifest(mut candidate: Manifest) -> Manifest {
     candidate.revision = 12;
     super::history::freeze_one_shot_end_transport(&mut candidate);
+    super::history::freeze_opencode_pre_usage_tui(&mut candidate);
     candidate
 }
 
@@ -101,6 +112,7 @@ pub fn historical_one_shot_end_manifest(mut candidate: Manifest) -> Manifest {
 pub fn historical_end_manifest(mut candidate: Manifest) -> Manifest {
     candidate.revision = 11;
     super::history::freeze_pre_end_transport(&mut candidate);
+    super::history::freeze_opencode_pre_usage_tui(&mut candidate);
     candidate
 }
 
@@ -108,6 +120,7 @@ pub fn historical_end_manifest(mut candidate: Manifest) -> Manifest {
 pub fn historical_pre_resume_manifest(mut candidate: Manifest) -> Manifest {
     candidate.revision = 10;
     super::history::freeze_pre_resume_transport(&mut candidate);
+    super::history::freeze_opencode_pre_usage_tui(&mut candidate);
     candidate
 }
 
@@ -116,6 +129,7 @@ pub fn historical_pre_resume_manifest(mut candidate: Manifest) -> Manifest {
 pub fn historical_request_manifest(mut candidate: Manifest) -> Manifest {
     candidate.revision = 9;
     super::history::freeze_revision9_transport(&mut candidate);
+    super::history::freeze_opencode_pre_usage_tui(&mut candidate);
     candidate
 }
 
@@ -126,6 +140,7 @@ pub fn historical_manifest() -> Manifest {
     let mut previous = manifest();
     previous.revision = 6;
     super::history::freeze_pre_request_client(&mut previous);
+    super::history::freeze_opencode_pre_usage_tui(&mut previous);
     for entry in &mut previous.entries {
         if let Artifact::JsoncArrayEntry { pointer, value } = &entry.artifact {
             entry.artifact = Artifact::JsonArrayEntry {
@@ -142,24 +157,18 @@ pub fn historical_manifest() -> Manifest {
 /// snapshots, rather than silently redefining existing receipt/journal authority.
 pub fn historical_payloads_match(tui: &[u8], client: &[u8]) -> bool {
     use sha2::Digest;
-    [
-        (
-            tui,
-            "9289e29be13f0e1d07102fee76402aaf895c919ecfbda074ca532fa0afbbd536",
-        ),
-        (
-            client,
-            "9aad0efad6233466e483bfddaad63b18ea9e45d7468d32a53a651b527cd0556c",
-        ),
-    ]
-    .into_iter()
-    .all(|(bytes, expected)| {
+    let digest = |bytes: &[u8]| {
         sha2::Sha256::digest(bytes)
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>()
-            == expected
-    })
+    };
+    [
+        "9289e29be13f0e1d07102fee76402aaf895c919ecfbda074ca532fa0afbbd536",
+        "36322c805d37e8e1b74d765be8df5b7e3980ce340964b6d31c0fe6706f4c270e",
+    ]
+    .contains(&digest(tui).as_str())
+        && digest(client) == "9aad0efad6233466e483bfddaad63b18ea9e45d7468d32a53a651b527cd0556c"
 }
 
 #[cfg(test)]

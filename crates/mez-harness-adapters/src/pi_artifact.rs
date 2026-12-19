@@ -42,10 +42,19 @@ pub fn candidate_manifest() -> Manifest {
     entries.extend(super::persistent_client::entries("extensions/mezzanine"));
     Manifest {
         harness: "pi".into(),
-        revision: 19,
+        revision: 20,
         vendor_version: super::pi::RELEASE.into(),
         entries,
     }
+}
+
+/// Exact revision19 shared transport before ordinary OpenCode completed-message
+/// delivery was added. Only the shared client changes in revision20.
+pub fn historical_client_manifest() -> Manifest {
+    let mut manifest = candidate_manifest();
+    manifest.revision = 19;
+    super::history::freeze_shared_client_pre_usage(&mut manifest);
+    manifest
 }
 
 /// Exact revision18 before fresh auxiliary facts can redisclose a settled gap.
@@ -54,6 +63,7 @@ pub fn candidate_manifest() -> Manifest {
 pub fn historical_redisclosure_manifest() -> Manifest {
     let mut manifest = candidate_manifest();
     manifest.revision = 18;
+    super::history::freeze_shared_client_pre_usage(&mut manifest);
     for entry in &mut manifest.entries {
         if entry.path == "extensions/mezzanine/pi_usage.mjs" {
             entry.artifact = Artifact::File {
@@ -69,6 +79,7 @@ pub fn historical_redisclosure_manifest() -> Manifest {
 pub fn historical_auxiliary_manifest() -> Manifest {
     let mut manifest = candidate_manifest();
     manifest.revision = 17;
+    super::history::freeze_shared_client_pre_usage(&mut manifest);
     for entry in &mut manifest.entries {
         let bytes = match entry.path.as_str() {
             "extensions/mezzanine/pi_usage.mjs" => {

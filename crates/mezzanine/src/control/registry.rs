@@ -815,6 +815,17 @@ pub(super) const CONTROL_METHOD_REGISTRY: &[ControlMethodSpec] = &[
         ]),
     },
     ControlMethodSpec {
+        method: "agent/external/opencode-observation",
+        dispatch: ControlDispatchKind::ExternalAgent,
+        params_schema: ControlParamsSchema::Allowed(&[
+            "launch_token",
+            "generation",
+            "external_session_id",
+            "sequence",
+            "message",
+        ]),
+    },
+    ControlMethodSpec {
         method: "agent/spawn",
         dispatch: ControlDispatchKind::AgentSpawn,
         params_schema: ControlParamsSchema::Allowed(&[

@@ -166,6 +166,7 @@ pub(crate) fn completed_report(
         mode: "delta".to_string(),
         baseline: false,
         observed_at: snapshot.completed_at_ms / 1000,
+        completion_ms: Some(snapshot.completed_at_ms),
         model: mez_agent::ModelTokenUsageKey::new(snapshot.provider, snapshot.model),
         counters: snapshot.counters,
     }))
@@ -222,6 +223,7 @@ impl CompletedObservation {
         let mut observation = legacy.clone();
         observation.event_id = id.into();
         observation.mode = "observation".into();
+        observation.completion_ms = millis;
         observation.epoch = crate::storage::token_usage::external_observation_epoch(&observation)?;
         Ok(Some(Self {
             legacy: legacy.clone(),

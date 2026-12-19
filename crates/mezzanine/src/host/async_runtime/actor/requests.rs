@@ -2224,15 +2224,23 @@ impl AsyncRuntimeSessionActor {
                     && let Ok(request) = crate::control::parse_json_rpc_request(&body)
                     && matches!(
                         request.method.as_str(),
-                        "agent/external/usage" | "agent/external/usage-end"
+                        "agent/external/usage"
+                            | "agent/external/usage-end"
+                            | "agent/external/opencode-observation"
                     )
                 {
                     let prepared = if consumed == input.len()
-                        && (request.method != "agent/external/usage-end" || body.len() <= 8192)
+                        && (!matches!(
+                            request.method.as_str(),
+                            "agent/external/usage-end" | "agent/external/opencode-observation"
+                        ) || body.len() <= 8192)
                     {
                         if request.method == "agent/external/usage-end" {
                             self.service
                                 .prepare_external_usage_end(&request, &connection)
+                        } else if request.method == "agent/external/opencode-observation" {
+                            self.service
+                                .prepare_external_opencode_observation(&request, &connection)
                         } else {
                             self.service.prepare_external_usage(&request, &connection)
                         }
@@ -2475,15 +2483,23 @@ impl AsyncRuntimeSessionActor {
                     && let Ok(request) = crate::control::parse_json_rpc_request(&body)
                     && matches!(
                         request.method.as_str(),
-                        "agent/external/usage" | "agent/external/usage-end"
+                        "agent/external/usage"
+                            | "agent/external/usage-end"
+                            | "agent/external/opencode-observation"
                     )
                 {
                     let prepared = if consumed == input.len()
-                        && (request.method != "agent/external/usage-end" || body.len() <= 8192)
+                        && (!matches!(
+                            request.method.as_str(),
+                            "agent/external/usage-end" | "agent/external/opencode-observation"
+                        ) || body.len() <= 8192)
                     {
                         if request.method == "agent/external/usage-end" {
                             self.service
                                 .prepare_external_usage_end(&request, &connection)
+                        } else if request.method == "agent/external/opencode-observation" {
+                            self.service
+                                .prepare_external_opencode_observation(&request, &connection)
                         } else {
                             self.service.prepare_external_usage(&request, &connection)
                         }

@@ -109,7 +109,7 @@ case is qualified before adding shared authored members.
 | Codex / `codex` | Child reads installed hooks.json and executes exact commands; native enrollment, lifecycle and exact SessionEnd retirement | Revision7 synchronous model hooks report checked per-request usage with original native readiness/project origin, separate parent/child custody and durable replay. Native producer replacement under a retained pane root is qualified separately. All known app-server modes require unavailable requesting-client association; this is not default-daemon support. |
 | Copilot / `copilot` | Classic exec/args discovery, native lifecycle and exact SessionEnd retirement in this matrix; separate installed SDK-shaped native fixtures cover original pulses, early subagent usage and replay. | Revision7 defaults only a missing `EXTENSIONS` flag and preserves authored exporters/policy. Classic callbacks carry no counters; separate terminal observations commit once with explicit unattributed origin. Genuine pre-dispatch origin and actual vendor loading remain unqualified. |
 | Cursor / `agent` | Child reads installed hooks.json and executes exact ordinary CLI hook commands; native lifecycle, duplicate/stale-generation fences and exact SessionEnd retirement | `unavailable-counter-schema`: missing, zero and IDE/SDK-shaped counters remain unavailable. Exact CLI expense semantics/native origin are not inferred; no forced print mode or status-line replacement. |
-| OpenCode / `opencode` | Separate installer, TUI route/cache and explicit Bun-native fixture; excluded from this four-creator run | The installed client-local TUI observer selects only its own cached root session. Ordinary usage observations are deliberately dropped until durable source continuity is implemented. The legacy server entry remains descriptor-gated and inert under ordinary launch. |
+| OpenCode / `opencode` | Separate installer, TUI route/cache and explicit Bun-native fixture; excluded from this four-creator run | The installed client-local TUI observer selects only its own cached root session and delivers finalized assistant-message usage through the shared durable-ACK client. The legacy server entry remains descriptor-gated and inert under ordinary launch. |
 | Pi / `pi` | Separate bare-bootstrap/ordinary-source fixtures cover native lifecycle, finite production-worker idle renewal, EOF/exit and exact retirement. | Separate installed finalized-message accounting, durable ACK-loss/recovery and bounded-stream fixtures; not part of the four-harness matrix or a full-spend claim. |
 
 Public contract/source review: 2026-10-28, with Copilot source/configuration
@@ -122,7 +122,7 @@ extension surfaces; they do not attest that a vendor loaded Mezzanine's bytes.
 | Codex | [Inspected hook source](https://github.com/openai/codex/tree/1cc3cf8060c5f1dbd4e3a4d75e1a77b523e0c1ad/codex-rs/hooks) | `codex_` native/projector/installed controls cover the supported direct-source subset; positive shared-daemon requesting-client association is unavailable. The source revision is evidence, not a required runtime version. |
 | Copilot | [Hook locations and events](https://docs.github.com/en/copilot/reference/hooks-reference) and [bundled-SDK extensions](https://docs.github.com/en/copilot/tutorials/create-an-extension) | Classic/native matrix plus separate SDK-shaped per-call projector, durable canonical replay, bounded gaps and exact missing-default activation controls. Original request/project provenance and actual vendor loading remain unqualified. |
 | Cursor | [Hook schema](https://cursor.com/docs/hooks) | Installed CLI callback/native matrix; exact CLI usage/counter multiplicity and broader client continuity remain unqualified. IDE samples do not qualify CLI billing. |
-| OpenCode | [Plugin discovery](https://opencode.ai/docs/plugins/) and [ordinary TUI](https://opencode.ai/docs/tui/) | `scripts/test-opencode-tui.mjs` checks client-local selection, waits and disposal. `external_enrollment_installed_opencode_tui_uses_client_local_association` is a separate explicit native fixture requiring an existing Bun host; it was not run in this review. Actual vendor loading and ordinary durable usage remain unverified/unavailable respectively. |
+| OpenCode | [Plugin discovery](https://opencode.ai/docs/plugins/) and [ordinary TUI](https://opencode.ai/docs/tui/) | `scripts/test-opencode-tui.mjs` checks client-local selection, waits, disposal and durable-ACK finalized-message delivery. `external_enrollment_installed_opencode_tui_uses_client_local_association` is a separate explicit offline native fixture requiring an existing host runtime and built helper; the Rust unit path independently qualifies native admission and durable accounting. Actual vendor loading remains unverified. |
 | Pi | [Extension source](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/extensions.md) | Separate lifecycle/accounting and assembled acceptance scope; this matrix does not certify it. |
 
 All six have compiled installation recipes. Installation, actual native
@@ -538,13 +538,16 @@ separate client-local TUI plugin in the effective `tui.json`/`tui.jsonc` plugin
 array, preserving authored fields. Its selected route and root-session cache,
 not the server bus or inherited server pane, select lifecycle observations.
 The native helper/persistent client still qualify the requesting process and
-pane. Unsupported/missing TUI APIs remain inert. This ordinary TUI path
-intentionally drops usage observations until durable accounting-source
-continuity is implemented; it does not adopt server-wide usage. Existing checked
-completed-message ledger replay/conflict protection and strict frame fixtures
-remain reusable, but do not prove normal callback connectivity. Coverage remains
-finalized assistant messages with complete evidenced counters, excluding tool
-parts/auxiliary calls and invoice costs. Vendor pure/disabled behavior is unchanged.
+pane. Unsupported/missing TUI APIs remain inert. The ordinary TUI path delivers
+finalized assistant-message observations through the restricted shared client
+and `agent/external/opencode-observation`; it does not adopt server-wide usage.
+The daemon requires the exact live enrolled producer, registered session,
+durable mapped native source owner and frozen project attribution, then commits
+one source-wide observation through the existing ledger. Exact replay is inert,
+changed finalized payloads conflict, and lifecycle coalescing never evicts
+expense. Coverage remains finalized assistant messages with complete evidenced
+counters, excluding tool parts/auxiliary calls and invoice costs. Vendor
+pure/disabled behavior is unchanged.
 Offline checks: `timeout 120s node --test scripts/test-opencode-*.mjs`.
 
 The Pi coding-agent lifecycle component projects content-free lifecycle facts
@@ -561,11 +564,12 @@ producer. Pi work is independent of the retired Gemini harness, not its replacem
 Ordinary `mez bootstrap pi` now also installs finalized assistant request
 accounting. Run normal `pi` in the Mez pane; no `mez pi`, fd3, preselected session,
 `--apply`, version/root gate or separate accounting enable step is required.
-Pi revision 19 recognizes independently frozen revision-18 and all earlier
+Pi revision 20 recognizes independently frozen revision-19 and all earlier
 compiled owned bytes for upgrade/repair/repeat; disabled vendor policy, authored
-entries and trust remain unchanged. The revision-19 redisclosure update changes
-only the Pi usage producer; shared transport and OpenCode15 owned bytes remain
-unchanged, without adding OpenCode usage behavior.
+entries and trust remain unchanged. Revision 20 changes only the shared client
+to add ordinary OpenCode completed-message durable-ACK delivery; Pi producer
+bytes remain unchanged. OpenCode revision 16 likewise preserves all prior TUI,
+client and JSONC loader layouts as independently frozen history.
 
 The producer observes genuine `turn_start` readiness, then persisted `turn_end`
 assistant entries. `message_end` is not charged: other extensions may still
@@ -643,7 +647,7 @@ The callbacks remain synchronous and neutral while readiness is pending. Already
 completed reports do not gain a false loss, and an unmatched historical outcome
 cannot close the current request. This is an unknown coverage gap, not invented
 expense, zero-spend proof, or a fabricated task-completion event. Pi revision 11
-introduced this ordering. Pi revision 12 and current OpenCode revision 11 also
+introduced this ordering. Pi revision 12 and OpenCode revision 11 also
 ship the strict shared client resume parser, with exact pre-resume transport and
 all prior artifact layouts independently frozen for upgrade/repair.
 

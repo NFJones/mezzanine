@@ -1369,7 +1369,10 @@ impl RuntimeSessionService {
 
         if matches!(
             request.method.as_str(),
-            "agent/external/usage-begin" | "agent/external/usage-end" | "agent/external/source-end"
+            "agent/external/usage-begin"
+                | "agent/external/usage-end"
+                | "agent/external/opencode-observation"
+                | "agent/external/source-end"
         ) {
             return runtime_json_rpc_error(
                 &request.id,

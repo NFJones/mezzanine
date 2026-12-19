@@ -272,6 +272,9 @@ usage coverage. `enrolled`, `awaiting-first-proof`, `connection-lost`, and legac
 different evidence, not vendor completion or process death. Unavailable usage
 is not zero or invoice proof. A curated source awaiting its first native proof
 has not yet demonstrated freshness, rather than having lost a proven observer.
+Supported ordinary usage becomes `request-bound-external-reported` or (for
+finalized OpenCode assistant messages) `completed-message-external-reported`
+only after an actual durable report; neither claim is exhaustive invoice proof.
 With no current telemetry, the view says so without
 inferring installation or vendor activation. This read-only section works with
 or without a native conversation, does not renew leases or query durable history,

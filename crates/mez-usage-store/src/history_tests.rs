@@ -115,6 +115,7 @@ fn attributed_migration_preserves_legacy_receipts_and_rolls_back_failure() {
         mode: "delta".to_string(),
         baseline: false,
         observed_at: 100,
+        completion_ms: None,
         model: ModelTokenUsageKey::new("provider", "model"),
         counters: ExternalCounters {
             input_tokens: 7,
@@ -229,6 +230,7 @@ fn attributed_history_conserves_partitions_and_unknown_coverage() {
         mode: "delta".to_string(),
         baseline: false,
         observed_at: now,
+        completion_ms: None,
         model,
         counters: ExternalCounters {
             input_tokens: 17,

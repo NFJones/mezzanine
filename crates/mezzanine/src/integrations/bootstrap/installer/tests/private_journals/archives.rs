@@ -183,6 +183,7 @@ pi_archive_recovery_cases! {
     pi_archive_recovery_11: 11, pi_archive_recovery_12: 12, pi_archive_recovery_13: 13,
     pi_archive_recovery_14: 14, pi_archive_recovery_15: 15, pi_archive_recovery_16: 16,
     pi_archive_recovery_17: 17, pi_archive_recovery_18: 18, pi_archive_recovery_19: 19,
+    pi_archive_recovery_20: 20,
 }
 
 /// The private Pi loader package is generated metadata, not shared vendor config.

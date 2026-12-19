@@ -20,7 +20,7 @@ const text = (value, max) => typeof value === "string" && value.trim().length > 
   && Buffer.byteLength(value) <= max && !/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u.test(value);
 const positive = value => Number.isSafeInteger(value) && value > 0;
 const contentType = "application/vnd.mezzanine.control+json; version=1";
-const unavailable = () => ({ delivered: false, reason: "telemetry-unavailable" });
+const unavailable = (reason = "telemetry-unavailable") => ({ delivered: false, reason });
 // Only private deadlines reach this helper; callers cannot expand any budget.
 const remaining = (deadline, cap) => Math.max(0, Math.min(cap, deadline - performance.now()));
 const peerChecks = new Set();
@@ -51,6 +51,32 @@ function piFact(input) {
       if (["completed", "aborted", "error"].includes(outcome)) return { type, outcome };
     }
   } catch { /* telemetry input failure is neutral */ }
+}
+
+/** Reprojects only the allowlisted completed OpenCode AssistantMessage fields.
+ * Paths, content, costs, totals and unknown members are never serialized. */
+function opencodeMessage(input, boundSession) {
+  try {
+    if (!input || typeof input !== "object" || Array.isArray(input)) return;
+    const own = (object, key) => object && typeof object === "object"
+      && !Array.isArray(object) && Object.hasOwn(object, key) ? object[key] : undefined;
+    const count = value => Number.isSafeInteger(value) && value >= 0;
+    const role = own(input, "role"), session = own(input, "sessionID");
+    const id = own(input, "id"), provider = own(input, "providerID"), model = own(input, "modelID");
+    if (role !== "assistant" || session !== boundSession || !text(id, 128)
+        || !text(provider, 128) || !text(model, 128)) return;
+    const time = own(input, "time"), completed = own(time, "completed");
+    if (!positive(completed)) return;
+    const tokens = own(input, "tokens"), cache = own(tokens, "cache");
+    const inputTokens = own(tokens, "input"), outputTokens = own(tokens, "output");
+    const reasoning = own(tokens, "reasoning"), read = own(cache, "read"), write = own(cache, "write");
+    if (!count(inputTokens) || !count(outputTokens) || !count(reasoning)
+        || !count(read) || !count(write)) return;
+    return Object.freeze({ role: "assistant", sessionID: boundSession, id, providerID: provider,
+      modelID: model, time: Object.freeze({ completed }), tokens: Object.freeze({
+        input: inputTokens, output: outputTokens, reasoning,
+        cache: Object.freeze({ read, write }) }) });
+  } catch { /* malformed vendor observation is unavailable, never zero */ }
 }
 
 /** Reject duplicate keys/escaped aliases before JSON.parse overwrites them. */
@@ -230,6 +256,9 @@ export function createPersistentTelemetryClient(options) {
   let serial = Promise.resolve();
   let pending = 0;
   let sequence = 0;
+  let opencodeSequence = 0;
+  let opencodeReported = false;
+  const opencodePending = new Map();
   let requestId = 0;
   let attempt = 0;
   let inflight;
@@ -515,8 +544,35 @@ export function createPersistentTelemetryClient(options) {
       if (!await start()) return;
       return exchange(method, { ...params(), ...payload }, attempt);
     } });
+  const deliverOpenCode = async report => {
+    let reason = "durable-acknowledgment-unavailable";
+    for (let index = 0; index < 2; index++) {
+      if (disposed || closing) return unavailable(reason);
+      if (phase !== "enrolled" && !await start()) {
+        reason = "telemetry-unavailable";
+        continue;
+      }
+      if (phase !== "enrolled") { reason = "telemetry-unavailable"; continue; }
+      const captured = handle;
+      const current = attempt;
+      const result = await exchange("agent/external/opencode-observation", {
+        ...params(), sequence: report.sequence, message: report.message }, current);
+      if (result?.accepted === true && result.durable === true && typeof result.applied === "boolean"
+          && positive(result.revision) && result.coverage?.source === "external-reported"
+          && typeof result.coverage.reasoning_known === "boolean") {
+        opencodePending.delete(report.fingerprint);
+        opencodeReported = true;
+        return Object.freeze({ delivered: true, durable: true, applied: result.applied,
+          revision: result.revision });
+      }
+      reason = captured === handle && phase === "enrolled"
+        ? "durable-acknowledgment-unavailable" : "telemetry-unavailable";
+    }
+    return unavailable(reason);
+  };
   return Object.freeze({ start: () => closing ? Promise.resolve(false) : start(), ...accounting,
-    status() { return Object.freeze({ phase, usage: accounting.accountingStatus(),
+    status() { return Object.freeze({ phase, usage: opencodeReported
+        ? "completed-message-external-reported" : accounting.accountingStatus(),
       run: handle?.run, epoch: handle?.epoch, sourceEnd: endState }); },
     captureHelperObservation(state) {
       if (phase !== "enrolled" || !states.has(state) || projectionMode === "pi") return Promise.resolve(undefined);
@@ -558,6 +614,33 @@ export function createPersistentTelemetryClient(options) {
           return { delivered: true, retired: true, durable: ended.durable === true };
         }
         return accepted ? { delivered: true, retired: result.retired } : unavailable();
+      });
+    },
+    opencodeObservation(input) {
+      const message = metadata.harness === "opencode"
+        ? opencodeMessage(input, metadata.external_session_id) : undefined;
+      if (!message) return Promise.resolve(unavailable("observation-unavailable"));
+      const fingerprint = JSON.stringify(message);
+      let report = opencodePending.get(fingerprint);
+      if (!report) {
+        if (opencodePending.size >= 16 || !Number.isSafeInteger(opencodeSequence + 1))
+          return Promise.resolve(unavailable("capacity"));
+        report = Object.freeze({ fingerprint, sequence: ++opencodeSequence, message });
+        opencodePending.set(fingerprint, report);
+      }
+      return enqueue(() => deliverOpenCode(report))
+        .then(result => result?.durable === true ? result
+          : unavailable(result?.reason ?? "telemetry-unavailable"));
+    },
+    flushOpenCode() {
+      if (opencodePending.size === 0)
+        return Promise.resolve(Object.freeze({ delivered: true, durable: true }));
+      return enqueue(async () => {
+        for (const report of [...opencodePending.values()]) {
+          const result = await deliverOpenCode(report);
+          if (result?.durable !== true) return result;
+        }
+        return Object.freeze({ delivered: true, durable: true });
       });
     },
     successor(instance) {

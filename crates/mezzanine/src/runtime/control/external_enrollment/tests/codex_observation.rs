@@ -456,6 +456,7 @@ async fn external_codex_session_end_retires_only_original_namespace() {
         mode: "observation".into(),
         baseline: false,
         observed_at: now,
+        completion_ms: None,
         model: mez_agent::ModelTokenUsageKey::new("fixture", "model"),
         counters: crate::storage::token_usage::ExternalCounters {
             input_tokens: 10,

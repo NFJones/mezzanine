@@ -1,8 +1,9 @@
 /** Client-local OpenCode TUI observer. The server event bus is not authority:
  * only this client's current route plus cached root metadata chooses a session.
  * No navigation, input/permission mutation, network client calls, messages/parts
- * reads or transcript access. Counter observations remain unavailable until
- * durable continuity is implemented. Module loading performs no I/O. */
+ * reads or transcript access. Finalized assistant counters use the shared
+ * restricted client's durable-ACK path; lifecycle coalescing never evicts them.
+ * Module loading performs no I/O. */
 import { randomUUID } from "node:crypto";
 import { createPersistentTelemetryClient, discoverPersistentRoute } from "./persistent_client.mjs";
 import { createOpenCodeObserver } from "./opencode_observer.mjs";
@@ -102,6 +103,25 @@ export function registerOpenCodeTuiObserver(api, options = {}) {
         if (!started) { disconnect(source); return; }
         source.cancelled = false;
         source.lossReason = undefined;
+        while (source.deferredUsage?.length) {
+          const delivered = typeof source.client?.opencodeObservation === "function"
+            ? await source.client.opencodeObservation(source.deferredUsage[0])
+            : { delivered: false, durable: false };
+          if (disposed || current !== source || selection(api)?.session !== source.session) {
+            source.client?.disconnect(); return;
+          }
+          if (delivered?.delivered !== true || delivered.durable !== true) {
+            disconnect(source); return;
+          }
+          source.deferredUsage.shift();
+        }
+        if (typeof source.client?.flushOpenCode === "function") {
+          const flushed = await source.client.flushOpenCode();
+          if (disposed || current !== source || selection(api)?.session !== source.session) {
+            source.client?.disconnect(); return;
+          }
+          if (flushed?.delivered !== true) { disconnect(source); return; }
+        }
         // Reuse exact wait identities; sample only actual current cache state,
         // never manufacture idle or re-read message/transcript history.
         const latest = selection(api);
@@ -127,7 +147,29 @@ export function registerOpenCodeTuiObserver(api, options = {}) {
     current = source;
     source.observer = createOpenCodeObserver(source.session, fact => {
       if (!associated(source)) return false;
-      if (fact.kind === "usage") return true; // no unsafe ordinary expense admission
+      if (fact.kind === "usage") {
+        if (source.cancelled) {
+          if (source.lossReason !== "transport") return false;
+          if ((source.deferredUsage ??= []).length >= 16) {
+            disconnect(source, "capacity"); return false;
+          }
+          source.deferredUsage.push(fact.message);
+          return true;
+        }
+        const queued = queue(source, async () => {
+          if (!associated(source) || !source.client) return;
+          if (source.cancelled) {
+            if (source.lossReason !== "transport") return;
+            if ((source.deferredUsage ??= []).length >= 16) { disconnect(source, "capacity"); return; }
+            source.deferredUsage.push(fact.message);
+            return;
+          }
+          const delivered = await source.client.opencodeObservation(fact.message);
+          if (delivered?.delivered !== true || delivered.durable !== true) disconnect(source);
+        });
+        if (!queued) disconnect(source, "capacity");
+        return queued;
+      }
       if (fact.kind === "unavailable") { disconnect(source, "capacity"); return false; }
       if (fact.kind !== "status") return true;
       if (fact.state === "retire") { source.cancelled = true; retire(source); return true; }

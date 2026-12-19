@@ -530,7 +530,7 @@ async fn qualify_installed_node_entry_result(
     let retired_rejected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let committed_reply_lost = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let cold_ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    if request_accounting || pi_loss || source_end || pi_source_end {
+    if opencode || request_accounting || pi_loss || source_end || pi_source_end {
         service.set_token_usage_store(crate::storage::token_usage::TokenUsageStore::new(
             directory.join("usage.sqlite"),
         ));
@@ -1064,6 +1064,47 @@ async fn qualify_installed_node_entry_result(
                     ("actual-model-a".to_string(), 20530),
                     ("actual-model-b".to_string(), 20520),
                 ])
+            );
+        }
+    }
+    if opencode {
+        // The installed TUI-only module delivered one completed AssistantMessage
+        // after route change, without fd3, token, or explicit session wrapper.
+        assert!(
+            binding
+                .enrollment
+                .as_ref()
+                .unwrap()
+                .completed_message_reports_seen
+        );
+        assert!(!binding.enrollment.as_ref().unwrap().request_reports_seen);
+        let totals: Vec<(u64, u64)> = exit
+            .service
+            .external_token_usage(None)
+            .values()
+            .map(|usage| (usage.input_tokens, usage.output_tokens))
+            .collect();
+        assert!(!totals.is_empty());
+        assert!(totals.contains(&(15, 11)));
+        assert_eq!(
+            exit.service.external_usage_reservation_counts_for_tests(),
+            (0, 0)
+        );
+        let database = rusqlite::Connection::open(directory.join("usage.sqlite")).unwrap();
+        for (table, expected) in [
+            ("external_usage_observations", 1_i64),
+            ("external_usage_streams", 1),
+            ("external_usage_sources", 2),
+            ("token_usage_events", 1),
+        ] {
+            assert_eq!(
+                database
+                    .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                        row.get::<_, i64>(0)
+                    })
+                    .unwrap(),
+                expected,
+                "unexpected durable {table} rows"
             );
         }
     }

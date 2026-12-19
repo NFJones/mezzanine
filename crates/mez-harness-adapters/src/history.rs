@@ -395,6 +395,56 @@ pub fn persistent_client_v6() -> Vec<u8> {
     include_bytes!("history/persistent_client_v6.mjs").to_vec()
 }
 
+/// Exact OpenCode TUI/client bytes shipped through revision 15.
+pub fn opencode_tui_v15() -> Vec<u8> {
+    include_bytes!("history/opencode_tui_v15.mjs").to_vec()
+}
+
+/// Exact shared transport shipped with Pi17/OpenCode15 settled receipts.
+pub fn persistent_client_v15() -> Vec<u8> {
+    include_bytes!("history/persistent_client_v15.mjs").to_vec()
+}
+
+/// Restores fixed shared-client bytes shipped through Pi19/OpenCode15 on both
+/// compiled adapter roots without consulting active source or receipt paths.
+pub fn freeze_shared_client_pre_usage(manifest: &mut super::installer::Manifest) {
+    for entry in &mut manifest.entries {
+        if matches!(
+            entry.path.as_str(),
+            "extensions/mezzanine/persistent_client.mjs"
+                | "plugins/mezzanine/persistent_client.mjs"
+        ) {
+            entry.artifact = super::reconciliation::Artifact::File {
+                bytes: persistent_client_v15(),
+            };
+        }
+    }
+}
+
+/// Restores only the fixed pre-revision-16 TUI payload for historical layouts.
+pub fn freeze_opencode_pre_usage_tui(manifest: &mut super::installer::Manifest) {
+    for entry in &mut manifest.entries {
+        if entry.path == "plugins/mezzanine/opencode_tui.mjs" {
+            entry.artifact = super::reconciliation::Artifact::File {
+                bytes: opencode_tui_v15(),
+            };
+        }
+    }
+}
+
+/// Restores fixed revision-14/15 TUI and shared-client bytes without consulting
+/// active source or receipt-supplied paths.
+pub fn freeze_opencode_pre_usage_surface(manifest: &mut super::installer::Manifest) {
+    freeze_opencode_pre_usage_tui(manifest);
+    for entry in &mut manifest.entries {
+        if entry.path == "plugins/mezzanine/persistent_client.mjs" {
+            entry.artifact = super::reconciliation::Artifact::File {
+                bytes: persistent_client_v15(),
+            };
+        }
+    }
+}
+
 /// Exact shared transport deployed with Pi13/OpenCode11, before durable end.
 /// Only fixed compiled client slots can be frozen, never receipt-provided paths.
 pub fn freeze_pre_end_transport(manifest: &mut super::installer::Manifest) {
@@ -682,6 +732,14 @@ mod tests {
             (
                 include_bytes!("history/persistent_client_v6.mjs").as_slice(),
                 "68db5b7859b9a98607abdf2410bec1e56324e158cf45746898ef30a8cd3c2d4c",
+            ),
+            (
+                include_bytes!("history/opencode_tui_v15.mjs").as_slice(),
+                "9289e29be13f0e1d07102fee76402aaf895c919ecfbda074ca532fa0afbbd536",
+            ),
+            (
+                include_bytes!("history/persistent_client_v15.mjs").as_slice(),
+                "5997efdb4dc98f6f34140bfe4be189645f48d2e4407d654e951f77c35c6fe206",
             ),
             (
                 PI_ENTRY_V3,

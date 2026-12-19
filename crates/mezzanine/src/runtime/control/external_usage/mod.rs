@@ -26,6 +26,8 @@ use mez_agent::{ModelTokenUsage, ModelTokenUsageKey};
 
 /// Typed terminal ACKs share reservations, never another owner's projection.
 mod copilot_terminal;
+/// Ordinary enrolled OpenCode finalized-message observations.
+mod opencode;
 
 const MAX_PROJECTED_STREAMS: usize = 4096;
 const MAX_IN_FLIGHT: usize = 32;
@@ -158,6 +160,9 @@ pub(crate) struct ExternalUsageWork {
     /// The original report/stream reservation remains unchanged; no new source
     /// or request-marker authority is inferred from this migration candidate.
     opencode_handoff: Option<crate::integrations::bootstrap::opencode::CompletedObservation>,
+    /// Native source-wide completed-message observation requiring sealed worker
+    /// publication before its durable acknowledgment is exposed.
+    native_observation: bool,
     /// Fixed native terminal scope; generic storage dispatch must reject it.
     copilot_terminal: Option<copilot_terminal::TerminalScope>,
     /// Only actual native storage work can publish a durable completion.
@@ -296,6 +301,15 @@ impl ExternalUsageWork {
                 self.now,
             )?;
             return self.publish(commit, Some(group));
+        }
+        if self.native_observation {
+            if self.report.mode != "observation" || self.request_marker.is_some() {
+                return Err(MezError::conflict(
+                    "OpenCode native observation report changed",
+                ));
+            }
+            let commit = self.store.ingest_external(&self.report, self.now)?;
+            return self.publish(commit, None);
         }
         self.store.ingest_external(&self.report, self.now)
     }
@@ -536,6 +550,7 @@ impl RuntimeSessionService {
             mode: super::external_agents::text(&params, "mode", 16)?,
             baseline,
             observed_at,
+            completion_ms: None,
             model: ModelTokenUsageKey::new(
                 super::external_agents::text(&params, "provider", 128)?,
                 super::external_agents::text(&params, "model", 128)?,
@@ -580,6 +595,7 @@ impl RuntimeSessionService {
             socket_precommit_retry: false,
             projection_id: None,
             opencode_handoff: pair,
+            native_observation: false,
             copilot_terminal: None,
             published: Arc::new(OnceLock::new()),
             #[cfg(test)]
@@ -693,6 +709,7 @@ impl RuntimeSessionService {
             mode: "observation".into(),
             baseline: false,
             observed_at,
+            completion_ms: None,
             model: ModelTokenUsageKey::new(
                 super::external_agents::text(params, "provider", 128)?,
                 super::external_agents::text(params, "model", 128)?,
@@ -727,6 +744,7 @@ impl RuntimeSessionService {
             socket_precommit_retry: false,
             projection_id: None,
             opencode_handoff: None,
+            native_observation: false,
             copilot_terminal: None,
             published: Arc::new(OnceLock::new()),
             #[cfg(test)]
@@ -879,7 +897,10 @@ impl RuntimeSessionService {
                     ))
                 }
             })
-        } else if work.request_marker.is_some() || work.opencode_handoff.is_some() {
+        } else if work.request_marker.is_some()
+            || work.opencode_handoff.is_some()
+            || work.native_observation
+        {
             result.and_then(|commit| {
                 if work.published.get().is_some_and(|publication| {
                     publication.commit == commit
@@ -901,7 +922,9 @@ impl RuntimeSessionService {
                 .origins
                 .remove(&(work.admitted_report.owner.clone(), marker.clone()));
         }
-        if work.request_marker.is_some() && result.is_ok() {
+        let request_reported = work.request_marker.is_some();
+        let completed_reported = work.native_observation;
+        if (request_reported || completed_reported) && result.is_ok() {
             for binding in self.control.external_agents_mut().bindings.values_mut() {
                 if !binding.retired
                     && binding.accounting_owner == work.report.owner
@@ -909,7 +932,12 @@ impl RuntimeSessionService {
                     && binding.process.same_incarnation(&work.process)
                     && let Some(enrollment) = &mut binding.enrollment
                 {
-                    enrollment.request_reports_seen = true;
+                    if request_reported {
+                        enrollment.request_reports_seen = true;
+                    }
+                    if completed_reported {
+                        enrollment.completed_message_reports_seen = true;
+                    }
                 }
             }
             self.refresh_external_source_diagnostics_for_owner(&work.report.owner);

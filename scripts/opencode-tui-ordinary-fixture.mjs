@@ -39,6 +39,14 @@ try {
   await settle();
   emit({ type: "session.status", properties: { sessionID: "session-b", status: { type: "busy" } } });
   await settle();
+  emit({ type: "message.updated", properties: { info: {
+    sessionID: "session-b", role: "assistant", id: "msg-ordinary",
+    providerID: "offline-provider", modelID: "offline-model",
+    time: { completed: Date.now() - 1000 },
+    tokens: { input: 10, output: 7, reasoning: 4, cache: { read: 2, write: 3 }, total: 999 },
+    cost: 123, path: { cwd: "PRIVATE_PATH" }, content: "PRIVATE_CONTENT",
+  } } });
+  await settle();
   controller.abort();
   await settle();
 } finally { controller.abort(); clearTimeout(lifetime); }

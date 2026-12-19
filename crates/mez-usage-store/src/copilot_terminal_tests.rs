@@ -50,6 +50,7 @@ pub(super) fn report(owner: &str, uid: u32, call: &str, time: u64) -> ExternalUs
         mode: "observation".into(),
         baseline: false,
         observed_at: time,
+        completion_ms: None,
         model: mez_agent::ModelTokenUsageKey::new("copilot", "fixture-model"),
         counters: ExternalCounters {
             input_tokens: 10,

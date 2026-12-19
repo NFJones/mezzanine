@@ -8,6 +8,7 @@ mod curated_request_client;
 mod curated_usage;
 mod curated_usage_gaps;
 mod helper_accounting;
+mod opencode_ordinary;
 mod root_replacement;
 mod settlement;
 mod source_activation;

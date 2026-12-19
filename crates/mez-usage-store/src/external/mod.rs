@@ -224,6 +224,9 @@ pub struct ExternalUsageReport {
     pub baseline: bool,
     /// Observation time used for rolling windows and replay eligibility.
     pub observed_at: u64,
+    /// Optional exact upstream completion milliseconds for immutable fingerprint
+    /// conflict detection; never persisted or inferred for older reports.
+    pub completion_ms: Option<u64>,
     /// Normalized model identity, immutable within the epoch.
     pub model: ModelTokenUsageKey,
     /// Allowlisted inclusive counters, never raw vendor telemetry.
@@ -551,6 +554,11 @@ impl TokenUsageStore {
         if let Some(project) = &report.project {
             payload["project"] = serde_json::json!(project.as_str());
         }
+        if let Some(completion_ms) = report.completion_ms
+            && legacy.is_none()
+        {
+            payload["completion_ms"] = serde_json::json!(completion_ms);
+        }
         if observation {
             // Layout/arrival sequence is not incurred-expense identity. Native
             // admission still owns owner/harness/project; stored IDs grant no rights.
@@ -724,6 +732,28 @@ impl TokenUsageStore {
                     "external completed request lost its observation evidence",
                 ));
             }
+            // Ordinary OpenCode completed-message identities are stable across
+            // fresh producer enrollments. Never recharge a historical message
+            // under another durable owner; exact same-owner replay already
+            // returned above, and changed payloads conflict.
+            if report.harness == "opencode" && report.completion_ms.is_some() && legacy.is_none() {
+                let foreign: Option<String> = tx
+                    .query_row(
+                        "SELECT owner FROM external_usage_observations
+                         WHERE event_id=?1 AND owner<>?2
+                         UNION ALL
+                         SELECT owner FROM external_usage_legacy_messages
+                         WHERE event_id=?1 AND owner<>?2 LIMIT 1",
+                        params![report.event_id, report.owner],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if foreign.is_some() {
+                    return Err(MezError::conflict(
+                        "OpenCode completed message already observed under another source",
+                    ));
+                }
+            }
             let owner_count: i64 = tx.query_row(
                 "SELECT count(*) FROM external_usage_observations WHERE owner=?1",
                 [&report.owner],
@@ -749,6 +779,34 @@ impl TokenUsageStore {
                     },
                     group,
                 );
+            }
+        }
+        if !observation
+            && report.harness == "opencode"
+            && let Some(digest) = report.epoch.strip_prefix("opencode-message:")
+            && digest.len() == 64
+            && digest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            let existing: Option<String> = tx
+                .query_row(
+                    "SELECT owner FROM external_usage_legacy_messages WHERE event_id=?1",
+                    [digest],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(owner) = existing {
+                if owner != report.owner {
+                    return Err(MezError::conflict(
+                        "OpenCode legacy message already committed under another source",
+                    ));
+                }
+            } else {
+                tx.execute(
+                    "INSERT INTO external_usage_legacy_messages(event_id,owner) VALUES(?1,?2)",
+                    params![digest, report.owner],
+                )?;
             }
         }
         // Each admitted report also maintains long-lived-session retention.

@@ -1323,8 +1323,8 @@ approve, call remote client APIs, read message/part/transcript history or fabric
 unknown idle/completion. Cached wait IDs and bounded resolved history MUST remain
 content-free. A 250ms unreferenced cache sampler MAY detect silent route changes;
 bounded source handoff and one process-owned finalizer MUST not block vendor
-disposal. Lifecycle status may coalesce; ordinary expense MUST remain unavailable
-until durable source continuity is implemented. Transport recovery MUST retain
+disposal. Lifecycle status may coalesce; finalized assistant-message expense MUST
+NOT be silently coalesced or evicted by lifecycle delivery. Transport recovery MUST retain
 exact instance/wait identity and have finite retry bounds, never replay provider
 work. Unsupported TUI API/disabled vendor policy remains explicit unavailable.
 Ordinary OpenCode integration MUST preserve vendor options, disabled policy and
@@ -1336,6 +1336,24 @@ replay provider work. Retained strict protocol fixtures do not prove enrollment.
 Finalized assistant-message coverage MUST exclude ambiguous counters, tool parts,
 auxiliary expense and costs rather than fabricate completeness. Telemetry loss
 MUST NOT terminate/restart the vendor or override child exit status.
+The restricted ordinary OpenCode completed-message ingress MUST require the exact
+live enrolled Unix producer, current credential/generation, registered bound
+session, durable mapped native source owner and frozen project attribution. It
+MUST accept only the strict allowlisted assistant completion fields (stable
+message identity, provider/model, completion time and evidenced disjoint input/
+output/reasoning/cache counters), reapply the checked inclusive normalization,
+derive the source-wide observation identity from bound session and message ID,
+and commit through the existing native observation ledger and off-actor worker.
+Repeated exact reports MUST acknowledge durably without new expense; changed
+finalized payloads or attribution for the same identity MUST conflict. The
+ordinary path MUST NOT create a request marker, adopt a legacy per-message
+checkpoint, import historical messages or charge StepFinishPart/message fragments/
+aggregate totals. The shared client MUST deliver each finalized message with a
+typed durable acknowledgment, at most two exchanges for that same frozen report
+per call, bounded in-process retained outcomes across reconnects (at most 16),
+and explicit unavailable outcomes on capacity/outage/conflict; lifecycle
+coalescing MUST NOT consume that expense allowance. A committed report exposes
+`completed-message-external-reported` coverage, not request-bound or invoice proof.
 The best-effort Codex lifecycle projection MUST accept evidenced fields without
 an exact version gate, discard callback content/counters and reject ambiguous
 top-level identity keys under finite byte/member bounds. Exact main-session
@@ -1973,7 +1991,9 @@ Unreported sources remain unavailable; actually committed request reports expose
 `request-bound-external-reported` coverage, not exhaustive accounting. Vendor
 producers and broader cross-process resume/fork attachment qualification remain
 separate work; legacy launch migration does not qualify an ordinary native
-OpenCode counter producer.
+OpenCode counter producer. Ordinary enrolled OpenCode finalized-message reports
+use the separate source-wide completed-message ingress above, never the legacy
+launch layout or its checkpoint adoption.
 Same-client socket reconnect after a committed-but-lost usage acknowledgment
 MUST retain the original ticket, normalized report, source witness, admission
 time and origin. Retry MUST freshly qualify that same native source; a durable
@@ -17536,6 +17556,18 @@ exposure-release port until actual worker retirement and durable evidence
 transfer are connected. It MUST NOT advertise working finite budgets or enable
 production assembly before physical-send, fair waiting, receipt and retirement
 integration is complete.
+
+Telemetry schema20 retains schema19 and adds only (a) the event-id index over
+`external_usage_observations` and (b) the
+`external_usage_legacy_messages(event_id, owner)` table, so delta-only legacy
+OpenCode completed-message charges are also fenced across fresh owners.
+Migration MUST preserve every prior row and MUST NOT infer expense or continuity
+from either addition. Ordinary OpenCode
+completed-message observations with exact completion milliseconds MUST reject a
+stable message identity already committed under another durable source owner,
+rather than recharging it under a fresh enrollment or layout. Same-owner exact
+replay remains inert and changed finalized payloads conflict; the index grants no
+authority and does not waive native source or request provenance checks.
 
 Conversation metadata6 MAY carry an immutable exact budget membership reference;
 versions1–5 MUST NOT acquire that meaning from an unexpected new field. A

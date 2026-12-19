@@ -1077,6 +1077,7 @@ fn fixture_for(harness: &str) -> (TokenUsageStore, ExternalUsageReport) {
             mode: "observation".into(),
             baseline: false,
             observed_at: 100,
+            completion_ms: None,
             model: ModelTokenUsageKey::new("fixture", "model"),
             counters: ExternalCounters {
                 input_tokens: 1,
@@ -1125,6 +1126,124 @@ fn external_observation_many_messages_use_one_stream_and_replay_once() {
             )
             .unwrap(),
         4097
+    );
+    drop(connection);
+    std::fs::remove_dir_all(store.path().parent().unwrap()).unwrap();
+}
+
+/// A stable OpenCode completed-message identity cannot recharge under a fresh
+/// durable owner after a producer/session restart. Same-owner replay remains
+/// inert; cross-owner historical replay fails without adding expense.
+#[test]
+fn opencode_completed_message_cross_owner_replay_rejects_recharge() {
+    let (store, mut report) = fixture_for("opencode");
+    report.completion_ms = Some(100_001);
+    let first = store.ingest_external(&report, 100).unwrap();
+    assert!(first.applied);
+    let replay = store.ingest_external(&report, 100).unwrap();
+    assert!(!replay.applied);
+
+    let key = ExternalSourceKey::from_native(
+        "opencode",
+        NativeSourceWitness {
+            boot: "01234567-89ab-cdef-0123-456789abcdef",
+            uid: 42,
+            root: (100, 2),
+            producer: (202, 100, 4),
+            kind: NativeSourceKind::Socket,
+            session: "fixture",
+        },
+    )
+    .unwrap();
+    let foreign_owner = store.external_source_owner(&key).unwrap();
+    assert_ne!(foreign_owner, report.owner);
+    report.owner = foreign_owner;
+    let error = store.ingest_external(&report, 100).unwrap_err();
+    assert!(matches!(error, crate::UsageStoreError::Conflict(_)));
+    let connection = store.open().unwrap();
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT count(*) FROM external_usage_observations",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT sum(input_tokens) FROM token_usage_events",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+        1
+    );
+    drop(connection);
+    std::fs::remove_dir_all(store.path().parent().unwrap()).unwrap();
+}
+
+/// Legacy explicit-launch completion adoption writes the same source-wide
+/// observation identity. A fresh ordinary owner cannot recharge that message.
+#[test]
+fn opencode_legacy_charge_fences_fresh_owner_recharge() {
+    let (store, mut report) = fixture_for("opencode");
+    report.completion_ms = Some(100_001);
+    let mut legacy = report.clone();
+    legacy.mode = "delta".into();
+    legacy.epoch = format!("opencode-message:{}", report.event_id);
+    legacy.event_id = "completed:100001".into();
+    legacy.completion_ms = None;
+    let legacy_commit = store.ingest_external(&legacy, 100).unwrap();
+    assert!(legacy_commit.applied);
+
+    let key = ExternalSourceKey::from_native(
+        "opencode",
+        NativeSourceWitness {
+            boot: "01234567-89ab-cdef-0123-456789abcdef",
+            uid: 42,
+            root: (100, 2),
+            producer: (303, 100, 5),
+            kind: NativeSourceKind::Socket,
+            session: "fixture",
+        },
+    )
+    .unwrap();
+    let foreign_owner = store.external_source_owner(&key).unwrap();
+    assert_ne!(foreign_owner, report.owner);
+    let mut ordinary = report.clone();
+    ordinary.owner = foreign_owner;
+    let error = store.ingest_external(&ordinary, 100).unwrap_err();
+    assert!(matches!(error, crate::UsageStoreError::Conflict(_)));
+    let adopted = store
+        .ingest_admitted_legacy_opencode_with_group(&report, &legacy, 100)
+        .unwrap()
+        .0;
+    assert!(!adopted.applied);
+    let error = store.ingest_external(&ordinary, 100).unwrap_err();
+    assert!(matches!(error, crate::UsageStoreError::Conflict(_)));
+    let connection = store.open().unwrap();
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT count(*) FROM external_usage_observations",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT sum(input_tokens) FROM token_usage_events",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+        1
     );
     drop(connection);
     std::fs::remove_dir_all(store.path().parent().unwrap()).unwrap();

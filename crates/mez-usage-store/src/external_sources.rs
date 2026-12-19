@@ -647,6 +647,7 @@ mod tests {
                 mode: "delta".into(),
                 baseline: false,
                 observed_at: 100,
+                completion_ms: None,
                 model: mez_agent::ModelTokenUsageKey::new("fixture", "model"),
                 counters: super::super::ExternalCounters {
                     input_tokens: 7,

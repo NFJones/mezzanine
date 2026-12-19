@@ -114,6 +114,23 @@ impl Observation {
     }
 }
 impl Message {
+    /// Converts one already-bounded assistant completion into the native
+    /// source-wide observation layout used by ordinary enrolled producers.
+    /// The caller supplies the server-owned owner/project; no request marker,
+    /// lifecycle authority or historical cutoff is inferred here.
+    pub(crate) fn completed_observation(
+        &self,
+        session: &str,
+        owner: &str,
+        project: Option<crate::storage::token_usage::AccountingProjectId>,
+    ) -> Result<Option<opencode::CompletedObservation>> {
+        if self.session != session || self.role != "assistant" {
+            return Ok(None);
+        }
+        let bytes = serde_json::to_vec(self).map_err(|_| unavailable())?;
+        opencode::completed_observation("best-effort", session, owner, project, &bytes)
+    }
+
     /// Produces immutable checked expense evidence only after the launch cutoff.
     /// Historical completed snapshots cannot recharge under a fresh owner.
     pub(crate) fn report(

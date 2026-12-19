@@ -85,6 +85,7 @@ pub(super) fn report(owner: &str) -> ExternalUsageReport {
         mode: "observation".into(),
         baseline: false,
         observed_at: 101,
+        completion_ms: None,
         model: mez_agent::ModelTokenUsageKey::new("fixture", "model"),
         counters: ExternalCounters {
             input_tokens: 10,

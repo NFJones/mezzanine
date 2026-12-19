@@ -368,14 +368,14 @@ frozen_recovery_cases! {
     "pi" => {
         frozen_recovery_pi_02_08: 2..=8,
         frozen_recovery_pi_09_13: 9..=13,
-        frozen_recovery_pi_14_18: 14..=18,
+        frozen_recovery_pi_14_19: 14..=19,
     },
     "opencode" => {
         frozen_recovery_opencode_01_06: 1..=6,
         frozen_recovery_opencode_07_08: 7..=8,
         frozen_recovery_opencode_09_10: 9..=10,
         frozen_recovery_opencode_11_12: 11..=12,
-        frozen_recovery_opencode_13_14: 13..=14,
+        frozen_recovery_opencode_13_15: 13..=15,
     },
 }
 
@@ -384,13 +384,13 @@ fn frozen_recovery_history(harness: &str) -> (Manifest, Vec<Manifest>) {
     let history = super::super::compiled_history(&current);
     assert_eq!(
         history.len(),
-        if harness == "pi" { 17 } else { 38 },
+        if harness == "pi" { 18 } else { 42 },
         "all frozen targets must remain qualified for {harness}"
     );
     if harness == "pi" {
-        assert_eq!(current.revision, 19);
-        assert_eq!(history[0].revision, 18);
-        assert!((2..=18).all(|revision| history.iter().any(|target| target.revision == revision)));
+        assert_eq!(current.revision, 20);
+        assert_eq!(history[0].revision, 19);
+        assert!((2..=19).all(|revision| history.iter().any(|target| target.revision == revision)));
     }
     assert!(history.iter().any(|target| target.revision == 9));
     (current, history)

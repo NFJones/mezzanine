@@ -1,7 +1,7 @@
 /** Offline documented/local-schema plugin observations; no vendor processes. */
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createOpenCodeObserver } from "../crates/mezzanine/src/integrations/bootstrap/opencode_observer.mjs";
+import { createOpenCodeObserver } from "../crates/mez-harness-adapters/src/opencode_observer.mjs";
 
 test("bounded wait history reports loss once and malformed callbacks stay neutral", async () => {
   const items = [];

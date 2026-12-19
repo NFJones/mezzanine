@@ -323,7 +323,7 @@ fn initialize_schema(connection: &Connection, deadline: std::time::Instant) -> R
                  PRAGMA user_version = 1;",
             )?;
         }
-        1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18
+        1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19
         | SCHEMA_VERSION => {}
         future if future > SCHEMA_VERSION => {
             return Err(MezError::invalid_state(format!(
@@ -485,6 +485,16 @@ fn initialize_schema(connection: &Connection, deadline: std::time::Instant) -> R
         super::budget::initialize_retirement_schema(&transaction)?;
         transaction.execute_batch("PRAGMA user_version=19;")?;
     }
+    if version < 20 {
+        transaction.execute_batch(
+            "CREATE INDEX IF NOT EXISTS external_usage_observations_event
+             ON external_usage_observations(event_id);
+             CREATE TABLE IF NOT EXISTS external_usage_legacy_messages (
+                 event_id TEXT PRIMARY KEY NOT NULL CHECK(length(event_id)=64),
+                 owner TEXT NOT NULL CHECK(length(owner)=36));
+             PRAGMA user_version=20;",
+        )?;
+    }
     transaction.commit()?;
     Ok(())
 }
@@ -571,6 +581,52 @@ mod initialization_tests {
         std::fs::remove_dir_all(store.path().parent().unwrap()).unwrap();
         assert!(owned_writer);
         assert_eq!(version, 0);
+    }
+
+    /// A genuine schema-19 ledger upgrades by adding only the event-id index,
+    /// preserving existing native expense rows while enabling replay fencing.
+    #[test]
+    fn schema19_upgrade_adds_event_index_and_preserves_expense() {
+        let store = fresh_store();
+        let connection = store.open().unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO token_usage_events(id,observed_at,provider,model,input_tokens,output_tokens,reasoning_tokens,cached_input_tokens,cache_write_input_tokens,harness,reasoning_known,event_source)
+                 VALUES('legacy-expense',1,'provider','model',7,3,1,NULL,NULL,'mez',0,'native');
+                 DROP INDEX external_usage_observations_event;
+                 PRAGMA user_version=19;",
+            )
+            .unwrap();
+        drop(connection);
+        let migrated = store.open().unwrap();
+        assert_eq!(
+            migrated
+                .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            SCHEMA_VERSION
+        );
+        assert_eq!(
+            migrated
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type='index' AND name='external_usage_observations_event'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            migrated
+                .query_row(
+                    "SELECT input_tokens FROM token_usage_events WHERE id='legacy-expense'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+            7
+        );
+        drop(migrated);
+        std::fs::remove_dir_all(store.path().parent().unwrap()).unwrap();
     }
 
     /// An actually old schema behind a persistent WAL writer remains a bounded

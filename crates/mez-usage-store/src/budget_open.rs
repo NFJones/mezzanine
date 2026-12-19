@@ -8,16 +8,16 @@ use rusqlite::{Connection, OpenFlags};
 
 use crate::UsageStoreError;
 
-/// Current usage ledger schema. Version 19 retains grants while atomically
-/// recording their terminal receipt-qualified local retirement.
-pub const SCHEMA_VERSION: i64 = 19;
+/// Current usage ledger schema. Version 20 retains version-19 grants and adds
+/// the event-id index used for cross-owner OpenCode replay fencing.
+pub const SCHEMA_VERSION: i64 = 20;
 
-/// Opens the existing schema-19 ledger for budget transactions.
+/// Opens the existing current schema ledger for budget transactions.
 pub fn open_budget(path: &Path) -> Result<Connection, UsageStoreError> {
     open_budget_mode(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
 }
 
-/// Opens the existing schema-19 ledger read-only for ACK reconciliation.
+/// Opens the existing current schema ledger read-only for ACK reconciliation.
 pub fn open_budget_query(path: &Path) -> Result<Connection, UsageStoreError> {
     open_budget_mode(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
 }

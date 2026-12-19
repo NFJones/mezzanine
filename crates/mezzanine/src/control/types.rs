@@ -394,6 +394,7 @@ pub(crate) const PRIMARY_CONTROL_METHODS: &[&str] = &[
     "agent/external/copilot-usage-gap",
     "agent/external/cursor-observe",
     "agent/external/pi-observation",
+    "agent/external/opencode-observation",
     "client/list",
     "client/detach",
     "client/set_layout_owner",

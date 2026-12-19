@@ -7,7 +7,7 @@ import { mkdtempSync, chmodSync, rmSync, writeFileSync, existsSync } from "node:
 import { spawn } from "node:child_process";
 import { resolve, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createPersistentTelemetryClient, discoverPersistentRoute } from "../crates/mezzanine/src/integrations/bootstrap/persistent_client.mjs";
+import { createPersistentTelemetryClient, discoverPersistentRoute } from "../crates/mez-harness-adapters/src/persistent_client.mjs";
 
 const helper = process.env.MEZ_TEST_HELPER_BINARY ?? resolve(fileURLToPath(new URL("../target/debug/mez", import.meta.url)));
 assert(isAbsolute(helper) && existsSync(helper), "offline shared-client fixture requires an existing absolute built mez helper (MEZ_TEST_HELPER_BINARY)");
@@ -1026,5 +1026,84 @@ test("first actual Pi gap after resume uses ordinal1 and lost ACK remains failed
     assert.equal(f.requests.filter(request => request.method.endsWith("pi-observation")).length, 1, "recovery fabricated baseline callback");
     assert.equal((await client.piObservation({ type: "usage_gap", reason: "durable-acknowledgment" })).delivered, false);
     assert.equal(f.requests.at(-1).params.sequence, 1); assert.equal(client.status().phase, "connection-lost");
+  } finally { client.detach(); await f.close(); }
+});
+
+/** OpenCode completed messages use an independent durable-ACK path. A lost
+ * reply is retried once with the same message/ordinal; lifecycle pressure and
+ * reconnect flush never manufacture a second report or expose content. */
+test("OpenCode completed message retries same report after lost ACK and flushes after reconnect", async () => {
+  let admissions = 0;
+  let observations = 0;
+  let outage = false;
+  const f = await fixture((request, socket) => {
+    if (request.method === "agent/external/enroll") {
+      if (outage) { socket.destroy(); return; }
+      admissions++;
+      if (admissions === 1) return enrollment(request, 7, 1);
+      return { ...enrollment(request, 8, 2), launch_token: "d".repeat(43), observer_witness: "e".repeat(64), recovery: { kind: "same-live-source", next_sequence: 1 } };
+    }
+    if (request.method === "agent/external/opencode-observation") {
+      observations++;
+      if (observations === 1) { socket.destroy(); return; }
+      return { accepted: true, durable: true, applied: observations === 2, revision: 1,
+        coverage: { source: "external-reported", reasoning_known: true } };
+    }
+    return { changed: true, sequence: request.params.sequence };
+  });
+  const client = createPersistentTelemetryClient({ ...f.options, harness: "opencode" });
+  try {
+    assert.equal(await client.start(), true);
+    const message = { role: "assistant", sessionID: "session-a", id: "msg-1",
+      providerID: "offline-provider", modelID: "offline-model", time: { completed: 1000 },
+      tokens: { input: 10, output: 7, reasoning: 4, cache: { read: 2, write: 3 }, total: 999 },
+      cost: 123, path: { cwd: "PRIVATE_PATH" }, content: "PRIVATE_CONTENT" };
+    const result = await client.opencodeObservation(message);
+    assert.equal(result.delivered, true); assert.equal(result.durable, true);
+    assert.equal(result.applied, true); assert.equal(result.revision, 1);
+    assert.equal(client.status().usage, "completed-message-external-reported");
+    const sent = f.requests.filter(request => request.method === "agent/external/opencode-observation");
+    assert.equal(sent.length, 2);
+    const strip = ({ launch_token, generation, ...frozen }) => frozen;
+    assert.deepEqual(strip(sent[0].params), strip(sent[1].params));
+    assert.notEqual(sent[0].params.launch_token, sent[1].params.launch_token);
+    assert.equal(sent[0].params.sequence, 1);
+    assert.deepEqual(sent[0].params.message, { role: "assistant", sessionID: "session-a", id: "msg-1",
+      providerID: "offline-provider", modelID: "offline-model", time: { completed: 1000 },
+      tokens: { input: 10, output: 7, reasoning: 4, cache: { read: 2, write: 3 } } });
+    assert(!JSON.stringify(f.requests).includes("PRIVATE"));
+
+    // A second distinct message is retained across an outage and flushed on reconnect.
+    client.disconnect();
+    outage = true;
+    const second = { ...message, id: "msg-2", time: { completed: 2000 } };
+    assert.equal((await client.opencodeObservation(second)).delivered, false);
+    outage = false;
+    assert.equal(await client.start(), true);
+    assert.equal((await client.flushOpenCode()).delivered, true);
+    const flushed = f.requests.filter(request => request.method === "agent/external/opencode-observation");
+    assert.equal(flushed.length, 3);
+    assert.equal(flushed.at(-1).params.message.id, "msg-2");
+    assert.equal(flushed.at(-1).params.sequence, 2);
+  } finally { client.detach(); await f.close(); }
+});
+
+test("OpenCode observation rejects foreign or ambiguous snapshots without transport", async () => {
+  const f = await fixture(request => request.method === "agent/external/enroll" ? enrollment(request)
+    : { accepted: true, durable: true, applied: true, revision: 1,
+      coverage: { source: "external-reported", reasoning_known: true } });
+  const client = createPersistentTelemetryClient({ ...f.options, harness: "opencode" });
+  try {
+    assert.equal(await client.start(), true);
+    const before = f.requests.length;
+    for (const message of [
+      { role: "user", sessionID: "session-a", id: "m", providerID: "p", modelID: "m", time: { completed: 1 }, tokens: { input: 1, output: 1, reasoning: 1, cache: { read: 1, write: 1 } } },
+      { role: "assistant", sessionID: "foreign", id: "m", providerID: "p", modelID: "m", time: { completed: 1 }, tokens: { input: 1, output: 1, reasoning: 1, cache: { read: 1, write: 1 } } },
+      { role: "assistant", sessionID: "session-a", id: "m", providerID: "p", modelID: "m", time: { completed: 1 }, tokens: { input: -1, output: 1, reasoning: 1, cache: { read: 1, write: 1 } } },
+      { role: "assistant", sessionID: "session-a", id: "m", providerID: "p", modelID: "m", time: {}, tokens: { input: 1, output: 1, reasoning: 1, cache: { read: 1, write: 1 } } },
+    ]) {
+      assert.equal((await client.opencodeObservation(message)).delivered, false);
+    }
+    assert.equal(f.requests.length, before);
   } finally { client.detach(); await f.close(); }
 });

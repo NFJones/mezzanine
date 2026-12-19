@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import test from "node:test";
-import { createOpenCodeStreamPlugin } from "../crates/mezzanine/src/integrations/bootstrap/opencode_entry.mjs";
+import { createOpenCodeStreamPlugin } from "../crates/mez-harness-adapters/src/opencode_entry.mjs";
 
 test("entry opens only after matched root metadata and exports no content", async () => {
   const frames = [];

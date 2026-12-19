@@ -201,6 +201,7 @@ impl TokenUsageStore {
                     mode: "observation".into(),
                     baseline: false,
                     observed_at: 1,
+                    completion_ms: None,
                 };
                 if external_usage_stream_id(&owner, &external_observation_epoch(&report)?)? != id {
                     return Err(MezError::conflict(
@@ -298,6 +299,7 @@ mod tests {
                 mode: "observation".into(),
                 baseline: false,
                 observed_at: 100,
+                completion_ms: None,
                 model: mez_agent::ModelTokenUsageKey {
                     provider: "fixture".into(),
                     model: model.into(),

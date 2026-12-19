@@ -66,7 +66,7 @@ fn pi_usage_revision9_upgrade_and_repair_preserve_exact_owned_history() {
     let previous = historical_manifest();
     let current = candidate_manifest();
     assert_eq!(previous.revision, 9);
-    assert_eq!(current.revision, 19);
+    assert_eq!(current.revision, 20);
     assert_eq!(previous.entries.len(), 10);
     let revision10 = historical_usage_manifest();
     assert_eq!(revision10.revision, 10);
@@ -218,10 +218,10 @@ fn pi_revision13_history_preserves_frozen_slots_and_rejects_tampered_authority()
         }
     }
     let history = super::super::compiled_history(&current);
-    assert_eq!(history.len(), 17);
+    assert_eq!(history.len(), 18);
     assert_eq!(
         history.iter().map(|item| item.revision).collect::<Vec<_>>(),
-        (2..=18).rev().collect::<Vec<_>>()
+        (2..=19).rev().collect::<Vec<_>>()
     );
     for manifest in std::iter::once(current).chain(history) {
         for index in 0..manifest.entries.len() {
@@ -293,7 +293,7 @@ fn pi_auxiliary_revision18_preserves_frozen_revision17_ownership() {
 fn pi_redisclosure_revision19_preserves_frozen_revision18_ownership() {
     use sha2::Digest;
     let previous = historical_redisclosure_manifest();
-    let current = candidate_manifest();
+    let current = historical_client_manifest();
     assert_eq!(previous.revision, 18);
     assert_eq!(current.revision, 19);
     assert!(super::super::compiled_history(&current).contains(&previous));
@@ -312,4 +312,14 @@ fn pi_redisclosure_revision19_preserves_frozen_revision18_ownership() {
         .map(|entry| entry.path.as_str())
         .collect::<Vec<_>>();
     assert_eq!(changed, ["extensions/mezzanine/pi_usage.mjs"]);
+    let latest = candidate_manifest();
+    assert_eq!(latest.revision, 20);
+    assert!(super::super::compiled_history(&latest).contains(&current));
+    let changed = latest
+        .entries
+        .iter()
+        .filter(|entry| !current.entries.contains(entry))
+        .map(|entry| entry.path.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(changed, ["extensions/mezzanine/persistent_client.mjs"]);
 }

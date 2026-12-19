@@ -437,6 +437,7 @@ impl RuntimeSessionService {
                 harness: work.harness.clone(),
                 version: work.version.clone(),
                 expires: current_unix_seconds().saturating_add(60),
+                enrolled_at_unix_seconds: current_unix_seconds(),
                 registration: None,
                 retired: false,
                 accounting_owner: work
@@ -449,6 +450,7 @@ impl RuntimeSessionService {
                     producer: producer.clone(),
                     usage_owner_is_durable: work.source_owner.get().is_some_and(Option::is_some),
                     request_reports_seen: false,
+                    completed_message_reports_seen: false,
                     ancestry: Some(ancestry.clone()),
                     run_generation: generation,
                     epoch: 1,

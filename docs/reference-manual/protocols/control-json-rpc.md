@@ -938,9 +938,32 @@ reset/member high-water facts at actor adoption.
 This explicit legacy scope may lack a native mapping; it never allocates one or
 grants native request/cold recovery rights. Conflicting mappings reject, and
 strict native storage/snapshot APIs continue to require native mapping. Generic
-legacy layouts retain their semantics. Ordinary native OpenCode callback/counter
-qualification remains separate; this does not turn the installed TUI's explicit
-unavailable usage into a qualified producer or attach history to a new owner.
+legacy layouts retain their semantics. Ordinary native OpenCode finalized-message
+reports use the separate source-wide `agent/external/opencode-observation` path
+below; legacy adoption neither supplies that producer nor attaches history to a
+new owner.
+
+### Ordinary OpenCode completed-message observations
+
+`agent/external/opencode-observation` is restricted to capability-only Unix
+ingress for an ordinary OpenCode enrollment with a live native producer and a
+durable mapped source owner. It accepts only the private token/generation,
+exact registered `external_session_id`, positive `sequence`, and one strictly
+typed completed assistant `message` containing stable message ID, provider/model,
+completion milliseconds and evidenced input/output/reasoning/cache counters.
+Unknown fields, content, paths, costs, foreign sessions, non-assistant/user
+snapshots, missing counters and non-durable sources reject before reservation.
+The daemon reuses the checked OpenCode inclusive normalizer and source-wide
+observation epoch, freezes the original enrollment owner/project attribution,
+and commits through the shared off-actor accounting worker. Exact report replay
+acknowledges durably without new expense; changed finalized payload/identity or
+same-identity attribution conflicts. Duplicate fields and request frames share
+the 4096-byte observation metadata limit within the bounded 8192-byte ingress envelope; no request marker or legacy per-message
+checkpoint is created. A committed report exposes `completed-message-external-reported`
+coverage. The shared client retains at most 16 pending normalized reports in
+process memory, retries one frozen report at most twice per call, flushes
+retained reports after reconnect, and treats capacity/outage/conflict as explicit
+unavailable rather than zero or provider replay.
 
 ### Native request-bound accounting
 
@@ -1124,8 +1147,9 @@ accepted retries do not reset lifecycle ordinals twice. Original request/report
 identity, witness, origin, admission time and normalized counters remain unchanged;
 no provider work or historical charge is replayed. A never-received checkpoint,
 unresolved history gap or expired/retired/changed source remains unavailable.
-Pi17/OpenCode15 introduced this client; current Pi19 retains the same shared
-transport. The preceding Pi15/OpenCode13 bundles remain recognized as
+Pi17/OpenCode15 introduced this client; Pi20/OpenCode16 retain the same shared
+transport while adding ordinary OpenCode completed-message delivery. The
+preceding Pi19/OpenCode15 and older Pi15/OpenCode13 bundles remain recognized as
 independently frozen installer history.
 
 A daemon replacement that starts a new pane/producer must not treat its former
@@ -1773,12 +1797,14 @@ from the last vendor-reported `status`; connection loss does not mean completion
 or producer death. Browser details and agent discovery include the same health
 and `usage_coverage`. Ordinary runs initially show
 `unavailable-source-continuity`; an actually committed supported request report
-enables `request-bound-external-reported`. Legacy reports use `external-reported`.
-None proves exhaustive invoice coverage. Enrollment's
-`usage: "unavailable-source-continuity"` is an initial capability/coverage
-disclosure, not a blanket claim that request-bound usage RPCs are absent.
-Reporting still requires original native readiness and a durable mapped source;
-missing continuity must never be billed under a freshly allocated replacement.
+enables `request-bound-external-reported`, and a committed ordinary OpenCode
+finalized-message report enables `completed-message-external-reported`. Legacy
+reports use `external-reported`. None proves exhaustive invoice coverage.
+Enrollment's `usage: "unavailable-source-continuity"` is an initial
+capability/coverage disclosure, not a blanket claim that accounting RPCs are
+absent. Reporting still requires original native readiness/association and a
+durable mapped source; missing continuity must never be billed under a freshly
+allocated replacement.
 
 #### Installed-source assembled evidence boundary
 
@@ -2131,12 +2157,15 @@ It only reads selected metadata/status/wait IDs and subscribes to scoped events;
 it calls no navigation, approval, input or remote client/transcript API. Foreign,
 child, home and unknown sessions cannot borrow the active source. A scoped,
 unreferenced 250ms cache sampler detects silent selection changes. Exact old-source
-retirement is serialized; status may coalesce, but wait identities are not evicted.
-Unknown underlying state is not reported as idle. Transport recovery is bounded
-to four same-instance attempts spaced at least5s, with locally observed wait
-history retained. TUI scope disposal queues one finalizer without returning a
-network promise to the vendor. The legacy server entry remains inert without its
-old private fixture channel; it does not attribute server-wide activity.
+retirement is serialized; status may coalesce, but finalized-message usage is
+queued independently through the shared client's durable-ACK path and is never
+evicted by lifecycle coalescing. Unknown underlying state is not reported as
+idle. Transport recovery is bounded to four same-instance attempts spaced at
+least5s, with locally observed wait history retained and retained usage reports
+flushed after exact source recovery. TUI scope disposal queues one finalizer
+without returning a network promise to the vendor. The legacy server entry
+remains inert without its old private fixture channel; it does not attribute
+server-wide activity.
 
 TUI registration owns only its exact strict-JSON array member, preserving authored
 plugin order/options/settings; uninstall leaves the shared document. Ambiguous

@@ -47,6 +47,21 @@ request admission, not the callback's earlier cwd/time, freezes project origin.
 Pending/deferred and unattributable auxiliary usage are not included; process-local
 unsent reports are not a durable cross-process spool. These are supported
 observations, never a full invoice or spend-completeness guarantee.
+
+Ordinary OpenCode TUI sessions similarly report completed assistant-message
+counters through `agent/external/opencode-observation` after one `mez bootstrap
+opencode` installation. The server requires the live enrolled producer,
+registered session, durable mapped native source and frozen project attribution;
+it filters TUI events by the client-local selected session rather than accepting
+server-wide activity, pane hints, message parts,
+StepFinish events, costs or transcripts. The shared client uses typed durable
+acknowledgments and retains at most 16 normalized pending reports in process
+memory for same-report retry/reconnect flush; completion ACKs, lifecycle
+coalescing, exact replay and changed finalized payload conflicts follow the
+durable source-wide observation ledger. A committed report changes External
+Telemetry coverage to `completed-message-external-reported`, never exhaustive
+invoice proof. Capacity, outage, restored-process or conflicting observations
+remain explicitly unavailable and are not a durable unsent-report spool.
 Pi revision13 gives the same healthy observer a finite telemetry-only recovery
 window without another finalized vendor callback: initial delivery plus three
 shared callback/timer retries, timer offsets250/1000/4000ms and a5000ms monotonic

@@ -2,7 +2,7 @@
  * Captures only boolean resource ownership and cleans its own child in finally. */
 import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
-import { createPersistentTelemetryClient } from "../crates/mezzanine/src/integrations/bootstrap/persistent_client.mjs";
+import { createPersistentTelemetryClient } from "../crates/mez-harness-adapters/src/persistent_client.mjs";
 
 const nativeSpawn = childProcess.spawn;
 let owned;

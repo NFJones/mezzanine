@@ -98,6 +98,8 @@ pub(super) struct EnrollmentBinding {
     pub(super) usage_owner_is_durable: bool,
     /// At least one native request-bound durable report was actually received.
     pub(super) request_reports_seen: bool,
+    /// At least one native OpenCode completed-message report committed durably.
+    pub(super) completed_message_reports_seen: bool,
     /// Original qualified ancestry; retirement releases it without dropping
     /// observational retry tombstones or immutable accounting provenance.
     pub(super) ancestry: Option<Arc<UnixAncestryWitness>>,
@@ -878,6 +880,7 @@ impl RuntimeSessionService {
                 harness: work.harness.clone(),
                 version: work.version.clone(),
                 expires: current_unix_seconds().saturating_add(60),
+                enrolled_at_unix_seconds: current_unix_seconds(),
                 registration: None,
                 retired: false,
                 accounting_owner: work
@@ -890,6 +893,7 @@ impl RuntimeSessionService {
                     producer: ProducerEvidence::Socket(work.origin.clone()),
                     usage_owner_is_durable: work.source_owner.get().is_some_and(Option::is_some),
                     request_reports_seen: false,
+                    completed_message_reports_seen: false,
                     ancestry: Some(ancestry.clone()),
                     run_generation: generation,
                     epoch: 1,

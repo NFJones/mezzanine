@@ -97,6 +97,7 @@ struct BoundSourceAnchor {
     project_scope: Option<mez_agent::messaging::ProjectScopeId>,
     durable: bool,
     request_reports_seen: bool,
+    completed_message_reports_seen: bool,
     gap: Option<crate::integrations::bootstrap::pi_ipc::UsageGapReason>,
     generation: u64,
     run_generation: u64,
@@ -109,6 +110,7 @@ struct BoundSourceAnchor {
     history_nonce: Option<[u8; 32]>,
     cold_pending: bool,
     expires: u64,
+    enrolled_at_unix_seconds: u64,
     retired: bool,
     /// Exact prepared/admitted metadata survives disposable observer handles.
     activation: Option<Arc<source_retirement::NativeSourceSlot>>,
@@ -604,6 +606,7 @@ impl RuntimeSessionService {
             project_scope: binding.project_scope.clone(),
             durable: enrollment.usage_owner_is_durable,
             request_reports_seen: enrollment.request_reports_seen,
+            completed_message_reports_seen: enrollment.completed_message_reports_seen,
             gap: binding
                 .pi_lifecycle
                 .as_ref()
@@ -620,6 +623,7 @@ impl RuntimeSessionService {
             history_nonce: enrollment.history_nonce,
             cold_pending: enrollment.accepted_cold_resume.is_some() && !enrollment.cold_published,
             expires: binding.expires,
+            enrolled_at_unix_seconds: binding.enrolled_at_unix_seconds,
             retired: false,
             activation: prior.and_then(|prior| prior.activation.clone()),
             observer_scope: prior.and_then(|prior| prior.observer_scope.clone()),
@@ -1014,6 +1018,7 @@ impl RuntimeSessionService {
             harness: anchor.harness.clone(),
             version: anchor.version.clone(),
             expires: current_unix_seconds().saturating_add(60),
+            enrolled_at_unix_seconds: anchor.enrolled_at_unix_seconds,
             registration: Some(registration),
             retired: false,
             accounting_owner: admission.owner.clone(),
@@ -1022,6 +1027,7 @@ impl RuntimeSessionService {
                 producer: anchor.producer.clone(),
                 usage_owner_is_durable: true,
                 request_reports_seen: anchor.request_reports_seen,
+                completed_message_reports_seen: anchor.completed_message_reports_seen,
                 ancestry: anchor.ancestry.clone(),
                 run_generation: anchor.run_generation,
                 epoch,

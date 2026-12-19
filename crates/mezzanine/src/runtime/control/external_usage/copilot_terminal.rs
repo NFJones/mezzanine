@@ -116,6 +116,7 @@ impl RuntimeSessionService {
             mode: "observation".into(),
             baseline: false,
             observed_at: now,
+            completion_ms: None,
             model: ModelTokenUsageKey::new("copilot", text(params, "model", 128)?),
             counters,
         };
@@ -138,6 +139,7 @@ impl RuntimeSessionService {
             request_origin: None,
             socket_precommit_retry: false,
             opencode_handoff: None,
+            native_observation: false,
             copilot_terminal: Some(TerminalScope {
                 uid: binding.uid,
                 call,

@@ -20,6 +20,7 @@ fn fixture() -> (TokenUsageStore, ExternalUsageReport) {
         mode: "delta".into(),
         baseline: false,
         observed_at: 100,
+        completion_ms: None,
         model: ModelTokenUsageKey::new("provider", "model"),
         counters: ExternalCounters {
             input_tokens: 10,
