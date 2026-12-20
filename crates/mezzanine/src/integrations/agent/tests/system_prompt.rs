@@ -529,13 +529,13 @@ fn system_prompt_limits_wait_to_explicit_mmp_exchanges() {
             (
                 "wait",
                 &[
-                    "explicitly arranged MMP reply",
-                    "not ordinary task-lifetime results",
-                    "spawn/join",
+                    "Use `wait` only after directly asking a subagent via `send_message` in an earlier batch",
+                    "a substantive MMP reply needed to continue",
+                    "parent clarification exception below",
+                    "Ordinary task-lifetime results use spawn/join",
                     "Spawning alone is not an exchange",
-                    "earlier batch",
                     "only executable action",
-                    "not delays, polling, retries, approvals, user input, subprocesses, or network work",
+                    "not status, delays, polling, retries, approvals, user input, subprocesses, or network work",
                 ],
             ),
             (
