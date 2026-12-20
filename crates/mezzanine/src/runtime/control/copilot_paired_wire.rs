@@ -33,11 +33,62 @@ impl Method {
     }
 }
 
+/// An inert wire projection. Neither this value nor an observer selector is
+/// evidence about the connected writer or the destination's current route.
+#[derive(PartialEq, Eq)]
+struct Callback {
+    pairing_generation: u64,
+    external_session_id: String,
+    event: Event,
+}
+
+#[derive(PartialEq, Eq)]
+enum Event {
+    Hook {
+        server_instance: String,
+        event: HookEvent,
+    },
+    Attach,
+    Pulse {
+        observer: Observer,
+        sequence: u64,
+    },
+    Terminal {
+        observer: Observer,
+        call_id: String,
+        model: String,
+        counters: ExternalCounters,
+    },
+    Gap {
+        observer: Observer,
+        reason: GapReason,
+    },
+}
+
+#[derive(PartialEq, Eq)]
+struct Observer {
+    generation: u64,
+    epoch: u64,
+    id: String,
+    witness: String,
+}
+
+#[derive(PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum GapReason {
+    MissingIdentity,
+    CountersUnavailable,
+    InvalidCounters,
+    QueuePressure,
+    DeliveryUnavailable,
+    ObserverLost,
+}
+
 /// Valid metadata is currently refused rather than routed to a synchronous
 /// handler. Replace this refusal only when the async native owner is wired.
 pub(super) fn reject_without_admission(request: &JsonRpcRequest) -> Option<String> {
     let method = Method::parse(&request.method)?;
-    let error = validate(method, request.params.as_deref())
+    let error = decode(method, request.params.as_deref())
         .err()
         .unwrap_or_else(|| {
             MezError::new(
@@ -56,7 +107,7 @@ fn invalid() -> MezError {
     MezError::invalid_args("invalid paired Copilot callback metadata")
 }
 
-fn validate(method: Method, raw: Option<&str>) -> Result<()> {
+fn decode(method: Method, raw: Option<&str>) -> Result<Callback> {
     let raw = raw
         .filter(|raw| raw.len() <= MAX_PARAMS_BYTES)
         .ok_or_else(invalid)?;
@@ -65,110 +116,115 @@ fn validate(method: Method, raw: Option<&str>) -> Result<()> {
     else {
         return Err(invalid());
     };
-    if !object
-        .remove("pairing_generation")
-        .as_ref()
-        .is_some_and(positive)
-    {
-        return Err(invalid());
-    }
+    let pairing_generation = take(&mut object, "pairing_generation", positive)?;
     if let Method::Hook = method {
-        let server = object.remove("server_instance").ok_or_else(invalid)?;
-        super::external_agents::text(
-            &serde_json::json!({"server_instance": server}),
-            "server_instance",
-            512,
-        )
-        .map_err(|_| invalid())?;
+        let server_instance = take_text(&mut object, "server_instance", 512)?;
+        if object.get("session_boundary").is_some_and(Value::is_null) {
+            return Err(invalid());
+        }
         let event: HookEvent =
             serde_json::from_value(Value::Object(object)).map_err(|_| invalid())?;
-        return if event.valid() {
-            Ok(())
-        } else {
-            Err(invalid())
-        };
+        if !event.valid() {
+            return Err(invalid());
+        }
+        return Ok(Callback {
+            pairing_generation,
+            external_session_id: event.external_session_id.clone(),
+            event: Event::Hook {
+                server_instance,
+                event,
+            },
+        });
     }
 
-    if !object
-        .remove("external_session_id")
-        .as_ref()
-        .is_some_and(session_id)
-    {
+    let external_session_id = take_string(&mut object, "external_session_id", session_id)?;
+    let event = match method {
+        Method::Hook => return Err(invalid()),
+        Method::Attach => Event::Attach,
+        Method::Pulse => Event::Pulse {
+            observer: Observer::decode(&mut object)?,
+            sequence: take(&mut object, "sequence", positive)?,
+        },
+        Method::Terminal => Event::Terminal {
+            observer: Observer::decode(&mut object)?,
+            call_id: take_string(&mut object, "call_id", digest)?,
+            model: take_text(&mut object, "model", 128)?,
+            counters: decode_counters(object.remove("counters").ok_or_else(invalid)?)?,
+        },
+        Method::Gap => Event::Gap {
+            observer: Observer::decode(&mut object)?,
+            reason: serde_json::from_value(object.remove("reason").ok_or_else(invalid)?)
+                .map_err(|_| invalid())?,
+        },
+    };
+    if !object.is_empty() {
         return Err(invalid());
     }
-    if !matches!(method, Method::Attach) {
-        for field in ["generation", "observer_epoch"] {
-            take(&mut object, field, positive)?;
-        }
-        for field in ["observer_id", "observer_witness"] {
-            take(&mut object, field, digest)?;
-        }
-    }
-    match method {
-        Method::Attach | Method::Hook => {}
-        Method::Pulse => take(&mut object, "sequence", positive)?,
-        Method::Terminal => {
-            take(&mut object, "call_id", digest)?;
-            validate_counters(object.remove("counters").ok_or_else(invalid)?)?;
-            super::external_agents::text(&Value::Object(object.clone()), "model", 128)
-                .map_err(|_| invalid())?;
-            object.remove("model");
-        }
-        Method::Gap => take(&mut object, "reason", |value| {
-            matches!(
-                value.as_str(),
-                Some(
-                    "missing-identity"
-                        | "counters-unavailable"
-                        | "invalid-counters"
-                        | "queue-pressure"
-                        | "delivery-unavailable"
-                        | "observer-lost"
-                )
-            )
-        })?,
-    }
-    if object.is_empty() {
-        Ok(())
-    } else {
-        Err(invalid())
+    Ok(Callback {
+        pairing_generation,
+        external_session_id,
+        event,
+    })
+}
+
+impl Observer {
+    fn decode(object: &mut Map<String, Value>) -> Result<Self> {
+        Ok(Self {
+            generation: take(object, "generation", positive)?,
+            epoch: take(object, "observer_epoch", positive)?,
+            id: take_string(object, "observer_id", digest)?,
+            witness: take_string(object, "observer_witness", digest)?,
+        })
     }
 }
 
-fn take(
+fn take<T>(
     object: &mut Map<String, Value>,
     key: &str,
-    check: impl FnOnce(&Value) -> bool,
-) -> Result<()> {
-    if object.remove(key).as_ref().is_some_and(check) {
-        Ok(())
-    } else {
-        Err(invalid())
-    }
+    project: impl FnOnce(Value) -> Option<T>,
+) -> Result<T> {
+    object.remove(key).and_then(project).ok_or_else(invalid)
 }
 
-fn positive(value: &Value) -> bool {
+fn take_string(
+    object: &mut Map<String, Value>,
+    key: &str,
+    check: impl FnOnce(&str) -> bool,
+) -> Result<String> {
+    take(object, key, |value| match value {
+        Value::String(value) if check(&value) => Some(value),
+        _ => None,
+    })
+}
+
+fn take_text(object: &mut Map<String, Value>, key: &str, max: usize) -> Result<String> {
+    take_string(object, key, |value| {
+        !value.trim().is_empty()
+            && value.len() <= max
+            && !value.chars().any(|ch| {
+                ch.is_control() || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            })
+    })
+}
+
+fn positive(value: Value) -> Option<u64> {
     value
         .as_u64()
-        .is_some_and(|n| (1..=MAX_SAFE_INTEGER).contains(&n))
+        .filter(|n| (1..=MAX_SAFE_INTEGER).contains(n))
 }
 
-fn session_id(value: &Value) -> bool {
-    value.as_str().is_some_and(|id| {
-        (1..=128).contains(&id.len())
-            && id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
-    })
+fn session_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
 }
 
-fn digest(value: &Value) -> bool {
-    value.as_str().is_some_and(|id| {
-        id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    })
+fn digest(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn validate_counters(value: Value) -> Result<()> {
+fn decode_counters(value: Value) -> Result<ExternalCounters> {
     if !value.as_object().is_some_and(|fields| {
         fields
             .values()
@@ -177,7 +233,8 @@ fn validate_counters(value: Value) -> Result<()> {
         return Err(invalid());
     }
     let counters: ExternalCounters = serde_json::from_value(value).map_err(|_| invalid())?;
-    counters.validate().map_err(|_| invalid())
+    counters.validate().map_err(|_| invalid())?;
+    Ok(counters)
 }
 
 #[cfg(test)]
@@ -186,7 +243,7 @@ mod tests {
     use serde_json::json;
 
     fn check(method: Method, value: &Value) -> Result<()> {
-        validate(method, Some(&value.to_string()))
+        decode(method, Some(&value.to_string())).map(|_| ())
     }
 
     /// Exercise all five client projections without granting writer authority.
@@ -203,7 +260,23 @@ mod tests {
         params["observer_id"] = json!("b".repeat(64));
         let mut pulse = params.clone();
         pulse["sequence"] = json!(1);
-        check(Method::Pulse, &pulse).unwrap();
+        let decoded = decode(Method::Pulse, Some(&pulse.to_string())).unwrap();
+        assert!(
+            decoded
+                == Callback {
+                    pairing_generation: 2,
+                    external_session_id: "session:1".into(),
+                    event: Event::Pulse {
+                        observer: Observer {
+                            generation: 1,
+                            epoch: 3,
+                            id: "b".repeat(64),
+                            witness: "a".repeat(64)
+                        },
+                        sequence: 1,
+                    },
+                }
+        );
         pulse["sequence"] = json!(MAX_SAFE_INTEGER + 1);
         assert!(check(Method::Pulse, &pulse).is_err());
         let mut terminal = params.clone();
@@ -228,17 +301,19 @@ mod tests {
         assert!(check(Method::Hook, &hook).is_err());
         hook.as_object_mut().unwrap().remove("session_boundary");
         check(Method::Hook, &hook).unwrap();
+        hook["session_boundary"] = Value::Null;
+        assert!(check(Method::Hook, &hook).is_err());
     }
 
     #[test]
     fn paired_copilot_wire_refuses_duplicates_and_oversize_without_echoing_payload() {
         let duplicate = r#"{"pairing_generation":1,"external_session_id":"safe","external_sessio\u006e_id":"private-sentinel"}"#;
-        let result = validate(Method::Attach, Some(duplicate)).unwrap_err();
+        let result = decode(Method::Attach, Some(duplicate)).err().unwrap();
         assert_eq!(result.message(), "invalid paired Copilot callback metadata");
         let oversized = format!(
             "{}{{\"pairing_generation\":1,\"external_session_id\":\"safe\"}}",
             " ".repeat(MAX_PARAMS_BYTES)
         );
-        assert!(validate(Method::Attach, Some(&oversized)).is_err());
+        assert!(decode(Method::Attach, Some(&oversized)).is_err());
     }
 }
