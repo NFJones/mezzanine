@@ -98,15 +98,23 @@ fn read_input_from(input: &impl std::os::fd::AsFd) -> Result<zeroize::Zeroizing<
     Err(MezError::invalid_args("Copilot input unavailable"))
 }
 
-/// Projects one strict classic payload into fixed local control metadata only.
-fn request(event: &str, bytes: &[u8], pane: &str) -> Result<Option<String>> {
-    if bytes.len() >= 65_536
-        || !EVENTS.contains(&event)
-        || pane.len() < 2
-        || pane.len() > 64
-        || !pane.starts_with('%')
-        || !pane[1..].bytes().all(|b| b.is_ascii_digit())
-    {
+/// Normalized live callback metadata. No routing, authority or original
+/// project information can be derived from a classic payload.
+#[derive(Debug, PartialEq, Eq)]
+struct Observation {
+    session: String,
+    timestamp: u64,
+    event: &'static str,
+    boundary: Option<&'static str>,
+}
+
+fn project(event: &str, bytes: &[u8]) -> Result<Option<Observation>> {
+    let event = EVENTS
+        .iter()
+        .copied()
+        .find(|name| *name == event)
+        .ok_or_else(|| MezError::invalid_args("Copilot observation unavailable"))?;
+    if bytes.len() >= 65_536 {
         return Err(MezError::invalid_args("Copilot observation unavailable"));
     }
     let value = crate::protocol::strict_json::decode(bytes)
@@ -127,48 +135,85 @@ fn request(event: &str, bytes: &[u8], pane: &str) -> Result<Option<String>> {
     if value.get("agentId").is_some() || value.get("agentType").is_some() {
         return Ok(None);
     }
-    let (method, params) = if event == "sessionStart" {
-        let boundary = value["source"]
-            .as_str()
-            .filter(|s| matches!(*s, "startup" | "resume" | "new"))
-            .ok_or_else(|| MezError::invalid_args("Copilot boundary unavailable"))?;
+    let (event, boundary) = match event {
+        "sessionStart" => {
+            let boundary = match value["source"].as_str() {
+                Some("startup") => "startup",
+                Some("resume") => "resume",
+                Some("new") => "new",
+                _ => return Err(MezError::invalid_args("Copilot boundary unavailable")),
+            };
+            (event, Some(boundary))
+        }
+        event => (
+            match event {
+                "notification" => match value["notification_type"].as_str() {
+                    Some("permission_prompt") => "permission_prompt",
+                    Some("elicitation_dialog") => "elicitation_dialog",
+                    _ => return Ok(None),
+                },
+                "agentStop" => {
+                    if value["stopReason"] != "end_turn" || !value["stop_hook_active"].is_boolean()
+                    {
+                        return Ok(None);
+                    }
+                    // Another hook has already requested continuation: not ready.
+                    if value["stop_hook_active"] == true {
+                        return Ok(None);
+                    }
+                    "agentStop"
+                }
+                "errorOccurred" => {
+                    if value["recoverable"] != false {
+                        return Ok(None);
+                    }
+                    "errorOccurred"
+                }
+                "sessionEnd" => {
+                    if !value["reason"].as_str().is_some_and(|r| {
+                        matches!(r, "complete" | "error" | "abort" | "timeout" | "user_exit")
+                    }) {
+                        return Ok(None);
+                    }
+                    "sessionEnd"
+                }
+                other => other,
+            },
+            None,
+        ),
+    };
+    Ok(Some(Observation {
+        session: session.into(),
+        timestamp,
+        event,
+        boundary,
+    }))
+}
+
+/// The ordinary route adds a validated pane only after projecting metadata.
+fn request(event: &str, bytes: &[u8], pane: &str) -> Result<Option<String>> {
+    if pane.len() < 2
+        || pane.len() > 64
+        || !pane.starts_with('%')
+        || !pane[1..].bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(MezError::invalid_args("Copilot observation unavailable"));
+    }
+    let Some(Observation {
+        session,
+        timestamp,
+        event,
+        boundary,
+    }) = project(event, bytes)?
+    else {
+        return Ok(None);
+    };
+    let (method, params) = if let Some(boundary) = boundary {
         (
             "agent/external/curated-enroll",
             serde_json::json!({"pane_id":pane,"harness":"copilot","version":"best-effort","display_name":"Copilot","external_session_id":session,"observer_kind":"command-hook","observer_instance":"copilot-local-hooks-1","source_contract":"copilot-local-command/1","session_boundary":boundary}),
         )
     } else {
-        let event = match event {
-            "notification" => match value["notification_type"].as_str() {
-                Some("permission_prompt") => "permission_prompt",
-                Some("elicitation_dialog") => "elicitation_dialog",
-                _ => return Ok(None),
-            },
-            "agentStop" => {
-                if value["stopReason"] != "end_turn" || !value["stop_hook_active"].is_boolean() {
-                    return Ok(None);
-                }
-                // Another hook has already requested continuation: not ready.
-                if value["stop_hook_active"] == true {
-                    return Ok(None);
-                }
-                "agentStop"
-            }
-            "errorOccurred" => {
-                if value["recoverable"] != false {
-                    return Ok(None);
-                }
-                "errorOccurred"
-            }
-            "sessionEnd" => {
-                if !value["reason"].as_str().is_some_and(|r| {
-                    matches!(r, "complete" | "error" | "abort" | "timeout" | "user_exit")
-                }) {
-                    return Ok(None);
-                }
-                "sessionEnd"
-            }
-            other => other,
-        };
         (
             "agent/external/copilot-observe",
             serde_json::json!({"pane_id":pane,"external_session_id":session,"event":event,"timestamp":timestamp}),
@@ -208,6 +253,21 @@ pub(super) async fn run<W: Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn copilot_hook_projects_one_live_start_without_pane_evidence() {
+        let bytes = br#"{"sessionId":"s-a","timestamp":42,"source":"resume","pane_id":"%99","cwd":"PRIVATE","prompt":"PRIVATE"}"#;
+        assert_eq!(
+            project("sessionStart", bytes).unwrap(),
+            Some(Observation {
+                session: "s-a".into(),
+                timestamp: 42,
+                event: "sessionStart",
+                boundary: Some("resume"),
+            })
+        );
+        assert!(request("sessionStart", bytes, "").is_err());
+    }
+
     /// Exact argv cannot capture unknown permission selectors or general modes.
     #[test]
     fn copilot_hook_exact_argv_rejects_other_modes() {
