@@ -99,10 +99,21 @@ pub fn compiled_history(manifest: &installer::Manifest) -> Vec<installer::Manife
         };
     }
     if manifest.harness == "copilot" {
-        return if copilot_artifact::manifest()
-            .as_ref()
-            .is_some_and(|current| compiled_variant_matches(manifest, current))
-        {
+        if !compiled_variant_matches(manifest, manifest) {
+            return Vec::new();
+        }
+        let mut history = Vec::new();
+        if manifest.revision == 8 {
+            history.extend(
+                [
+                    copilot_artifact::historical_activation_manifest(true),
+                    copilot_artifact::historical_activation_manifest(false),
+                ]
+                .into_iter()
+                .flatten(),
+            );
+        }
+        history.extend(
             [
                 copilot_artifact::historical_terminal_manifest(),
                 copilot_artifact::historical_startup_manifest(),
@@ -112,11 +123,9 @@ pub fn compiled_history(manifest: &installer::Manifest) -> Vec<installer::Manife
                 copilot_artifact::historical_manifest(),
             ]
             .into_iter()
-            .flatten()
-            .collect()
-        } else {
-            Vec::new()
-        };
+            .flatten(),
+        );
+        return history;
     }
     if manifest.harness == "claude" {
         return if Some(manifest) == claude_artifact::manifest().as_ref() {
@@ -538,17 +547,21 @@ pub fn compiled_history(manifest: &installer::Manifest) -> Vec<installer::Manife
     }
 }
 
-/// Qualifies four fixed current OpenCode filename/effective-pointer variants.
+/// Qualifies fixed Copilot activation and OpenCode layout variants.
 /// No path supplied by receipts, journals or environment creates another variant.
 pub fn compiled_variant_matches(
     candidate: &installer::Manifest,
     target: &installer::Manifest,
 ) -> bool {
     if candidate.harness == "copilot" && target.harness == "copilot" {
-        let variants = [
-            copilot_artifact::activation_manifest(false),
-            copilot_artifact::activation_manifest(true),
-        ];
+        if candidate.revision != target.revision {
+            return false;
+        }
+        let variants = match target.revision {
+            7 => [false, true].map(copilot_artifact::historical_activation_manifest),
+            8 => [false, true].map(copilot_artifact::managed_activation_manifest),
+            _ => return false,
+        };
         return variants.iter().flatten().any(|value| value == candidate)
             && variants.iter().flatten().any(|value| value == target);
     }

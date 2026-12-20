@@ -150,8 +150,15 @@ pub(super) fn plan(
         matches!(operation, Operation::Install),
     );
     observations.push(("settings.json".into(), settings));
-    let selected = copilot_artifact::activation_manifest(own)
-        .ok_or_else(|| MezError::invalid_state("bootstrap Copilot manifest unavailable"))?;
+    // Select ownership within the exact graph requested by the caller. A
+    // predecessor receipt determines ownership, not the target revision.
+    let selected = match manifest.revision {
+        7 => copilot_artifact::historical_activation_manifest(own),
+        8 => copilot_artifact::managed_activation_manifest(own),
+        _ => None,
+    }
+    .filter(|selected| super::super::compiled_variant_matches(selected, manifest))
+    .ok_or_else(|| MezError::invalid_state("bootstrap Copilot manifest unavailable"))?;
     let mut plan = plan_with_publisher(publisher, &selected, operation, history)?;
     if !plan.pending_matches(&pending) {
         return Err(MezError::conflict(
@@ -250,13 +257,11 @@ mod tests {
             assert_eq!(current.revision, 8);
             for boundary in 1..=previous.entries.len() + 1 {
                 let f = Fixture::new((!owned).then_some(authored.as_slice()));
-                let publisher = || Publisher::inspect_private(&f.root, &f.home).unwrap();
                 let accepted =
-                    plan_with_publisher(publisher(), previous, Operation::Install, &[]).unwrap();
+                    plan_private(&f.root, &f.home, previous, Operation::Install).unwrap();
                 accepted.fixture_interrupt_after(boundary);
                 assert!(accepted.apply().is_err());
-                let refresh =
-                    plan_with_publisher(publisher(), &current, Operation::Install, &old).unwrap();
+                let refresh = plan_private(&f.root, &f.home, &current, Operation::Install).unwrap();
                 assert!(refresh.recovery_pending());
                 refresh.apply().unwrap();
                 let bytes = fixture_private_receipt(&f.root, &f.home, "copilot")
@@ -271,7 +276,7 @@ mod tests {
                         authored
                     );
                 }
-                plan_with_publisher(publisher(), &current, Operation::Uninstall, &old)
+                plan_private(&f.root, &f.home, &current, Operation::Uninstall)
                     .unwrap()
                     .apply()
                     .unwrap();
