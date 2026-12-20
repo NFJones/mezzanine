@@ -8,6 +8,11 @@ use crate::integrations::copilot_paired_hook::{HookEvent, METHOD};
 use crate::storage::token_usage::ExternalCounters;
 use serde_json::{Map, Value};
 
+#[cfg(target_os = "linux")]
+mod classic;
+#[cfg(target_os = "linux")]
+pub(crate) use classic::{ClassicObservation, ClassicObservationWork};
+
 const MAX_PARAMS_BYTES: usize = 4096;
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 

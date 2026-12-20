@@ -575,6 +575,16 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
         /// Original reply owner, possibly disconnected while observation ran.
         reply: oneshot::Sender<Result<AsyncControlInputResult>>,
     },
+    /// Releases one classic Copilot verification slot after the worker returns.
+    #[cfg(target_os = "linux")]
+    CompleteCopilotClassicObservation {
+        observation: crate::runtime::ClassicObservation,
+        result: Result<()>,
+        connection: ControlConnectionState,
+        output_prefix: Vec<u8>,
+        consumed: usize,
+        reply: oneshot::Sender<Result<AsyncControlInputResult>>,
+    },
     /// Settles exact durable source-end proof before publishing its reply.
     CompleteExternalSourceEndInput {
         /// Exact finite reply reservation and sealed historical retirement.
@@ -2169,6 +2179,8 @@ impl AsyncRuntimeRequest {
             | Self::RenderClientSideEffect { .. }
             | Self::EnsureClientRenderTimers { .. }
             | Self::TerminalClientLoopConfigSnapshot { .. } => Family::Render,
+            #[cfg(target_os = "linux")]
+            Self::CompleteCopilotClassicObservation { .. } => Family::Control,
             Self::SetHostRoutedIrohDiagnostics { .. }
             | Self::HandleControlInput { .. }
             | Self::HandleControlInputWithSnapshots { .. }

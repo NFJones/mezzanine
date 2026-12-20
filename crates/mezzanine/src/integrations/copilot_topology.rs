@@ -14,16 +14,13 @@ use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "linux")]
-mod classic_writer;
+pub(crate) mod classic_writer;
 
 /// Fences a native-qualified daemon's route against concurrent publication.
 /// The root and destination come from the receiving service, not the callback.
 /// Keep the returned lock through the source transaction, but never through a
 /// socket exchange. This guard does not establish writer or source authority.
-#[allow(
-    dead_code,
-    reason = "managed Copilot receiver admission is not connected yet"
-)]
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn lock_current_destination(
     root: &Path,
     daemon: &ProcessParentIdentity,

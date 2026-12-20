@@ -13,17 +13,15 @@ fn unavailable() -> MezError {
 
 /// Retains the daemon lifetime and the route publication lock. Do not keep
 /// this guard across a reply or any socket exchange.
-#[allow(dead_code, reason = "managed Copilot settlement is not connected yet")]
-pub(super) struct ClassicWriter {
-    daemon: UnixParentProcess,
+pub(crate) struct ClassicWriter {
+    _daemon: UnixParentProcess,
     _route_lock: std::fs::File,
 }
 
 impl ClassicWriter {
     /// Qualify a relinker of this Mez executable, anchored to the actual Unix
     /// writer. The server instance, socket and root must be receiver-owned.
-    #[allow(dead_code, reason = "managed Copilot settlement is not connected yet")]
-    pub(super) fn capture(
+    pub(crate) fn capture(
         origin: &UnixOriginProcess,
         root: &Path,
         server: &str,
@@ -52,7 +50,7 @@ impl ClassicWriter {
             return Err(unavailable());
         }
         Ok(Self {
-            daemon,
+            _daemon: daemon,
             _route_lock: lock,
         })
     }

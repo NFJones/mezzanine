@@ -346,6 +346,8 @@ pub(crate) use control::ExternalUsageBeginWork;
 pub(crate) use control::ExternalUsageWork;
 pub(crate) use control::RuntimeControlComponent;
 pub(crate) use control::status::StatusControlWork;
+#[cfg(target_os = "linux")]
+pub(crate) use control::{ClassicObservation, ClassicObservationWork};
 pub(crate) use control::{
     RuntimeAgentTranscriptContext, RuntimeAgentTranscriptSnapshot,
     execute_runtime_agent_prompt_history_work,

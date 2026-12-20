@@ -70,6 +70,8 @@ pub(super) mod audit_restore;
 mod claim_admission;
 mod coalesce;
 mod construction;
+#[cfg(target_os = "linux")]
+mod copilot_classic;
 pub(super) mod delivery_lease;
 mod drain;
 mod enrollment;

@@ -2194,6 +2194,20 @@ impl AsyncRuntimeSessionActor {
                     );
                     return false;
                 }
+                #[cfg(target_os = "linux")]
+                if let Some((id, consumed, prepared)) =
+                    self.prepare_copilot_classic_input(&input, max_content_length, &connection)
+                {
+                    self.dispatch_copilot_classic(
+                        id,
+                        prepared,
+                        connection,
+                        Vec::new(),
+                        consumed,
+                        reply,
+                    );
+                    return false;
+                }
                 if let Some((id, consumed, prepared)) =
                     self.prepare_external_source_end_input(&input, max_content_length, &connection)
                 {
@@ -2444,6 +2458,20 @@ impl AsyncRuntimeSessionActor {
                     self.prepare_external_enrollment_input(&input, max_content_length, &connection)
                 {
                     self.dispatch_external_enrollment_observation(
+                        id,
+                        prepared,
+                        connection,
+                        output_prefix,
+                        consumed_prefix.saturating_add(consumed),
+                        reply,
+                    );
+                    return false;
+                }
+                #[cfg(target_os = "linux")]
+                if let Some((id, consumed, prepared)) =
+                    self.prepare_copilot_classic_input(&input, max_content_length, &connection)
+                {
+                    self.dispatch_copilot_classic(
                         id,
                         prepared,
                         connection,
@@ -2704,6 +2732,27 @@ impl AsyncRuntimeSessionActor {
                 self.complete_enrollment_input(
                     work,
                     result,
+                    connection,
+                    output_prefix,
+                    consumed,
+                    reply,
+                );
+                false
+            }
+            #[cfg(target_os = "linux")]
+            AsyncRuntimeRequest::CompleteCopilotClassicObservation {
+                observation,
+                result,
+                connection,
+                output_prefix,
+                consumed,
+                reply,
+            } => {
+                let body = self
+                    .service
+                    .complete_copilot_classic_observation(observation, result);
+                super::copilot_classic::reply_classic(
+                    body,
                     connection,
                     output_prefix,
                     consumed,

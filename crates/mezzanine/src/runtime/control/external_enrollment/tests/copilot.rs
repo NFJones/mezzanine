@@ -7,6 +7,70 @@ use super::curated_admission::curated_request;
 use super::helper_presentation::{child, settle};
 use super::*;
 
+/// A confirmed ordinary Unix writer with the correct destination still cannot
+/// deliver managed classic events. Repeating the refusal past the admission
+/// limit verifies that the actor consumes the reservation on worker return.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "current_thread")]
+async fn paired_copilot_classic_worker_refusal_releases_reservation() {
+    use crate::host::async_runtime::{AsyncRuntimeActorConfig, AsyncRuntimeSessionActor};
+
+    let mut fixture = fixture("hold").await.expect("native Copilot fixture");
+    let (mut socket, connection) = child(&mut fixture).await;
+    assert!(connection.unix_origin().unwrap().writer_confirmed());
+    fixture
+        .service
+        .set_config_root(fixture.directory.join("config"));
+    let server = super::super::super::server_paired::current_server_instance(&fixture.service);
+    let request = serde_json::json!({
+        "jsonrpc": "2.0", "id": "paired-classic-test",
+        "method": crate::integrations::copilot_paired_hook::METHOD,
+        "params": {"pairing_generation": 1, "server_instance": server,
+            "event_id": "a".repeat(32), "external_session_id": "session-a",
+            "event": "sessionStart", "timestamp": 1, "session_boundary": "startup"},
+    });
+    let input = crate::control::encode_control_body(&request.to_string());
+    let service = std::mem::replace(&mut fixture.service, RuntimeServiceFixture::new().build());
+    let (handle, actor) =
+        AsyncRuntimeSessionActor::new(service, AsyncRuntimeActorConfig::default()).unwrap();
+    let task = tokio::spawn(actor.run());
+    let outcome = tokio::time::timeout(Duration::from_secs(10), async {
+        for _ in 0..33 {
+            let reply = handle
+                .handle_control_input_for_connection(input.clone(), 8192, connection.clone())
+                .await
+                .unwrap();
+            assert_eq!(reply.consumed, input.len());
+            assert!(!reply.connection.initialized());
+            let (body, consumed) =
+                crate::control::decode_control_frame(&reply.output, 8192).unwrap();
+            assert_eq!(consumed, reply.output.len());
+            let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(body["id"], "paired-classic-test");
+            assert_eq!(
+                body["error"]["message"],
+                "Copilot classic writer unavailable"
+            );
+            assert!(body.get("result").is_none());
+        }
+    })
+    .await;
+    super::helper_presentation::release(&mut socket, &connection).await;
+    handle.shutdown().await.unwrap();
+    let exit = task.await.unwrap();
+    fixture.service = exit.service;
+    exit.shutdown_result.unwrap().unwrap();
+    assert!(
+        fixture
+            .service
+            .control
+            .external_agents()
+            .bindings
+            .is_empty()
+    );
+    outcome.expect("classic refusal calls must settle");
+}
+
 /// Distinct classic declaration; vendor labels are inert native-work selectors.
 fn declaration(session: &str) -> JsonRpcRequest {
     let mut request = curated_request();

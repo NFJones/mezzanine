@@ -90,6 +90,37 @@ pub(super) struct EnrollmentAdmissions {
     settled: Option<Arc<tokio::sync::Notify>>,
 }
 
+/// One shared native worker slot, fenced to the original registry instance.
+#[cfg(target_os = "linux")]
+pub(super) struct PairedObservationSlot(u64, Arc<()>);
+
+#[cfg(target_os = "linux")]
+impl EnrollmentAdmissions {
+    pub(super) fn reserve_paired_observation(&mut self) -> Result<PairedObservationSlot> {
+        if self.pending.len() >= MAX_PENDING {
+            return Err(MezError::rate_limited(
+                "external enrollment capacity unavailable",
+            ));
+        }
+        let slot = self
+            .next
+            .checked_add(1)
+            .ok_or_else(|| MezError::invalid_state("external enrollment generation exhausted"))?;
+        self.next = slot;
+        self.pending.insert(slot);
+        Ok(PairedObservationSlot(slot, self.incarnation.clone()))
+    }
+
+    pub(super) fn settle_paired_observation(&mut self, slot: PairedObservationSlot) -> Result<()> {
+        if !Arc::ptr_eq(&self.incarnation, &slot.1) || !self.pending.remove(&slot.0) {
+            return Err(MezError::conflict(
+                "external enrollment reservation changed",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Typed native producer facts and private handle retained by a registration.
 #[derive(Debug)]
 pub(super) struct EnrollmentBinding {

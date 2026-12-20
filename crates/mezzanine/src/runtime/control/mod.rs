@@ -19,6 +19,8 @@ pub(crate) use configuration::StagedAuditRestore;
 mod context;
 mod context_records;
 mod copilot_paired_wire;
+#[cfg(target_os = "linux")]
+pub(crate) use copilot_paired_wire::{ClassicObservation, ClassicObservationWork};
 mod external_agents;
 mod external_enrollment;
 mod external_presentation;
