@@ -9,6 +9,52 @@
 use super::*;
 use crate::storage::token_usage::{CopilotTerminalCommit, copilot_terminal_call_id};
 
+/// Builds the same canonical, unattributed accounting input for direct and
+/// detached Copilot sources. UID and owner must come from native admission;
+/// this constructor performs no admission or storage work.
+pub(in crate::runtime::control) fn copilot_terminal_report(
+    uid: u32,
+    owner: String,
+    call: &str,
+    model: String,
+    counters: ExternalCounters,
+    observed_at: u64,
+) -> Result<ExternalUsageReport> {
+    let event_id = copilot_terminal_call_id(uid, call)?;
+    counters.validate()?;
+    if [
+        Some(counters.input_tokens),
+        Some(counters.output_tokens),
+        counters.reasoning_tokens,
+        counters.cached_input_tokens,
+        counters.cache_write_input_tokens,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|value| value > 9_007_199_254_740_991)
+    {
+        return Err(MezError::invalid_args(
+            "Copilot counters exceed safe integers",
+        ));
+    }
+    let mut report = ExternalUsageReport {
+        owner,
+        project: None,
+        harness: "copilot".into(),
+        epoch: "pending-terminal".into(),
+        event_id,
+        sequence: 1,
+        mode: "observation".into(),
+        baseline: false,
+        observed_at,
+        completion_ms: None,
+        model: ModelTokenUsageKey::new("copilot", model),
+        counters,
+    };
+    report.epoch = crate::storage::token_usage::external_observation_epoch(&report)?;
+    Ok(report)
+}
+
 /// Private immutable terminal scope; no RPC accepts a UID or worker outcome.
 #[derive(Debug, Clone)]
 pub(super) struct TerminalScope {
@@ -81,7 +127,6 @@ impl RuntimeSessionService {
     ) -> Result<ExternalUsageWork> {
         let text = super::super::external_agents::text;
         let call = text(params, "call_id", 64)?;
-        let event_id = copilot_terminal_call_id(binding.uid, &call)?;
         let counters: ExternalCounters = serde_json::from_value(
             params
                 .get("counters")
@@ -89,38 +134,15 @@ impl RuntimeSessionService {
                 .ok_or_else(|| MezError::invalid_args("Copilot counters unavailable"))?,
         )
         .map_err(|_| MezError::invalid_args("Copilot counters invalid"))?;
-        counters.validate()?;
-        if [
-            Some(counters.input_tokens),
-            Some(counters.output_tokens),
-            counters.reasoning_tokens,
-            counters.cached_input_tokens,
-            counters.cache_write_input_tokens,
-        ]
-        .into_iter()
-        .flatten()
-        .any(|value| value > 9_007_199_254_740_991)
-        {
-            return Err(MezError::invalid_args(
-                "Copilot counters exceed safe integers",
-            ));
-        }
         let now = current_unix_seconds();
-        let mut report = ExternalUsageReport {
-            owner: binding.accounting_owner.clone(),
-            project: None,
-            harness: "copilot".into(),
-            epoch: "pending-terminal".into(),
-            event_id,
-            sequence: 1,
-            mode: "observation".into(),
-            baseline: false,
-            observed_at: now,
-            completion_ms: None,
-            model: ModelTokenUsageKey::new("copilot", text(params, "model", 128)?),
+        let report = copilot_terminal_report(
+            binding.uid,
+            binding.accounting_owner.clone(),
+            &call,
+            text(params, "model", 128)?,
             counters,
-        };
-        report.epoch = crate::storage::token_usage::external_observation_epoch(&report)?;
+            now,
+        )?;
         Ok(ExternalUsageWork {
             admission: 0,
             accounting_incarnation: self.control.external_usage().incarnation.clone(),
