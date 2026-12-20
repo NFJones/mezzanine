@@ -315,12 +315,7 @@ async fn exchange_result_mode(
                 if heartbeat && heartbeat_forbidden(&value, expected_id) {
                     return Ok(HeartbeatExchange::Forbidden);
                 }
-                if classify_rejected
-                    && value.get("jsonrpc").and_then(serde_json::Value::as_str) == Some("2.0")
-                    && value.get("id").and_then(serde_json::Value::as_str) == Some(expected_id)
-                    && value.get("result").is_none()
-                    && value.get("error").is_some_and(serde_json::Value::is_object)
-                {
+                if classify_rejected && event_permanently_rejected(&value, expected_id) {
                     return Ok(HeartbeatExchange::Rejected);
                 }
                 if value.get("jsonrpc").and_then(serde_json::Value::as_str) != Some("2.0")
@@ -338,6 +333,32 @@ async fn exchange_result_mode(
     })
     .await
     .map_err(|_| MezError::invalid_state("event exchange deadline"))?
+}
+
+/// Only explicit request failures settle a queued observation. Capacity, I/O,
+/// invalid server state, and unrecognized error envelopes leave it pending.
+fn event_permanently_rejected(value: &serde_json::Value, expected_id: &str) -> bool {
+    value.as_object().is_some_and(|object| object.len() == 3)
+        && value["jsonrpc"] == "2.0"
+        && value["id"] == expected_id
+        && value["error"]
+            .as_object()
+            .is_some_and(|error| error.len() == 3)
+        && value["error"]["message"]
+            .as_str()
+            .is_some_and(|text| text.len() <= 4096)
+        && value["error"]["data"]
+            .as_object()
+            .is_some_and(|data| data.len() == 1)
+        && matches!(
+            (
+                value["error"]["code"].as_i64(),
+                value["error"]["data"]["mezzanine_code"].as_str()
+            ),
+            (Some(-32602), Some("invalid_params"))
+                | (Some(-32002), Some("forbidden"))
+                | (Some(-32006), Some("conflict"))
+        )
 }
 
 /// Forwards at most one event and always emits neutral JSON, suppressing secrets/errors.

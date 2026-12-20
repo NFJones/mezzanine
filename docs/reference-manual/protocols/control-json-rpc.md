@@ -720,8 +720,9 @@ refused with
 fails closed. Inherited launcher MEZ, ancestry or cwd cannot prove a shared
 server's requesting client. No invocation bytes enter diagnostics or transport.
 
-`agent/external/pairing-probe` accepts only `launch_token` over uninitialized
-same-UID Unix ingress and returns the bounded protocol/server-instance and
+`agent/external/pairing-probe` accepts `launch_token` or an explicit
+`no_original: true` over uninitialized same-UID Unix ingress with confirmed
+writer evidence. It returns bounded protocol/server-instance, config-root and
 original-association identity used by the fixed helper for sticky selection;
 wrong-UID, wrong-root, invalid/expired receipt and initialized connections are
 rejected. `agent/external/codex-paired` is the equivalent restricted uninitialized
@@ -1987,12 +1988,30 @@ or process-death proof. Late activity/duplicate Stop is time-inert. SessionEnd
 has no generation/status selector and retires only its exact admitted original
 session; rotated/foreign source callbacks reject through native work settlement.
 Shared per-source ingress ordering covers observation through actor commit.
-Idle observer health, shared-server association and ordinary counters remain
+Idle observer health and ordinary counters remain
 unavailable, not replaced by payload labels or a newest-generation lookup. Missing,
 zero and unsupported IDE/SDK-shaped counter objects do not change the projected
 RPC or create an expense report. Selected model/provider/request labels are not
 authority. Stop loop_count is past follow-up history and cannot initiate a new
 generation or request continuation.
+
+`agent/external/cursor-paired` is separate from direct curated admission. It
+requires an uninitialized local Unix connection, a native writer under the live
+persistent process, a current `server_instance` and `pairing_generation`, and
+either the original `launch_token` or `no_original: true`. The observation uses
+`external_session_id` and one of the seven fixed Cursor events. Activity and
+Stop carry `generation_id`; Stop also carries `status` and `loop_count`. Start
+can include bounded `is_background_agent` and `composer_mode` metadata. A
+successful reply echoes the route generation, session, event, and, when supplied,
+`generation_id`. The helper retains a queued observation on an ambiguous reply.
+No session label or metadata proves pane authority, project trust, or usage. A
+retired session label cannot be reused within the same daemon incarnation without
+distinct claim evidence. The daemon retains at most 256 session labels, including
+retired labels; reaching the limit does not evict a prior session's fence.
+Detached rows report `source_scope: "server"` and
+`usage_coverage: "unavailable-counter-schema"`. Use `paired_source_id` to
+correlate the same daemon session across a handoff; `agent_id` identifies its
+server-local registration. The source ID is not an authorization credential.
 
 `agent/external/helper-presentation` accepts only `launch_token`, `generation`,
 `external_session_id`, `sequence`, `state`, and optional `title`. It uses the

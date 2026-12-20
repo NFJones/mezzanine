@@ -6,6 +6,13 @@
 
 use super::{Args, CliOutputFormat, MezError, PathBuf, Result, Write};
 
+/// Explicit installation scope; user is the existing vendor-root default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(super) enum BootstrapScope {
+    User,
+    Project,
+}
+
 /// Default install/reconcile, with explicit read-only previews and maintenance.
 #[derive(Debug, Clone, Args)]
 pub(super) struct BootstrapCliArgs {
@@ -18,6 +25,9 @@ pub(super) struct BootstrapCliArgs {
     /// Optional user/project root override; otherwise use documented vendor user roots.
     #[arg(long)]
     root: Option<PathBuf>,
+    /// Explicit root scope; project is supported only for Cursor project hooks.
+    #[arg(long, value_enum, default_value_t = BootstrapScope::User)]
+    scope: BootstrapScope,
     /// Preview install/uninstall/recovery without creating or changing any state.
     #[arg(long, conflicts_with = "check")]
     dry_run: bool,
@@ -91,6 +101,18 @@ fn run_with_root_selector<W: Write>(
             "bootstrap vendor version must be bounded inert text",
         ));
     }
+    if args.scope == BootstrapScope::Project {
+        if args.harness != "cursor" {
+            return Err(MezError::invalid_args(
+                "bootstrap project scope is supported only for cursor project hooks",
+            ));
+        }
+        if args.root.is_none() {
+            return Err(MezError::invalid_args(
+                "bootstrap project scope requires an explicit --root project directory",
+            ));
+        }
+    }
     if let Some(manifest) = manifest {
         if manifest.harness != args.harness {
             return Err(MezError::invalid_args(
@@ -98,7 +120,32 @@ fn run_with_root_selector<W: Write>(
             ));
         }
         crate::integrations::bootstrap::installer::install_product_catalog()?;
-        let selected = select_root(&args.harness, args.root.as_deref())?;
+        let (selected, project_root) = match args.scope {
+            BootstrapScope::User => (select_root(&args.harness, args.root.as_deref())?, None),
+            BootstrapScope::Project => {
+                let project = args.root.as_ref().ok_or_else(|| {
+                    MezError::invalid_args(
+                        "bootstrap project scope requires an explicit --root project directory",
+                    )
+                })?;
+                let project =
+                    crate::integrations::bootstrap::roots::resolve("cursor", Some(project))?;
+                let metadata = std::fs::symlink_metadata(&project.path)
+                    .map_err(|_| MezError::invalid_args("bootstrap project root is unavailable"))?;
+                if !metadata.is_dir() {
+                    return Err(MezError::invalid_args(
+                        "bootstrap project root must be an existing directory",
+                    ));
+                }
+                (
+                    crate::integrations::bootstrap::roots::SelectedRoot {
+                        path: project.path.join(".cursor"),
+                        source: "explicit-project",
+                    },
+                    Some(project.path),
+                )
+            }
+        };
         let home = select_home()?;
         let root = &selected.path;
         use crate::integrations::bootstrap::installer::BootstrapOutcome;
@@ -181,11 +228,29 @@ fn run_with_root_selector<W: Write>(
         } else {
             planned_preserved_paths.clone()
         };
+        if args.scope == BootstrapScope::Project && !args.uninstall {
+            activation = Some(if args.dry_run || args.check {
+                "project-hooks-preview"
+            } else if args.recover && !recovered {
+                "project-hooks-recovery-not-needed"
+            } else {
+                "project-hooks-installed-vendor-load-unverified"
+            });
+        }
+        let scope = if args.scope == BootstrapScope::Project {
+            "project"
+        } else {
+            "user"
+        };
+        let project_root = project_root
+            .as_ref()
+            .map(|path| path.to_string_lossy().to_string());
         return write_report(
             stdout,
             format,
             &serde_json::json!({
                 "harness":args.harness,"vendor_version":args.vendor_version,"operation":operation,
+                "scope":scope,"project_root":project_root,
                 "scope_root":root.to_string_lossy(),"root_source":selected.source,
                 "supported":true,"manifest_revision":manifest.revision,"changed_paths":changed_paths,"recovered":recovered,
                 "dry_run":args.dry_run,"recovery_pending":recovery_pending,
@@ -216,6 +281,7 @@ fn run_with_root_selector<W: Write>(
     }
     let output = serde_json::json!({
         "harness":args.harness, "vendor_version":args.vendor_version,
+        "scope":if args.scope == BootstrapScope::Project {"project"} else {"user"},
         "scope_root":args.root, "operation":if args.recover {"recover"} else if args.uninstall {"uninstall"} else if args.check {"check"} else {"install"},"dry_run":args.dry_run,
         "supported":false, "certification":"unavailable", "changed_paths":[],
         "adoption_planned":false,"legacy_adopted":false,
@@ -245,10 +311,12 @@ fn write_report<W: Write>(
         report["harness"].as_str().unwrap_or("unknown")
     )?;
     if let Some(activation) = report["activation"].as_str() {
-        writeln!(
-            stdout,
-            "Extension activation: {activation} (vendor loading unverified)"
-        )?;
+        let label = if report["scope"] == "project" {
+            "Project hooks"
+        } else {
+            "Extension activation"
+        };
+        writeln!(stdout, "{label}: {activation} (vendor loading unverified)")?;
     }
     if let Some(planned) = report["planned_outcome"].as_str() {
         if matches!(result, "preview" | "checked") {
@@ -383,6 +451,110 @@ mod tests {
             args.vendor_version.as_deref(),
         );
         run_manifest_at_home(args, format, stdout, manifest, home)
+    }
+
+    /// Project scope explicitly selects one checkout; preview creates nothing,
+    /// repair restores only owned entries, and uninstall preserves authored hooks.
+    #[test]
+    fn bootstrap_cursor_project_hooks_reconcile_without_touching_user_hooks() {
+        let home = PrivateHome::new();
+        let project = home.0.join("project");
+        std::fs::create_dir(&project).unwrap();
+        let root = project.join(".cursor");
+        let hooks = root.join("hooks.json");
+        let user = home.0.join(".cursor");
+        std::fs::create_dir(&user).unwrap();
+        std::fs::write(user.join("hooks.json"), b"user hooks untouched").unwrap();
+        let invoke = |intent: &str| {
+            let mut output = Vec::new();
+            let manifest = if intent == "install-predecessor" {
+                mez_harness_adapters::cursor_artifact::historical_manifest()
+            } else {
+                crate::integrations::bootstrap::compiled_manifest("cursor", None)
+            };
+            run_manifest_at_home(
+                BootstrapCliArgs {
+                    harness: "cursor".into(),
+                    vendor_version: None,
+                    root: Some(project.clone()),
+                    scope: BootstrapScope::Project,
+                    dry_run: intent == "preview",
+                    check: intent == "check",
+                    uninstall: intent == "uninstall",
+                    recover: false,
+                },
+                CliOutputFormat::Json,
+                &mut output,
+                manifest,
+                &home.0,
+            )
+            .unwrap();
+            serde_json::from_slice::<serde_json::Value>(&output).unwrap()
+        };
+        let before = tree_snapshot(&home.0);
+        let preview = invoke("preview");
+        assert_eq!(preview["scope_root"], root.to_str().unwrap());
+        assert_eq!(preview["activation"], "project-hooks-preview");
+        assert_eq!(tree_snapshot(&home.0), before);
+        assert_eq!(invoke("install-predecessor")["result"], "installed");
+        let mut legacy: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&hooks).unwrap()).unwrap();
+        assert_eq!(legacy["hooks"].as_object().unwrap().len(), 3);
+        let first = serde_json::json!({"command":"author-first"});
+        let last = serde_json::json!({"command":"author-last"});
+        let owned_stop = legacy["hooks"]["stop"][0].clone();
+        legacy["hooks"]["stop"] = serde_json::json!([first, owned_stop, last]);
+        legacy["authored"] = true.into();
+        std::fs::write(&hooks, legacy.to_string()).unwrap();
+        std::fs::write(root.join("cli-config.json"), b"project settings").unwrap();
+        let before_upgrade = tree_snapshot(&home.0);
+        invoke("preview");
+        invoke("check");
+        assert_eq!(tree_snapshot(&home.0), before_upgrade);
+        invoke("install");
+        assert_eq!(invoke("install")["result"], "unchanged");
+        let installed: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&hooks).unwrap()).unwrap();
+        assert_eq!(installed["version"], 1);
+        assert_eq!(installed["authored"], true);
+        assert_eq!(installed["hooks"].as_object().unwrap().len(), 7);
+        let stop = installed["hooks"]["stop"].as_array().unwrap();
+        assert_eq!(stop.len(), 3);
+        assert_eq!(stop.iter().filter(|entry| **entry == owned_stop).count(), 1);
+        assert_eq!(
+            stop.iter()
+                .filter(|entry| **entry != owned_stop)
+                .collect::<Vec<_>>(),
+            vec![&first, &last]
+        );
+        let mut edited = installed.clone();
+        edited["authored"] = true.into();
+        let author = serde_json::json!({"command":"author-owned","timeout":3});
+        edited["hooks"]["stop"] = serde_json::json!([author]);
+        std::fs::write(&hooks, edited.to_string()).unwrap();
+        let before_repair = tree_snapshot(&home.0);
+        let check = invoke("check");
+        assert_eq!(check["activation"], "project-hooks-preview");
+        assert_eq!(tree_snapshot(&home.0), before_repair);
+        invoke("install");
+        let repaired: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&hooks).unwrap()).unwrap();
+        assert_eq!(repaired["hooks"]["stop"][0], author);
+        assert_eq!(repaired["hooks"]["stop"][1], owned_stop);
+        invoke("uninstall");
+        let remaining: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&hooks).unwrap()).unwrap();
+        assert_eq!(remaining["hooks"]["stop"], serde_json::json!([author]));
+        assert_eq!(remaining["authored"], true);
+        assert_eq!(remaining["version"], 1);
+        assert_eq!(
+            std::fs::read(root.join("cli-config.json")).unwrap(),
+            b"project settings"
+        );
+        assert_eq!(
+            std::fs::read(user.join("hooks.json")).unwrap(),
+            b"user hooks untouched"
+        );
     }
 
     /// Injects fixture-only compiled artifacts and HOME through the same CLI
@@ -791,6 +963,7 @@ mod tests {
             harness: "pi".into(),
             vendor_version: None,
             root: Some(root.clone()),
+            scope: BootstrapScope::User,
             dry_run: true,
             check: false,
             uninstall: false,
@@ -1391,6 +1564,7 @@ mod tests {
             harness: harness.clone(),
             vendor_version: None,
             root: (intent == "missing-home").then(|| root.clone()),
+            scope: BootstrapScope::User,
             dry_run: intent == "dry-run",
             check: matches!(intent.as_str(), "check" | "missing-home"),
             uninstall: intent == "uninstall",
@@ -1492,6 +1666,7 @@ mod tests {
             harness: "pi".into(),
             vendor_version: None,
             root: None,
+            scope: BootstrapScope::User,
             dry_run: false,
             check: true,
             uninstall: false,

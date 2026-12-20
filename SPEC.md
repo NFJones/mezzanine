@@ -1022,7 +1022,28 @@ sessionEnd MAY retire. Children MUST NOT repaint parents. Hooks MUST emit only
 neutral JSON, without user continuation/approval/title/config/provider effects.
 Bootstrap MUST report lifecycle unverified and usage unavailable-counter-schema.
 Missing starts/events and silence MUST remain observable loss, not idle-renewal
-proof. Shared preexisting servers MUST NOT be associated by inherited environment.
+proof. Inherited environment alone MUST NOT establish a shared server association.
+
+Persistent Cursor hooks use a separate server-scoped observational route for
+local `agent persist`, ACP, and same-machine `agent worker` or `worker controller`
+processes. The helper MUST qualify the native daemon and the server MUST verify
+same-UID ingress and native writer ancestry. A verified launch association
+selects the original server; without one, select the newest eligible local server
+in the same config root. Once selected, the server stays sticky until confirmed
+endpoint loss or instance replacement, using the same failover ordering as Codex.
+The helper MAY retry normalized callbacks from an owner-private bounded spool;
+loss of coverage MUST NOT trigger transcript or provider replay. Session labels
+scope lifecycle within a daemon and MUST NOT grant pane or project authority.
+If a session label is reused after retirement without distinct claim evidence,
+it MUST NOT revive the retired session. The direct interactive contract above
+remains separate. Remote cloud workers are out of scope.
+
+`mez bootstrap cursor --scope project --root <absolute-project-root>` applies
+the existing exact-member ownership and recovery rules to that checkout's
+`.cursor/hooks.json`. It MUST require an explicit existing project directory,
+preserve authored hooks and sibling files, and never imply that the vendor has
+loaded the hooks. Default bootstrap continues to select the user scope.
+
 Usage MUST remain unavailable until exact CLI counter fields/subset semantics,
 stable request/report identity and original expense-origin correlation are
 evidenced. Staff statements that counters exist MUST NOT invent usage.input_tokens

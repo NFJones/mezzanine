@@ -121,7 +121,7 @@ extension surfaces; they do not attest that a vendor loaded Mezzanine's bytes.
 | Claude | [Mods and policy](https://code.claude.com/docs/en/plugins/mods/overview) | Installed module/native matrix and separate request/child controls; actual SDK loading remains unverified. |
 | Codex | [Inspected hook source](https://github.com/openai/codex/tree/1cc3cf8060c5f1dbd4e3a4d75e1a77b523e0c1ad/codex-rs/hooks) | `codex_` native/projector/installed controls cover the supported direct-source subset; positive shared-daemon requesting-client association is unavailable. The source revision is evidence, not a required runtime version. |
 | Copilot | [Hook locations and events](https://docs.github.com/en/copilot/reference/hooks-reference) and [bundled-SDK extensions](https://docs.github.com/en/copilot/tutorials/create-an-extension) | Classic/native matrix plus separate SDK-shaped per-call projector, durable canonical replay, bounded gaps and exact missing-default activation controls. Original request/project provenance and actual vendor loading remain unqualified. |
-| Cursor | [Hook schema](https://cursor.com/docs/hooks) | Installed CLI callback/native matrix; exact CLI usage/counter multiplicity and broader client continuity remain unqualified. IDE samples do not qualify CLI billing. |
+| Cursor | [Hook schema](https://cursor.com/docs/hooks) | Installed interactive callback matrix and Linux persistent, ACP, and local worker pairing fixtures. Vendor loading and exact usage remain unverified; IDE samples do not qualify CLI billing. |
 | OpenCode | [Plugin discovery](https://opencode.ai/docs/plugins/) and [ordinary TUI](https://opencode.ai/docs/tui/) | `scripts/test-opencode-tui.mjs` checks client-local selection, waits, disposal and durable-ACK finalized-message delivery. `external_enrollment_installed_opencode_tui_uses_client_local_association` is a separate explicit offline native fixture requiring an existing host runtime and built helper; the Rust unit path independently qualifies native admission and durable accounting. Actual vendor loading remains unverified. |
 | Pi | [Extension source](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/extensions.md) | Separate lifecycle/accounting and assembled acceptance scope; this matrix does not certify it. |
 
@@ -266,8 +266,29 @@ beyond that cap reject rather than evict old IDs or invent a replacement turn;
 terminal callbacks for the last admitted generation remain deliverable. Rejected
 callbacks do not renew observer proof. Normal health/lease expiry exposes loss,
 without treating missing events as successful completion. Exact old
-end cannot retire a different session or rotated observer. Idle silence and a
-shared preexisting daemon lack persistent observer/client association proof.
+end cannot retire a different session or rotated observer. Idle silence does not
+prove observer health.
+
+For a same-machine self-hosted worker, install the callbacks in the checkout with
+`mez bootstrap cursor --scope project --root /absolute/path/to/checkout`. This
+reconciles `.cursor/hooks.json` without changing user hooks, project settings,
+or authored callback order. Use the same scope and root for `--check`,
+`--dry-run`, `--recover`, or `--uninstall`. The hook invokes the absolute local
+Mez executable recorded at installation; rerun bootstrap after relocating it.
+Installation does not verify vendor loading. Remote cloud workers are unsupported.
+
+On Linux, qualified local persistent, ACP, and self-hosted worker processes use
+server-scoped pairing instead of the interactive pane route. The original Mez
+server stays selected while live. After confirmed loss, the helper selects the
+newest compatible local server; a daemon started outside Mez starts with this
+fallback. When no eligible server is available, the helper queues bounded,
+content-free observations. The on-demand relinker retries for up to 15 seconds;
+after that, another callback can retry the remaining queue. A silent session's
+telemetry lease expires, but a new valid observation can resume the same session
+on that server without a duplicate registration. Pairing tracks the daemon, not
+its requesting client or a project inferred from the callback. It grants no
+input, approval, or continuation capability.
+
 Bootstrap reports lifecycle `unverified`, usage `unavailable-counter-schema` in
 plain and JSON. Vendor staff confirms interactive afterAgentResponse counts and
 stop status/loop_count, but current reference documents only response text, not

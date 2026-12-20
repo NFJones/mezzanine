@@ -93,6 +93,12 @@ impl RuntimeServiceFixture {
         self
     }
 
+    /// Overrides the captured session creation timestamp for distinct server identities.
+    pub(crate) fn created_at_unix_seconds(mut self, seconds: u64) -> Self {
+        self.created_at_unix_seconds = seconds;
+        self
+    }
+
     /// Builds the runtime service.
     pub(crate) fn build(self) -> RuntimeSessionService {
         let session = SessionFixture::new().size(self.size).build();

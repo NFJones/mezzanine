@@ -5,6 +5,8 @@
  * vendors execute their installed command/exec entries. Only synthetic public
  * callbacks are emitted; no vendor, transcript, provider or user config is read.
  * A separate coordination socket carries phase bytes only, not control claims.
+ * Cursor here is the direct interactive path only; the Rust installed Cursor
+ * fixtures cover persistent, ACP, and project-scoped worker pairing separately.
  */
 import assert from 'node:assert/strict';
 import { readFile, readdir } from 'node:fs/promises';

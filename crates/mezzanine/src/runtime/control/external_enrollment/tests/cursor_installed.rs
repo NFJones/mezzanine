@@ -5,6 +5,456 @@
 
 use super::*;
 
+/// Starts the installed worker hook before the Unix listener accepts frames.
+/// The first callback must survive the probe deadline and arrive via relink.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires freshly built sibling mez binary; installed Cursor relink qualification"]
+async fn external_cursor_installed_project_worker_delivers_queued_start() {
+    installed_cursor_paired_handoff("cursor-worker", "worker", true, false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires freshly built sibling mez binary; installed Cursor relink qualification"]
+async fn external_cursor_installed_persist_delivers_queued_start() {
+    installed_cursor_paired_handoff("cursor-persist", "persist", false, false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires freshly built sibling mez binary; installed Cursor relink qualification"]
+async fn external_cursor_installed_acp_delivers_queued_start() {
+    installed_cursor_paired_handoff("cursor-acp", "acp", false, false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires freshly built sibling mez binary; installed Cursor relink qualification"]
+async fn external_cursor_installed_no_original_waits_then_rehomes() {
+    installed_cursor_paired_handoff("cursor-persist", "persist", false, true).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn installed_cursor_paired_handoff(
+    mode: &str,
+    topology: &str,
+    project_scope: bool,
+    no_original: bool,
+) {
+    use crate::host::async_runtime::{
+        AsyncRuntimeActorConfig, AsyncRuntimeControlConnectionConfig, AsyncRuntimeSessionActor,
+        serve_async_runtime_control_listener,
+    };
+    use crate::runtime::RuntimeLifecycleState;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut fixture = fixture_with_launch_association(mode, None, !no_original, no_original)
+        .await
+        .expect("installed Cursor requires native evidence");
+    let helper = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("mez");
+    let home = fixture.directory.join("home");
+    let checkout = fixture.directory.join("checkout");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::create_dir(&checkout).unwrap();
+    let mut bootstrap = std::process::Command::new(helper);
+    bootstrap.args(["--json", "bootstrap", "cursor"]);
+    let vendor_root = if project_scope {
+        bootstrap
+            .args(["--scope", "project", "--root"])
+            .arg(&checkout);
+        checkout.join(".cursor")
+    } else {
+        home.join(".cursor")
+    };
+    let output = bootstrap.env_clear().env("HOME", &home).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let hooks: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(vendor_root.join("hooks.json")).unwrap()).unwrap();
+    let creator = fixture.connection.unix_origin().unwrap().identity;
+    let uid = crate::runtime::current_effective_uid();
+    let (config, runtime_root) = if no_original {
+        let config = crate::config::ConfigPaths::from_home(home.clone())
+            .root()
+            .to_path_buf();
+        std::fs::create_dir_all(&config).unwrap();
+        fixture.service.set_config_root(config.clone());
+        let runtime = fixture.directory.join(format!("mez-{uid}"));
+        crate::runtime::ensure_private_socket_directory(&runtime, uid).unwrap();
+        (config, runtime)
+    } else {
+        (fixture.directory.join("config"), fixture.directory.clone())
+    };
+    use crate::storage::registry::{SessionRecord, SessionRegistry};
+    let registry = SessionRegistry::new(runtime_root.clone(), uid);
+    let original = runtime_root.join("control.sock");
+    let preexisting_home = no_original.then_some(&home);
+    let spool = crate::integrations::harness_pairing::spool_directory(
+        &config,
+        uid,
+        creator.process_id,
+        creator.start_token,
+    );
+    let launch = serde_json::json!({
+        "command": hooks["hooks"]["sessionStart"][0]["command"],
+        "checkout": checkout,
+        "preexisting_home": preexisting_home,
+        "runtime_parent": fixture.directory,
+        "event": {
+            "hook_event_name": "sessionStart",
+            "session_id": "worker-claim",
+            "conversation_id": "worker-claim",
+            "is_background_agent": true,
+            "prompt": "PRIVATE-CURSOR-FIXTURE",
+        },
+    })
+    .to_string();
+
+    fixture.socket.write_all(&[9]).await.unwrap();
+    fixture
+        .socket
+        .write_u32(launch.len().try_into().unwrap())
+        .await
+        .unwrap();
+    fixture.socket.write_all(launch.as_bytes()).await.unwrap();
+    let mut neutral = [0];
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        fixture.socket.read_exact(&mut neutral),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(neutral, [1]);
+    let queued = crate::integrations::harness_pairing::read_spool_payloads(
+        &config,
+        uid,
+        creator.process_id,
+        creator.start_token,
+    )
+    .unwrap();
+    assert_eq!(queued.len(), 1);
+    assert!(!queued[0].1.to_string().contains("PRIVATE-CURSOR-FIXTURE"));
+
+    if no_original {
+        let session = fixture.service.session();
+        registry
+            .upsert(SessionRecord::from_session(
+                session,
+                original.clone(),
+                100,
+                None,
+            ))
+            .unwrap();
+    }
+    let service = std::mem::replace(&mut fixture.service, RuntimeServiceFixture::new().build());
+    let (handle, actor) =
+        AsyncRuntimeSessionActor::new(service, AsyncRuntimeActorConfig::default()).unwrap();
+    let actor = tokio::spawn(actor.run());
+    let listener = serve_async_runtime_control_listener(
+        &fixture.listener,
+        &handle,
+        AsyncRuntimeControlConnectionConfig::new(8192, uid).unwrap(),
+        |_, state| {
+            matches!(
+                state,
+                RuntimeLifecycleState::Stopping | RuntimeLifecycleState::Killed
+            )
+        },
+    );
+    let delivery = async {
+        let delivered = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let pending = std::fs::read_dir(&spool).unwrap().any(|entry| {
+                    entry
+                        .unwrap()
+                        .path()
+                        .extension()
+                        .is_some_and(|ext| ext == "json")
+                });
+                if !pending {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        handle.shutdown().await.unwrap();
+        delivered
+    };
+    let (served, delivered) = tokio::join!(listener, delivery);
+    fixture.service = actor.await.unwrap().service;
+    assert!(served.unwrap() >= 2);
+    delivered.expect("relink did not clear the queued callback");
+    let rows = fixture.service.external_agent_rows();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["external_session_id"], "worker-claim");
+    assert_eq!(rows[0]["no_original"], no_original);
+    assert_eq!(
+        rows[0]["pairing_state"],
+        if no_original {
+            "no-original"
+        } else {
+            "paired-original"
+        }
+    );
+    assert_eq!(rows[0]["topology"], topology);
+    assert_eq!(rows[0]["usage_coverage"], "unavailable-counter-schema");
+    assert_eq!(rows[0]["controls"], serde_json::json!([]));
+    let source_id = rows[0]["paired_source_id"].as_str().unwrap().to_owned();
+
+    if project_scope {
+        // Model prior retired claims without replaying 254 hook processes.
+        // Keep one free slot for other-claim; the next Start must be rejected.
+        let fences = config
+            .join("harness-pairing")
+            .join("cursor-sources")
+            .join(format!(
+                "{uid}-{}-{}",
+                creator.process_id, creator.start_token
+            ));
+        assert_eq!(std::fs::read_dir(&fences).unwrap().count(), 1);
+        for index in 0..254 {
+            std::fs::File::create(fences.join(format!("{index:064x}.json"))).unwrap();
+        }
+    }
+
+    // Lose the original endpoint without terminating the worker. The successor
+    // runs in a separate process and has no pane process for this source.
+    let successor = runtime_root.join("successor.sock");
+    std::fs::remove_file(original).unwrap();
+    let checkpoint = fixture.directory.join("checkpoint.sock");
+    let checkpoints = tokio::net::UnixListener::bind(&checkpoint).unwrap();
+    let mut successor_process = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "runtime::control::external_enrollment::tests::cursor_installed::cursor_successor_process_fixture",
+            "--ignored",
+            "--quiet",
+        ])
+        .env("MEZ_TEST_CURSOR_CHECKPOINT", checkpoint)
+        .env("MEZ_TEST_CURSOR_SUCCESSOR", &successor)
+        .env("MEZ_TEST_CURSOR_CONFIG", &config)
+        .stdout(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let (mut checkpoints, _) = tokio::time::timeout(Duration::from_secs(8), checkpoints.accept())
+        .await
+        .expect("successor did not publish its listener and registry record")
+        .unwrap();
+    let successor_pid = successor_process.id().unwrap();
+    assert_ne!(successor_pid, std::process::id());
+    {
+        let delivered = tokio::time::timeout(Duration::from_secs(8), async {
+            for (event, mut payload) in [
+                (
+                    "beforeSubmitPrompt",
+                    serde_json::json!({
+                        "conversation_id": "worker-claim", "generation_id": "worker-turn",
+                    }),
+                ),
+                (
+                    "sessionStart",
+                    serde_json::json!({
+                        "session_id": "other-claim", "conversation_id": "other-claim",
+                    }),
+                ),
+                (
+                    "sessionStart",
+                    serde_json::json!({
+                        "session_id": "overflow-claim", "conversation_id": "overflow-claim",
+                    }),
+                ),
+                (
+                    "stop",
+                    serde_json::json!({
+                        "conversation_id": "worker-claim", "generation_id": "worker-turn",
+                        "status": "completed", "loop_count": 0,
+                    }),
+                ),
+                (
+                    "sessionEnd",
+                    serde_json::json!({
+                        "session_id": "other-claim", "conversation_id": "other-claim",
+                        "reason": "completed",
+                    }),
+                ),
+            ] {
+                let overflow = payload["session_id"] == "overflow-claim";
+                if overflow && !project_scope {
+                    continue;
+                }
+                payload["hook_event_name"] = event.into();
+                let launch = serde_json::json!({
+                    "command": hooks["hooks"][event][0]["command"],
+                    "checkout": checkout,
+                    "preexisting_home": preexisting_home,
+                    "runtime_parent": fixture.directory,
+                    "event": payload,
+                })
+                .to_string();
+                fixture.socket.write_all(&[9]).await.unwrap();
+                fixture
+                    .socket
+                    .write_u32(launch.len().try_into().unwrap())
+                    .await
+                    .unwrap();
+                fixture.socket.write_all(launch.as_bytes()).await.unwrap();
+                fixture.socket.read_exact(&mut neutral).await.unwrap();
+                assert_eq!(neutral, [1]);
+                while std::fs::read_dir(&spool).unwrap().any(|entry| {
+                    entry
+                        .unwrap()
+                        .path()
+                        .extension()
+                        .is_some_and(|ext| ext == "json")
+                }) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                if overflow {
+                    let diagnostic = crate::integrations::harness_pairing::diagnostic_path(
+                        &config,
+                        uid,
+                        creator.process_id,
+                        creator.start_token,
+                    );
+                    let codes = std::fs::read_to_string(diagnostic).unwrap();
+                    assert!(codes.lines().any(|code| code == "spool-gap"), "{codes}");
+                }
+            }
+        })
+        .await;
+        delivered.expect("successor did not settle the queued callbacks");
+    }
+    assert!(fixture.service.external_agent_rows().is_empty());
+    checkpoints.write_u8(1).await.unwrap();
+    let rows: Vec<serde_json::Value> = tokio::time::timeout(Duration::from_secs(5), async {
+        let count = checkpoints.read_u32().await.unwrap() as usize;
+        assert!(count <= 8192);
+        let mut buffer = vec![0; count];
+        checkpoints.read_exact(&mut buffer).await.unwrap();
+        serde_json::from_slice(&buffer).unwrap()
+    })
+    .await
+    .expect("successor rows unavailable");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["external_session_id"], "worker-claim");
+    assert_eq!(rows[0]["paired_source_id"], source_id.as_str());
+    assert_eq!(
+        rows[0]["paired_current_server"]
+            .as_str()
+            .unwrap()
+            .split(':')
+            .next(),
+        Some(successor_pid.to_string().as_str()),
+    );
+    assert_eq!(rows[0]["pairing_state"], "rehomed");
+    assert_eq!(rows[0]["pairing_generation"], 2);
+    assert_eq!(rows[0]["observer_epoch"], 2);
+    assert_eq!(rows[0]["status"], "ready");
+    assert_eq!(rows[0]["stop_loop_count"], 0);
+
+    // Exit the exact native creator without a sessionEnd for the surviving
+    // session or a successor pane exit.
+    // The original shell owns and reaps this child; EOF alone is not evidence
+    // that the process incarnation is gone.
+    fixture.socket.write_all(&[2]).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while crate::integrations::harness_pairing::process_matches_identity(
+            creator.process_id,
+            creator.start_token,
+        ) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the native creator did not exit and get reaped");
+    checkpoints.write_u8(2).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), successor_process.wait())
+            .await
+            .expect("successor did not exit")
+            .unwrap()
+            .success()
+    );
+}
+
+/// Self-executing successor with a production control listener and a separate
+/// test-only checkpoint socket. Callback admission never uses the checkpoint.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "self-executing installed Cursor successor"]
+async fn cursor_successor_process_fixture() {
+    use crate::host::async_runtime::{
+        AsyncRuntimeActorConfig, AsyncRuntimeControlConnectionConfig, AsyncRuntimeSessionActor,
+        serve_async_runtime_control_listener,
+    };
+    use crate::runtime::RuntimeLifecycleState;
+    use crate::storage::registry::{SessionRecord, SessionRegistry};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let Some(checkpoint) = std::env::var_os("MEZ_TEST_CURSOR_CHECKPOINT") else {
+        return;
+    };
+    let socket = std::path::PathBuf::from(std::env::var_os("MEZ_TEST_CURSOR_SUCCESSOR").unwrap());
+    let config = std::path::PathBuf::from(std::env::var_os("MEZ_TEST_CURSOR_CONFIG").unwrap());
+    let uid = crate::runtime::current_effective_uid();
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    crate::runtime::enable_unix_writer_credentials(listener.as_raw_fd()).unwrap();
+    let mut service = RuntimeServiceFixture::new()
+        .control_socket(&socket)
+        .created_at_unix_seconds(200)
+        .build();
+    service.set_config_root(config);
+    SessionRegistry::new(socket.parent().unwrap().to_path_buf(), uid)
+        .upsert(SessionRecord::from_session(
+            service.session(),
+            socket,
+            200,
+            None,
+        ))
+        .unwrap();
+    let (handle, actor) =
+        AsyncRuntimeSessionActor::new(service, AsyncRuntimeActorConfig::default()).unwrap();
+    let actor = tokio::spawn(actor.run());
+    let mut checkpoints = tokio::net::UnixStream::connect(checkpoint).await.unwrap();
+    let listener = serve_async_runtime_control_listener(
+        &listener,
+        &handle,
+        AsyncRuntimeControlConnectionConfig::new(8192, uid).unwrap(),
+        |_, state| {
+            matches!(
+                state,
+                RuntimeLifecycleState::Stopping | RuntimeLifecycleState::Killed
+            )
+        },
+    );
+    let stop = async {
+        assert_eq!(checkpoints.read_u8().await.unwrap(), 1);
+        handle.shutdown().await.unwrap();
+    };
+    let (served, ()) = tokio::join!(listener, stop);
+    assert!(served.unwrap() >= 2);
+    let mut service = actor.await.unwrap().service;
+    let rows = serde_json::to_vec(&service.external_agent_rows()).unwrap();
+    checkpoints
+        .write_u32(rows.len().try_into().unwrap())
+        .await
+        .unwrap();
+    checkpoints.write_all(&rows).await.unwrap();
+    assert_eq!(checkpoints.read_u8().await.unwrap(), 2);
+    service.cleanup_cursor_paired();
+    assert!(service.external_agent_rows().is_empty());
+    assert!(!service.cursor_paired_cleanup_needed());
+}
+
 /// Bare bootstrap twice in an isolated HOME then ordinary creator execution of
 /// exact installed hooks admits only its native source. Prompt/Stop generations
 /// repaint observational status; missing, zero and unsupported IDE/SDK expense

@@ -116,6 +116,7 @@ pub(crate) use frozen_replay::{RuntimeFrozenReplayCopySource, RuntimeFrozenRepla
 pub(crate) use history_source::RuntimeAgentHistorySource;
 mod external_usage_requests;
 pub(crate) use external_usage_requests::ExternalUsageBeginWork;
+mod cursor_paired;
 mod server_paired;
 use mez_agent::{
     SkillDocument, insert_context_block_by_placement, is_valid_skill_name,
@@ -1370,7 +1371,9 @@ impl RuntimeSessionService {
 
         if matches!(
             request.method.as_str(),
-            "agent/external/pairing-probe" | "agent/external/codex-paired"
+            "agent/external/pairing-probe"
+                | "agent/external/codex-paired"
+                | "agent/external/cursor-paired"
         ) {
             let result = if request.method == "agent/external/pairing-probe" {
                 let params = request
@@ -1379,6 +1382,8 @@ impl RuntimeSessionService {
                     .and_then(|raw| serde_json::from_str(raw).ok())
                     .unwrap_or(serde_json::Value::Null);
                 self.pairing_probe(&params, connection)
+            } else if request.method == "agent/external/cursor-paired" {
+                self.cursor_paired_observe(&request, connection)
             } else {
                 self.codex_paired_observe(&request, connection)
             };

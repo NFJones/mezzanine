@@ -121,7 +121,7 @@ impl ServerPairedRegistry {
     }
 }
 
-fn current_server_instance(service: &RuntimeSessionService) -> String {
+pub(super) fn current_server_instance(service: &RuntimeSessionService) -> String {
     let pid = std::process::id();
     let start = harness_pairing::current_process_start_token(pid);
     harness_pairing::server_instance_id(
@@ -132,14 +132,14 @@ fn current_server_instance(service: &RuntimeSessionService) -> String {
     )
 }
 
-fn peer_uid(connection: &ControlConnectionState) -> Result<u32> {
+pub(super) fn peer_uid(connection: &ControlConnectionState) -> Result<u32> {
     match connection.authenticated_peer() {
         Some(AuthenticatedPeer::UnixUser { uid }) => Ok(*uid),
         _ => Err(MezError::forbidden("paired hook requires Unix transport")),
     }
 }
 
-fn verify_receipt(
+pub(super) fn verify_receipt(
     service: &RuntimeSessionService,
     connection: &ControlConnectionState,
     token: &str,
@@ -161,6 +161,27 @@ fn verify_receipt(
         return Err(MezError::forbidden("launch receipt owner unavailable"));
     }
     Ok((uid, receipt))
+}
+
+/// Verifies same-UID Unix writer evidence without a launch receipt. Used only
+/// for the explicit no-original pairing fallback; it grants no source authority.
+pub(super) fn verify_no_original_ingress(
+    service: &RuntimeSessionService,
+    connection: &ControlConnectionState,
+) -> Result<u32> {
+    let uid = peer_uid(connection)?;
+    let origin = connection
+        .unix_origin()
+        .filter(|origin| origin.uid() == uid && origin.writer_confirmed())
+        .ok_or_else(|| MezError::forbidden("paired hook writer unavailable"))?;
+    origin
+        .reobserve()
+        .map_err(|_| MezError::forbidden("paired hook writer changed"))?;
+    service
+        .integration
+        .config_root()
+        .ok_or_else(|| MezError::forbidden("paired server config root unavailable"))?;
+    Ok(uid)
 }
 
 fn verify_codex_daemon(
@@ -391,17 +412,46 @@ impl RuntimeSessionService {
                 "pairing probe requires uninitialized Unix ingress",
             ));
         }
-        let token = parse_identifier(params, "launch_token", 64)?;
-        let (_uid, receipt) = verify_receipt(self, connection, &token)?;
+        let config_root = self
+            .integration
+            .config_root()
+            .ok_or_else(|| MezError::forbidden("paired server config root unavailable"))?;
+        let no_original = params
+            .get("no_original")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let has_token = params
+            .get("launch_token")
+            .is_some_and(|value| !value.is_null());
+        let (original_server, original_socket) = match (has_token, no_original) {
+            (true, false) => {
+                let token = parse_identifier(params, "launch_token", 64)?;
+                let (_uid, receipt) = verify_receipt(self, connection, &token)?;
+                (receipt.original_server, receipt.original_socket)
+            }
+            (false, true) => {
+                let _uid = verify_no_original_ingress(self, connection)?;
+                (
+                    current_server_instance(self),
+                    self.session.socket_path().to_string_lossy().into_owned(),
+                )
+            }
+            _ => {
+                return Err(MezError::invalid_args(
+                    "pairing probe requires a launch token or no-original marker",
+                ));
+            }
+        };
         Ok(serde_json::json!({
             "protocol": PROTOCOL,
             "server_instance": current_server_instance(self),
-            "original_server": receipt.original_server,
-            "original_socket": receipt.original_socket,
+            "original_server": original_server,
+            "original_socket": original_socket,
             "created_at_unix_seconds": self.session.created_at_unix_seconds(),
             "started_at_unix_seconds": self.session.started_at_unix_seconds(),
             "session_id": self.session.id.to_string(),
             "last_attach_at_unix_seconds": self.session.last_attach_at_unix_seconds(),
+            "config_root_digest": harness_pairing::root_digest(config_root),
         })
         .to_string())
     }

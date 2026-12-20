@@ -669,7 +669,7 @@ pub(super) const CONTROL_METHOD_REGISTRY: &[ControlMethodSpec] = &[
     ControlMethodSpec {
         method: "agent/external/pairing-probe",
         dispatch: ControlDispatchKind::ExternalAgent,
-        params_schema: ControlParamsSchema::Allowed(&["launch_token"]),
+        params_schema: ControlParamsSchema::Allowed(&["launch_token", "no_original"]),
     },
     ControlMethodSpec {
         method: "agent/external/codex-paired",
@@ -769,6 +769,23 @@ pub(super) const CONTROL_METHOD_REGISTRY: &[ControlMethodSpec] = &[
             "event",
             "generation_id",
             "status",
+        ]),
+    },
+    ControlMethodSpec {
+        method: "agent/external/cursor-paired",
+        dispatch: ControlDispatchKind::ExternalAgent,
+        params_schema: ControlParamsSchema::Allowed(&[
+            "launch_token",
+            "no_original",
+            "pairing_generation",
+            "server_instance",
+            "external_session_id",
+            "event",
+            "generation_id",
+            "status",
+            "loop_count",
+            "is_background_agent",
+            "composer_mode",
         ]),
     },
     ControlMethodSpec {

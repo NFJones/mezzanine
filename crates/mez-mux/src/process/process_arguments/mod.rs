@@ -70,6 +70,14 @@ fn macos_refusal(bytes: &[u8], refuse: fn(&[Vec<u8>]) -> bool) -> Option<bool> {
 /// revalidate native identity before and after the query.
 #[cfg(target_os = "linux")]
 pub fn process_argument_refusal_for_pid(pid: u32, refuse: fn(&[Vec<u8>]) -> bool) -> Option<bool> {
+    classify_linux_process_arguments(pid, refuse)
+}
+
+/// Classifies one complete Linux argv snapshot. Return inert classification
+/// only, never argument bytes. This is a topology hint, not process identity,
+/// and has no Darwin counterpart: its possible layouts are refusal-only.
+#[cfg(target_os = "linux")]
+pub fn classify_linux_process_arguments<T>(pid: u32, classify: fn(&[Vec<u8>]) -> T) -> Option<T> {
     use std::io::Read;
     if pid == 0 {
         return None;
@@ -80,7 +88,7 @@ pub fn process_argument_refusal_for_pid(pid: u32, refuse: fn(&[Vec<u8>]) -> bool
         .take((MAX_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
         .ok()?;
-    Some(refuse(&parse_nul_arguments(&bytes)?))
+    Some(classify(&parse_nul_arguments(&bytes)?))
 }
 
 /// Conservatively applies a negative-only predicate to every feasible Darwin

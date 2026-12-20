@@ -61,6 +61,34 @@ impl UnixParentProcess {
         }
     }
 
+    /// Reports positive exit evidence from the retained pidfd. A failed poll
+    /// does not establish death and must not authorize durable cleanup.
+    pub(crate) fn has_exited(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let mut poll = [rustix::event::PollFd::new(
+                &self.lifetime,
+                rustix::event::PollFlags::IN,
+            )];
+            matches!(
+                rustix::event::poll(
+                    &mut poll,
+                    Some(&rustix::event::Timespec {
+                        tv_sec: 0,
+                        tv_nsec: 0,
+                    })
+                ),
+                Ok(1)
+            ) && poll[0]
+                .revents()
+                .intersects(rustix::event::PollFlags::IN | rustix::event::PollFlags::HUP)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
     /// Rechecks retained-parent birth/relationship and UID within its lifetime;
     /// helper survival is not required and PID reuse can never replace the fd.
     #[allow(

@@ -58,6 +58,8 @@ pub use process_ancestry::{
     process_parent_identity_for_pid,
 };
 #[doc(hidden)]
+#[cfg(target_os = "linux")]
+pub use process_arguments::classify_linux_process_arguments;
 pub use process_arguments::process_argument_refusal_for_pid;
 #[doc(hidden)]
 pub use process_metadata::filesystem_credentials_for_pid;

@@ -7,6 +7,7 @@ mod cold_source_recovery;
 mod curated_request_client;
 mod curated_usage;
 mod curated_usage_gaps;
+mod cursor_pairing;
 mod helper_accounting;
 mod opencode_ordinary;
 mod root_replacement;
@@ -55,16 +56,40 @@ async fn fixture_with_start_directory(
     mode: &str,
     start: Option<&std::path::Path>,
 ) -> Option<Fixture> {
+    fixture_with_launch_association(mode, start, false, false).await
+}
+
+async fn fixture_with_launch_association(
+    mode: &str,
+    start: Option<&std::path::Path>,
+    launch_association: bool,
+    isolated_runtime: bool,
+) -> Option<Fixture> {
     let directory = std::path::Path::new("/tmp").join(format!(
         "mez-enroll-{}-{:x}",
         std::process::id(),
         rand::random::<u64>()
     ));
-    std::fs::create_dir(&directory).unwrap();
-    let path = directory.join("control.sock");
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&directory)
+        .unwrap();
+    let runtime_root = if isolated_runtime {
+        let uid = crate::runtime::current_effective_uid();
+        let root = directory.join(format!("mez-{uid}"));
+        crate::runtime::ensure_private_socket_directory(&root, uid).unwrap();
+        root
+    } else {
+        directory.clone()
+    };
+    let path = runtime_root.join("control.sock");
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
     crate::runtime::enable_unix_writer_credentials(listener.as_raw_fd()).unwrap();
     let mut service = RuntimeServiceFixture::new().control_socket(&path).build();
+    if launch_association {
+        service.set_config_root(directory.join("config"));
+    }
     if let Some(start) = start {
         service
             .start_initial_pane_process_with_start_directory(None, start)
@@ -98,7 +123,15 @@ async fn launch_ordinary_fixture(
     let executable = std::env::current_exe().unwrap();
     let (mode_name, launch) = if mode == "root-hold" {
         ("hold", "exec ")
-    } else if matches!(mode, "codex-shared" | "codex-stdio" | "codex-remote") {
+    } else if matches!(
+        mode,
+        "codex-shared"
+            | "codex-stdio"
+            | "codex-remote"
+            | "cursor-persist"
+            | "cursor-worker"
+            | "cursor-acp"
+    ) {
         ("hold", "")
     } else {
         (mode, "")
@@ -109,8 +142,23 @@ async fn launch_ordinary_fixture(
         "codex-remote" => " -- app-server --stdio --remote-control",
         _ => "",
     };
+    let cursor_mode = match mode {
+        "cursor-persist" => " persist",
+        "cursor-worker" => " worker",
+        "cursor-acp" => " acp",
+        _ => "",
+    };
+    let executable = if cursor_mode.is_empty() {
+        executable
+    } else {
+        // The real test binary is run under the vendor command spelling so the
+        // native argv reader sees the selector in the same position as users.
+        let path = service.session.socket_path().with_file_name("agent");
+        std::os::unix::fs::symlink(executable, &path).unwrap();
+        path
+    };
     let command = format!(
-        "MEZ_TEST_ENROLL_MODE={} {launch}{} --exact runtime::control::external_enrollment::tests::external_enrollment_ordinary_child_fixture --ignored --quiet{topology_arguments}\n",
+        "MEZ_TEST_ENROLL_MODE={} {launch}{}{cursor_mode} --exact runtime::control::external_enrollment::tests::external_enrollment_ordinary_child_fixture --ignored --quiet{topology_arguments}\n",
         shlex::try_quote(mode_name).unwrap(),
         shlex::try_quote(executable.to_str().unwrap()).unwrap()
     );
@@ -311,8 +359,21 @@ fn external_enrollment_ordinary_child_fixture() {
                 let mut launch = zeroize::Zeroizing::new(vec![0; length]);
                 socket.read_exact(&mut launch).unwrap();
                 let launch: serde_json::Value = serde_json::from_slice(&launch).unwrap();
-                let mut helper = std::process::Command::new("/bin/sh")
-                    .args(["-lc", launch["command"].as_str().unwrap()])
+                let mut command = std::process::Command::new("/bin/sh");
+                command.args(["-c", launch["command"].as_str().unwrap()]);
+                if let Some(checkout) = launch["checkout"].as_str() {
+                    command
+                        .current_dir(checkout)
+                        .env_remove("MEZ")
+                        .env_remove("MEZ_PANE");
+                }
+                if let Some(home) = launch["preexisting_home"].as_str() {
+                    command
+                        .env("HOME", home)
+                        .env("MEZ_TMPDIR", launch["runtime_parent"].as_str().unwrap())
+                        .env_remove(crate::integrations::harness_pairing::ENV_VAR);
+                }
+                let mut helper = command
                     .stdin(std::process::Stdio::piped())
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::piped())

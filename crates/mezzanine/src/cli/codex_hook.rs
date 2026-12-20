@@ -456,6 +456,7 @@ fn persist_selection(
             token: envelope.token.clone(),
             daemon_pid: daemon.process_id,
             daemon_start_token: daemon.start_token,
+            no_original: false,
         },
     };
     if state.current_server.as_deref() != Some(reply.server_instance.as_str()) {
@@ -496,6 +497,7 @@ fn persist_waiting(
         token: envelope.token.clone(),
         daemon_pid: daemon.process_id,
         daemon_start_token: daemon.start_token,
+        no_original: false,
     };
     let _ = harness_pairing::write_state(state_path, &state);
 }

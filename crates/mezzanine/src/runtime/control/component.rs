@@ -44,6 +44,8 @@ pub(crate) struct RuntimeControlComponent {
     external_usage_begins: Box<super::external_usage_requests::ExternalUsageBegins>,
     /// Server-scoped app-server pairings; distinct from disposable pane bindings.
     server_paired: super::server_paired::ServerPairedRegistry,
+    /// Server-scoped Cursor persistent-process pairings.
+    cursor_paired: super::cursor_paired::CursorPairedRegistry,
 }
 
 /// Exact-client authority retained for one short-lived Unix event handshake.
@@ -103,6 +105,7 @@ impl RuntimeControlComponent {
             external_usage: Default::default(),
             external_usage_begins: Default::default(),
             server_paired: Default::default(),
+            cursor_paired: Default::default(),
         }
     }
 
@@ -117,6 +120,14 @@ impl RuntimeControlComponent {
 
     pub(super) fn server_paired_mut(&mut self) -> &mut super::server_paired::ServerPairedRegistry {
         &mut self.server_paired
+    }
+
+    pub(super) fn cursor_paired(&self) -> &super::cursor_paired::CursorPairedRegistry {
+        &self.cursor_paired
+    }
+
+    pub(super) fn cursor_paired_mut(&mut self) -> &mut super::cursor_paired::CursorPairedRegistry {
+        &mut self.cursor_paired
     }
 
     /// Returns actor-owned external lifecycle state for mutation.

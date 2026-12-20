@@ -667,10 +667,12 @@ impl RuntimeSessionService {
         self.cleanup_server_paired();
         let paired_retired =
             paired_before.saturating_sub(self.control.server_paired().bindings.len());
+        let cursor_paired_changes = self.cleanup_cursor_paired();
         retired
             .len()
             .saturating_add(visibility_changes)
             .saturating_add(paired_retired)
+            .saturating_add(cursor_paired_changes)
     }
 
     /// Keeps bounded lease and non-authorizing creator-fence cleanup active;
@@ -679,6 +681,7 @@ impl RuntimeSessionService {
         !self.control.external_agents().bindings.is_empty()
             || !self.control.external_sources().is_empty()
             || self.server_paired_cleanup_needed()
+            || self.cursor_paired_cleanup_needed()
             || !self
                 .control
                 .external_agents()
@@ -692,6 +695,7 @@ impl RuntimeSessionService {
     pub(crate) fn retire_unbound_external_message_identities(&mut self) {
         self.retire_all_external_source_anchors();
         self.retire_all_server_paired_sources();
+        self.retire_all_cursor_paired_sources();
         self.invalidate_external_enrollment_admissions();
         let identities = self
             .control
@@ -768,6 +772,7 @@ impl RuntimeSessionService {
                 "presence_source":"renewable-telemetry-lease","controls":[],"native":false}))
         }).collect::<Vec<_>>();
         rows.extend(self.server_paired_rows());
+        rows.extend(self.cursor_paired_rows());
         rows
     }
 
