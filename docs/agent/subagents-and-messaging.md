@@ -418,10 +418,14 @@ maps exact legacy `nonhuman` to `machine`, without rewriting saved names.
 ## Use routed loops sparingly
 
 `/loop [--fork|--new] [--limit <count>] [--goal <string>] <prompt>` repeats a
-bounded task. Without `--goal`, it stops when an iteration emits no
+bounded task. Without `--goal`, it stops when a completed iteration emitted no
 `apply_patch` action or reaches the limit. That stopping rule is not proof the
 task succeeded. With `--goal`, it continues until the model explicitly reports
-the goal met or the limit is reached. Quote goals that contain spaces:
+the goal met in a completed iteration or the limit is reached. A failed iteration
+counts toward the limit and starts a fresh iteration after settlement if normal
+admission allows it. It does not replay the failed request or previous actions.
+An interruption or provider safety stop does not start a new iteration.
+Quote goals that contain spaces:
 
 ```text
 /loop --limit 3 --goal "All local documentation links resolve" Check and repair local documentation links.

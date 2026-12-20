@@ -1296,7 +1296,7 @@ impl RuntimeSessionService {
             })?;
             return Ok((session.session_id.clone(), session.transcript_entries));
         }
-        // Only an exact routed continuation or the installed first loop can
+        // Only an exact routed continuation or the installed ordinary loop can
         // carry existing cleanup proofs across this code-owned binding.
         // Independent resume has no token. Keep binding and proof atomic before later
         // fallible queue/trace work, whose recovery can itself fail.
@@ -1310,7 +1310,7 @@ impl RuntimeSessionService {
             .frozen_replay_binding(pane_id, &previous.session_id)
             .cloned();
         let target = Self::runtime_new_agent_conversation_id();
-        let initial_cleanup = self.prepare_initial_loop_cleanup_rebind(state, &target)?;
+        let owned_cleanup = self.prepare_loop_work_cleanup_rebind(state, &target)?;
         let fork = state.mode == RuntimeAgentLoopMode::ForkEachIteration;
         let bound: Result<(String, u64)> =
             if let Some(source) = state.parent_frozen_replay.as_ref().filter(|_| fork) {
@@ -1367,7 +1367,7 @@ impl RuntimeSessionService {
             self.set_frozen_replay_binding(pane_id, previous_frozen);
             return Err(error);
         }
-        if let Some(cleanup) = initial_cleanup
+        if let Some(cleanup) = owned_cleanup
             && let Err(error) = self.commit_owned_loop_cleanup_rebind(cleanup)
         {
             self.agent_shell_store_mut()

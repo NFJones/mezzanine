@@ -203,7 +203,17 @@ impl RuntimeSessionService {
             .insert(turn.turn_id.clone(), execution.clone());
         let transcript_entries =
             self.persist_runtime_agent_turn_execution_transcript(turn, &execution)?;
-        self.emit_provider_error_terminal_result(turn, &execution)?;
+        let failure_json = error.provider_failure_json();
+        let inhibits_new_work = matches!(
+            error.kind(),
+            crate::error::MezErrorKind::Forbidden | crate::error::MezErrorKind::BudgetSuspended
+        )
+            || mez_agent::provider_error::ProviderSafetyStop::from_failure_json(failure_json)
+                .is_some()
+            || failure_json
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                .is_some_and(|failure| matches!(failure["status_code"].as_u64(), Some(401 | 403)));
+        self.emit_provider_error_terminal_result(turn, &execution, inhibits_new_work)?;
         if !self
             .complete_provider_error_routed_presentation(&turn.turn_id, AgentTurnState::Failed)?
         {

@@ -331,7 +331,7 @@ impl RuntimeSessionService {
         reason: &str,
     ) -> Result<()> {
         self.ensure_provider_refusal_failed_source(turn, execution.terminal_state)?;
-        self.emit_provider_error_terminal_result(turn, execution)?;
+        self.emit_provider_error_terminal_result(turn, execution, true)?;
         let scheduler = self
             .agent
             .completion_settlements
@@ -658,9 +658,14 @@ impl RuntimeSessionService {
         &mut self,
         turn: &AgentTurnRecord,
         execution: &AgentTurnExecution,
+        inhibits_new_work: bool,
     ) -> Result<crate::runtime::agent::TerminalResultDisposition> {
         if !self.provider_refusal_is_armed(&turn.turn_id) {
-            return self.emit_subagent_task_result_for_execution(turn, execution);
+            return self.emit_subagent_task_result_for_provider_failure(
+                turn,
+                execution,
+                inhibits_new_work,
+            );
         }
         let group = self
             .agent

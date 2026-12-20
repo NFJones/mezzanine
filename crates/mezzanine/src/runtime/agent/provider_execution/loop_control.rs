@@ -1,11 +1,32 @@
 //! Loop settlement policy after terminal provider execution.
 
 use super::super::{
-    AgentTurnExecution, AgentTurnRecord, AgentTurnState, MezError, Result,
-    RuntimeAgentLoopContinuation, RuntimeAgentLoopSettlement, RuntimeAgentLoopTurnKind,
-    RuntimeSessionService,
+    AgentTurnExecution, AgentTurnRecord, AgentTurnState, DeferredLoopRestore, MezError, Result,
+    RuntimeAgentLoopContinuation, RuntimeAgentLoopSettlement, RuntimeAgentLoopState,
+    RuntimeAgentLoopTurn, RuntimeAgentLoopTurnKind, RuntimeSessionService,
 };
-use mez_agent::outcome::runtime_execution_has_apply_patch_action;
+use crate::runtime::agent_state::RuntimeAgentLoopMode;
+use mez_agent::ActionStatus;
+use mez_agent::outcome::{
+    runtime_error_code_is_non_correctable, runtime_execution_has_apply_patch_action,
+};
+
+/// A fresh iteration is not a way around an explicit action boundary or an
+/// unresolved effect. These are runtime-owned outcomes, not response text.
+fn loop_failure_inhibits_new_work(execution: &AgentTurnExecution) -> bool {
+    execution.action_results.iter().any(|result| {
+        matches!(
+            result.status,
+            ActionStatus::Denied
+                | ActionStatus::Blocked
+                | ActionStatus::Running
+                | ActionStatus::Interrupted
+        ) || result
+            .error
+            .as_ref()
+            .is_some_and(|error| runtime_error_code_is_non_correctable(&error.code))
+    })
+}
 
 /// Returns whether the model's final response declared the configured loop
 /// goal satisfied using the controller-owned completion marker.
@@ -52,23 +73,25 @@ impl RuntimeSessionService {
         &mut self,
         turn: &AgentTurnRecord,
         execution: &AgentTurnExecution,
+        inhibits_new_work: bool,
     ) -> Result<RuntimeAgentLoopSettlement> {
         let Some(loop_turn) = self.agent_loop_turn(&turn.turn_id).cloned() else {
             return Ok(RuntimeAgentLoopSettlement::NotOwned);
         };
-        if execution.terminal_state != AgentTurnState::Completed {
+        let failed = execution.terminal_state == AgentTurnState::Failed;
+        // Safety stops and retained provider refusals have their own terminal
+        // contracts. A fresh iteration must not reoffer the stopped work.
+        if !(execution.terminal_state == AgentTurnState::Completed
+            || (failed
+                && !inhibits_new_work
+                && execution.request.messages.provider_safety_stop().is_none()
+                && !loop_failure_inhibits_new_work(execution)
+                && !self.provider_refusal_is_armed(&turn.turn_id)))
+        {
             let Some(state) = self.agent_loop_state_by_id(&loop_turn.loop_id).cloned() else {
                 return Ok(RuntimeAgentLoopSettlement::Terminal { completion: None });
             };
-            let objective = self.preflight_agent_loop_parent_objective(&state)?;
-            self.restore_agent_loop_parent_conversation(
-                &state.invoking_pane_id,
-                &state,
-                objective.as_deref(),
-            )?;
-            self.remove_agent_loop_state_by_id(&loop_turn.loop_id);
-            let completion = state.completion;
-            return Ok(RuntimeAgentLoopSettlement::Terminal { completion });
+            return self.end_agent_loop_after_execution(turn, loop_turn, state, None);
         }
         match loop_turn.kind {
             RuntimeAgentLoopTurnKind::Work => {
@@ -78,59 +101,58 @@ impl RuntimeSessionService {
                 let emitted_apply_patch = state.emitted_apply_patch
                     || runtime_execution_has_apply_patch_action(execution);
                 let goal_met = state.goal.is_some() && runtime_agent_loop_goal_met(execution);
-                let iteration_requires_continuation = if state.goal.is_some() {
-                    !goal_met
-                } else {
-                    emitted_apply_patch
-                };
+                let iteration_requires_continuation = failed
+                    || if state.goal.is_some() {
+                        !goal_met
+                    } else {
+                        emitted_apply_patch
+                    };
                 if !iteration_requires_continuation {
-                    let objective = self.preflight_agent_loop_parent_objective(&state)?;
-                    self.restore_agent_loop_parent_conversation(
-                        &state.invoking_pane_id,
-                        &state,
-                        objective.as_deref(),
-                    )?;
-                    self.remove_agent_loop_state_by_id(&loop_turn.loop_id);
                     let completion_reason = if state.goal.is_some() {
                         "goal met"
                     } else {
                         "patch-free"
                     };
-                    self.append_agent_status_text_to_terminal_buffer(
-                        &state.invoking_pane_id,
-                        &format!(
-                            "loop: completed after {completion_reason} iteration {}/{}",
-                            loop_turn.iteration, state.max_iterations
-                        ),
-                    )?;
-                    return Ok(RuntimeAgentLoopSettlement::Terminal {
-                        completion: state.completion,
-                    });
+                    let status = format!(
+                        "loop: completed after {completion_reason} iteration {}/{}",
+                        loop_turn.iteration, state.max_iterations
+                    );
+                    return self.end_agent_loop_after_execution(
+                        turn,
+                        loop_turn,
+                        state,
+                        Some(status),
+                    );
                 }
                 if state.iteration >= state.max_iterations {
-                    let objective = self.preflight_agent_loop_parent_objective(&state)?;
-                    self.restore_agent_loop_parent_conversation(
-                        &state.invoking_pane_id,
-                        &state,
-                        objective.as_deref(),
-                    )?;
-                    self.remove_agent_loop_state_by_id(&loop_turn.loop_id);
-                    self.append_agent_status_text_to_terminal_buffer(
+                    let status = format!(
+                        "loop: reached iteration limit {}/{} after {}",
+                        state.iteration,
+                        state.max_iterations,
+                        if failed {
+                            "a failed iteration"
+                        } else if state.goal.is_some() {
+                            "goal remained unmet"
+                        } else {
+                            "apply_patch work"
+                        }
+                    );
+                    return self.end_agent_loop_after_execution(
+                        turn,
+                        loop_turn,
+                        state,
+                        Some(status),
+                    );
+                }
+                if failed {
+                    let status = self.append_agent_status_text_to_terminal_buffer(
                         &state.invoking_pane_id,
                         &format!(
-                            "loop: reached iteration limit {}/{} after {}",
-                            state.iteration,
-                            state.max_iterations,
-                            if state.goal.is_some() {
-                                "goal remained unmet"
-                            } else {
-                                "apply_patch work"
-                            }
+                            "loop: iteration {}/{} failed",
+                            state.iteration, state.max_iterations
                         ),
-                    )?;
-                    return Ok(RuntimeAgentLoopSettlement::Terminal {
-                        completion: state.completion,
-                    });
+                    );
+                    self.note_completion_optional_error(&turn.turn_id, status);
                 }
                 let mut next_state = state;
                 next_state.iteration = next_state.iteration.saturating_add(1);
@@ -154,6 +176,97 @@ impl RuntimeSessionService {
                 Ok(RuntimeAgentLoopSettlement::Continued)
             }
         }
+    }
+
+    /// Restores immediately when no ordinary same-pane slot blocks the bind.
+    /// Otherwise terminal cleanup restores after releasing that exact slot;
+    /// the refusal path has its own sealed restoration before slot release.
+    fn end_agent_loop_after_execution(
+        &mut self,
+        turn: &AgentTurnRecord,
+        work: RuntimeAgentLoopTurn,
+        state: RuntimeAgentLoopState,
+        status: Option<String>,
+    ) -> Result<RuntimeAgentLoopSettlement> {
+        let objective = self.preflight_agent_loop_parent_objective(&state)?;
+        if state.routed_parent_turn_id.is_none()
+            && state.mode != RuntimeAgentLoopMode::ReuseCurrentConversation
+            && state.invoking_pane_id == turn.pane_id
+            && !self.provider_refusal_is_armed(&turn.turn_id)
+            && self
+                .agent_shell_store()
+                .get(&turn.pane_id)
+                .is_some_and(|shell| {
+                    shell.session_id == turn.conversation_id
+                        && shell.running_turn_id.as_deref() == Some(turn.turn_id.as_str())
+                })
+        {
+            self.agent.agent_loop_restores.insert(
+                turn.turn_id.clone(),
+                DeferredLoopRestore {
+                    work,
+                    objective,
+                    status,
+                },
+            );
+        } else {
+            self.finish_agent_loop_restore(turn, &state, objective.as_deref(), status.as_deref())?;
+        }
+        Ok(RuntimeAgentLoopSettlement::Terminal {
+            completion: state.completion,
+        })
+    }
+
+    /// Completes an ordinary exit only for the still-installed work binding,
+    /// before pane retirement or any ready work may reuse the released slot.
+    pub(in crate::runtime::agent) fn finish_deferred_agent_loop_restore(
+        &mut self,
+        turn: &AgentTurnRecord,
+    ) -> Result<()> {
+        let Some(pending) = self.agent.agent_loop_restores.remove(&turn.turn_id) else {
+            return Ok(());
+        };
+        let Some(state) = self.agent_loop_state(&turn.pane_id).cloned() else {
+            return Ok(());
+        };
+        if self.agent_loop_turn(&turn.turn_id) != Some(&pending.work)
+            || pending.work.loop_id != state.loop_id
+            || pending.work.iteration != state.iteration
+            || state.work_conversation_id.as_deref() != Some(turn.conversation_id.as_str())
+            || self
+                .agent_shell_store()
+                .get(&turn.pane_id)
+                .is_none_or(|shell| {
+                    shell.session_id != turn.conversation_id || shell.running_turn_id.is_some()
+                })
+        {
+            return Err(MezError::invalid_state(
+                "deferred loop restore lost its work binding",
+            ));
+        }
+        self.finish_agent_loop_restore(
+            turn,
+            &state,
+            pending.objective.as_deref(),
+            pending.status.as_deref(),
+        )
+    }
+
+    fn finish_agent_loop_restore(
+        &mut self,
+        turn: &AgentTurnRecord,
+        state: &RuntimeAgentLoopState,
+        objective: Option<&str>,
+        status: Option<&str>,
+    ) -> Result<()> {
+        self.restore_agent_loop_parent_conversation(&state.invoking_pane_id, state, objective)?;
+        self.remove_agent_loop_state_by_id(&state.loop_id);
+        if let Some(status) = status {
+            let presented =
+                self.append_agent_status_text_to_terminal_buffer(&state.invoking_pane_id, status);
+            self.note_completion_optional_error(&turn.turn_id, presented);
+        }
+        Ok(())
     }
 
     /// Starts one deferred loop continuation after its predecessor settled.

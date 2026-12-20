@@ -1488,6 +1488,22 @@ impl RuntimeSessionService {
             turn,
             execution,
             PaneCloseLifecycleOrigin::Ordinary,
+            false,
+        )
+    }
+
+    /// Carries runtime-owned provider failures that may not admit fresh work.
+    pub(super) fn emit_subagent_task_result_for_provider_failure(
+        &mut self,
+        turn: &AgentTurnRecord,
+        execution: &AgentTurnExecution,
+        inhibits_new_work: bool,
+    ) -> Result<TerminalResultDisposition> {
+        self.emit_subagent_task_result_for_execution_with_origin(
+            turn,
+            execution,
+            PaneCloseLifecycleOrigin::Ordinary,
+            inhibits_new_work,
         )
     }
 
@@ -1496,6 +1512,7 @@ impl RuntimeSessionService {
         turn: &AgentTurnRecord,
         execution: &AgentTurnExecution,
         origin: PaneCloseLifecycleOrigin,
+        inhibits_new_work: bool,
     ) -> Result<TerminalResultDisposition> {
         if self
             .agent
@@ -1520,7 +1537,8 @@ impl RuntimeSessionService {
         }
         let retained_request_output = self.retain_request_execution_terminal(turn, execution);
         let routed_parent_turn_id = self.routed_parent_turn_id_for_child(&turn.turn_id);
-        let loop_settlement = self.settle_agent_loop_after_terminal_execution(turn, execution)?;
+        let loop_settlement =
+            self.settle_agent_loop_after_terminal_execution(turn, execution, inhibits_new_work)?;
         if loop_settlement == RuntimeAgentLoopSettlement::Continued {
             self.agent.subagent_task_routes.remove(&turn.turn_id);
             let disposition = TerminalResultDisposition::RetainedByLoop;
@@ -2416,6 +2434,7 @@ impl RuntimeSessionService {
                 &parent_turn,
                 &execution,
                 origin,
+                false,
             )?;
             let _ = self.agent.agent_scheduler.cancel(&parent_turn.turn_id);
             self.append_agent_trace_turn_event(

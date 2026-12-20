@@ -1857,11 +1857,16 @@ fn runtime_routed_loop_fresh_iteration_waits_for_worker_turn_settlement() {
 /// Verifies the synchronous and asynchronous provider result owners both perform
 /// the deferred fresh-iteration transition.
 ///
-/// A goal-mode iteration continues without a patch action, so this exercises the
-/// ordinary production result application rather than only the settlement pair.
+/// A successful iteration without the goal marker and a failed iteration with
+/// the marker both require fresh work. A repeated terminal result is inert.
 #[tokio::test(flavor = "current_thread")]
 async fn runtime_routed_loop_fresh_iteration_settles_through_provider_application() {
-    for (mode, asynchronous) in [("--fork", false), ("--new", true)] {
+    for (mode, asynchronous, terminal_state) in [
+        ("--fork", false, AgentTurnState::Completed),
+        ("--new", true, AgentTurnState::Completed),
+        ("--fork", false, AgentTurnState::Failed),
+        ("--new", true, AgentTurnState::Failed),
+    ] {
         let (mut service, parent_turn_id, worker_turn) = selected_routed_loop_with_parent(
             &format!(
                 "/loop {mode} --limit 3 --goal 'inspect the fixture goal' advance the iteration"
@@ -1876,33 +1881,77 @@ async fn runtime_routed_loop_fresh_iteration_settles_through_provider_applicatio
             .agent_turn_model_profile(&worker_turn.turn_id)
             .expect("routed worker profile should exist")
             .clone();
+        let failed = terminal_state == AgentTurnState::Failed;
+        let response = runtime_say_response_for_agent(
+            &worker_turn.turn_id,
+            &worker_turn.agent_id,
+            if failed {
+                "[loop goal: met]"
+            } else {
+                "the first iteration finished without the completion marker"
+            },
+            true,
+        );
+        let action_results = if failed {
+            let action = &response.action_batch.as_ref().unwrap().actions[0];
+            vec![
+                mez_agent::ActionResult::failed(
+                    &worker_turn,
+                    action,
+                    ActionStatus::Failed,
+                    "fixture_action_failed",
+                    "fixture could not finish the action",
+                )
+                .unwrap(),
+            ]
+        } else {
+            Vec::new()
+        };
         let execution = mez_agent::AgentTurnExecution {
             request: runtime_model_request_fixture_for_agent(
                 &worker_turn.turn_id,
                 &worker_turn.agent_id,
             ),
-            response: runtime_say_response_for_agent(
-                &worker_turn.turn_id,
-                &worker_turn.agent_id,
-                "the first iteration finished without the completion marker",
-                true,
-            ),
+            response,
             latest_response_usage: Default::default(),
             routing_token_usage_by_model: std::collections::BTreeMap::new(),
-            action_results: Vec::new(),
+            action_results,
             final_turn: true,
-            terminal_state: AgentTurnState::Completed,
+            terminal_state,
         };
-        if asynchronous {
+        let applied = if asynchronous {
             service
-                .apply_agent_provider_execution_async_for_tests(&worker_turn, &profile, execution)
+                .apply_agent_provider_execution_async_for_tests(
+                    &worker_turn,
+                    &profile,
+                    execution.clone(),
+                )
                 .await
-                .unwrap();
+                .unwrap()
         } else {
             service
-                .apply_agent_provider_execution(&worker_turn, &profile, "runtime-batch", execution)
-                .unwrap();
-        }
+                .apply_agent_provider_execution(
+                    &worker_turn,
+                    &profile,
+                    "runtime-batch",
+                    execution.clone(),
+                )
+                .unwrap()
+        };
+        assert_eq!(applied.terminal_state, terminal_state);
+        assert_eq!(
+            service
+                .agent_turn_ledger()
+                .turn(&worker_turn.turn_id)
+                .unwrap()
+                .state,
+            terminal_state
+        );
+        let turn_count = service.agent_turn_ledger().turns().len();
+        service
+            .emit_subagent_task_result_for_execution(&worker_turn, &execution)
+            .unwrap();
+        assert_eq!(service.agent_turn_ledger().turns().len(), turn_count);
 
         let workflow = service
             .routed_workflow_for_tests(&parent_turn_id)
@@ -2198,13 +2247,14 @@ fn runtime_routed_worker_startup_timeout_releases_parent() {
 }
 
 /// Verifies malformed automatic-compaction completion fails a routed worker
-/// through normal terminal settlement and releases its blocked parent.
+/// through normal terminal settlement and advances its existing loop.
 ///
 /// A provider completion without a usable summary previously discarded the
 /// claimed compaction task and its resume turn id, leaving the worker running
-/// and the routed parent blocked in `waiting` indefinitely.
+/// and the routed parent blocked in `waiting` indefinitely. The failed summary
+/// must not replace history or release the routed parent prematurely.
 #[test]
-fn runtime_routed_child_malformed_compaction_completion_recovers_parent() {
+fn runtime_routed_child_malformed_compaction_completion_advances_loop() {
     let (mut service, parent_turn_id, worker_turn) =
         selected_routed_loop("/loop --limit 3 recover malformed compaction completion");
     let model_profile = service
@@ -2267,14 +2317,21 @@ fn runtime_routed_child_malformed_compaction_completion_recovers_parent() {
         .expect("malformed compaction should retain routed recovery state");
     assert_eq!(
         workflow.phase,
-        mez_agent::routed_workflow::RoutedWorkflowPhase::ReadyForErrorExplanation
+        mez_agent::routed_workflow::RoutedWorkflowPhase::WaitingForWorkerResult
     );
+    let next = workflow.child_turn_id.as_deref().unwrap();
+    assert_ne!(next, worker_turn.turn_id);
+    assert_eq!(service.agent_loop_turn(next).unwrap().iteration, 2);
+    let replacement = service.agent_turn_ledger().turn(next).unwrap();
+    assert_eq!(replacement.agent_id, worker_turn.agent_id);
+    assert_eq!(replacement.conversation_id, worker_turn.conversation_id);
     assert!(
-        service
+        !service
             .pending_agent_provider_tasks()
             .iter()
             .any(|task| task.turn_id == parent_turn_id)
     );
+    service.terminate_all_pane_processes().unwrap();
 }
 
 /// Verifies an automatic-compaction failure after summary parsing still fails
@@ -2648,7 +2705,7 @@ fn runtime_routed_worker_native_shell_survives_joined_child_wait() {
 /// Verifies routed loop continuation queue failure terminates the controller
 /// and resumes the blocked parent through one bounded explanation.
 ///
-/// A patch-producing iteration normally queues more work. If that queue step
+/// A failed iteration normally queues fresh work. If that queue step
 /// fails after loop settlement, the runtime must not strand the routed parent,
 /// retain stale loop indexes, or duplicate diagnostics when the old worker
 /// result is observed again.
@@ -2658,7 +2715,8 @@ fn runtime_routed_loop_continuation_queue_failure_recovers_once() {
         selected_routed_loop("/loop --limit 3 implement routed queue recovery");
     service.fail_next_routed_loop_continuation_queue_for_tests();
     service.fail_next_routed_parent_continuation_trace_for_tests();
-    let execution = routed_patch_execution(&worker_turn);
+    let mut execution = routed_patch_execution(&worker_turn);
+    execution.terminal_state = AgentTurnState::Failed;
 
     service
         .emit_subagent_task_result_for_execution(&worker_turn, &execution)
@@ -2666,7 +2724,7 @@ fn runtime_routed_loop_continuation_queue_failure_recovers_once() {
     service
         .complete_running_agent_turn_and_start_ready(
             &worker_turn,
-            AgentTurnState::Completed,
+            AgentTurnState::Failed,
             "routed_loop_continuation_queue_failure",
         )
         .unwrap();
@@ -2729,16 +2787,12 @@ fn runtime_routed_loop_continuation_queue_failure_recovers_once() {
     );
 }
 
-/// Verifies a provider failure in the pinned routed worker terminates the
-/// logical loop and resumes its parent through one response-only explanation.
-///
-/// Provider failure is terminal for the current loop rather than a signal to
-/// classify another iteration. Controller, pane indexes, and worker routes
-/// must be released before the parent recovery request is queued.
+/// The final failed iteration releases controller ownership and resumes the
+/// routed parent through one response-only explanation.
 #[test]
-fn runtime_routed_loop_worker_provider_failure_terminates_controller() {
+fn runtime_routed_loop_worker_failure_at_limit_terminates_controller() {
     let (mut service, parent_turn_id, worker_turn) =
-        selected_routed_loop("/loop --limit 3 implement routed provider recovery");
+        selected_routed_loop("/loop --limit 1 implement routed provider recovery");
     let execution = mez_agent::AgentTurnExecution {
         request: runtime_model_request_fixture_for_agent(
             &worker_turn.turn_id,
@@ -2795,6 +2849,103 @@ fn runtime_routed_loop_worker_provider_failure_terminates_controller() {
     );
 }
 
+/// An authorization or budget denial is terminal even with iterations left.
+#[test]
+fn runtime_routed_loop_provider_admission_denial_stops() {
+    for error in [
+        MezError::forbidden("fixture provider denied admission"),
+        MezError::invalid_state("fixture credential rejected")
+            .with_provider_failure_json(r#"{"status_code":401}"#),
+        MezError::new(
+            crate::error::MezErrorKind::BudgetSuspended,
+            "fixture budget exhausted",
+        ),
+    ] {
+        let (mut service, parent, worker) =
+            selected_routed_loop("/loop --limit 3 inspect provider admission");
+        let profile = service
+            .agent_turn_model_profile(&worker.turn_id)
+            .unwrap()
+            .clone();
+        service
+            .fail_agent_turn_for_provider_error(&worker, &profile.provider, &profile, &error)
+            .unwrap();
+        assert_eq!(
+            service
+                .agent_turn_ledger()
+                .turn(&worker.turn_id)
+                .unwrap()
+                .state,
+            AgentTurnState::Failed
+        );
+        assert!(!service.agent_loop_is_active("%1"));
+        assert_eq!(
+            service.routed_workflow_for_tests(&parent).unwrap().phase,
+            mez_agent::routed_workflow::RoutedWorkflowPhase::ReadyForErrorExplanation
+        );
+        service.terminate_all_pane_processes().unwrap();
+    }
+}
+
+/// Ordinary provider failures consume fresh iterations on the pinned worker;
+/// only the exhausted loop may release the parent for an explanation.
+#[test]
+fn runtime_routed_loop_provider_failures_continue_to_limit() {
+    let (mut service, parent_turn_id, mut worker) =
+        selected_routed_loop("/loop --limit 3 inspect routed recovery");
+    let profile = service
+        .agent_turn_model_profile(&worker.turn_id)
+        .unwrap()
+        .clone();
+    let loop_id = service.agent_loop_state("%1").unwrap().loop_id.clone();
+    for iteration in 1..=3 {
+        let prior = worker.clone();
+        assert_eq!(
+            service.agent_loop_turn(&prior.turn_id).unwrap().iteration,
+            iteration
+        );
+        service
+            .fail_agent_turn_for_provider_error(
+                &prior,
+                &profile.provider,
+                &profile,
+                &MezError::invalid_state("fixture provider unavailable"),
+            )
+            .unwrap();
+        assert_eq!(
+            service
+                .agent_turn_ledger()
+                .turn(&prior.turn_id)
+                .unwrap()
+                .state,
+            AgentTurnState::Failed
+        );
+        let workflow = service.routed_workflow_for_tests(&parent_turn_id).unwrap();
+        if iteration < 3 {
+            assert_eq!(
+                workflow.phase,
+                mez_agent::routed_workflow::RoutedWorkflowPhase::WaitingForWorkerResult
+            );
+            let next = workflow.child_turn_id.as_deref().unwrap();
+            assert_ne!(next, prior.turn_id);
+            worker = service.agent_turn_ledger().turn(next).unwrap().clone();
+            assert_eq!(worker.agent_id, prior.agent_id);
+            assert_eq!(worker.pane_id, prior.pane_id);
+            let next_profile = service.agent_turn_model_profile(next).unwrap();
+            assert_eq!(next_profile.provider, profile.provider);
+            assert_eq!(next_profile.model, profile.model);
+            assert_eq!(service.agent_loop_state("%1").unwrap().loop_id, loop_id);
+        } else {
+            assert_eq!(
+                workflow.phase,
+                mez_agent::routed_workflow::RoutedWorkflowPhase::ReadyForErrorExplanation
+            );
+            assert!(service.agent_loop_state("%1").is_none());
+            assert!(service.agent_loop_turns_for_tests().is_empty());
+        }
+    }
+}
+
 /// Verifies a routed worker uses its configured profile identity for safe
 /// fallback reporting instead of its synthetic ledger display label.
 ///
@@ -2805,7 +2956,7 @@ fn runtime_routed_loop_worker_provider_failure_terminates_controller() {
 #[test]
 fn runtime_routed_worker_provider_failure_uses_configured_fallback_profile() {
     let (mut service, parent_turn_id, worker_turn) =
-        selected_routed_loop("/loop --limit 3 recover configured routed fallback");
+        selected_routed_loop("/loop --limit 1 recover configured routed fallback");
     let primary_profile = service
         .provider_registry()
         .resolve_profile("default")

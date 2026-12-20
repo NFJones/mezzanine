@@ -12,12 +12,10 @@ use super::*;
 /// both its incoming cleanup obligation and its existing native child's edge.
 /// The otherwise identical independently resumed pane retains only historical
 /// ancestry: model selection and restoration must not let its former parent
-/// reclaim either native process. Completed/failed terminal execution currently
-/// hits the separate running-turn restoration guard before ordinary settlement
-/// finishes the turn. That rejection must leave the exact shell and cleanup
-/// obligations intact for real stop recovery, not manufacture a nested routed
-/// worker or lose either endpoint. No provider request is executed, and this
-/// does not claim successful fresh-mode terminal ordering or a second iteration.
+/// reclaim either native process. Completed/failed terminal result delivery
+/// must leave the exact running shell intact until scheduler cleanup releases
+/// its slot and restores the parent. Stop covers the separate cancellation path.
+/// No provider request is executed.
 #[test]
 fn runtime_cleanup_first_loop_routing_selection_preserves_exact_native_tree() {
     for mode in ["--fork", "--new"] {
@@ -106,6 +104,8 @@ fn runtime_cleanup_first_loop_routing_selection_preserves_exact_native_tree() {
                 fixture.assert_native_identity(&child, child_native);
                 fixture.assert_native_identity(&grandchild, grandchild_native);
 
+                let closes_on_success = terminal == Some(AgentTurnState::Completed)
+                    && fixture.service.persistent_subagent(&child).is_none();
                 if let Some(terminal_state) = terminal {
                     let previous = fixture
                         .service
@@ -131,11 +131,10 @@ fn runtime_cleanup_first_loop_routing_selection_preserves_exact_native_tree() {
                         final_turn: true,
                         terminal_state,
                     };
-                    let error = fixture
+                    fixture
                         .service
                         .emit_subagent_task_result_for_execution(&turn, &execution)
-                        .unwrap_err();
-                    assert!(error.message().contains("running"), "{error}");
+                        .unwrap();
                     assert_eq!(
                         fixture.service.agent_shell_store().get(pane),
                         Some(&previous)
@@ -149,9 +148,50 @@ fn runtime_cleanup_first_loop_routing_selection_preserves_exact_native_tree() {
                     );
                     fixture.assert_native_identity(&child, child_native);
                     fixture.assert_native_identity(&grandchild, grandchild_native);
+                    fixture
+                        .service
+                        .complete_running_agent_turn_and_start_ready(
+                            &turn,
+                            terminal_state,
+                            "fixture loop terminal settlement",
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        fixture
+                            .service
+                            .agent_turn_ledger()
+                            .turn(&turn_id)
+                            .unwrap()
+                            .state,
+                        terminal_state
+                    );
+                } else {
+                    fixture.service.stop_agent_turn_for_pane(pane).unwrap();
                 }
-
-                fixture.service.stop_agent_turn_for_pane(pane).unwrap();
+                assert!(!fixture.service.agent_loop_is_active(pane));
+                if closes_on_success {
+                    assert!(!fixture.present(&child));
+                    assert!(fixture.service.agent_shell_store().get(pane).is_none());
+                    assert_ne!(
+                        mez_mux::process::process_start_token_for_pid(child_native.0),
+                        Some(child_native.1)
+                    );
+                    assert!(!fixture.present(&grandchild));
+                    assert_ne!(
+                        mez_mux::process::process_start_token_for_pid(grandchild_native.0),
+                        Some(grandchild_native.1)
+                    );
+                    continue;
+                }
+                assert!(
+                    fixture
+                        .service
+                        .agent_shell_store()
+                        .get(pane)
+                        .unwrap()
+                        .running_turn_id
+                        .is_none()
+                );
                 assert_eq!(
                     fixture
                         .service

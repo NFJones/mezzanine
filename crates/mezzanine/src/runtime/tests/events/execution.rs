@@ -335,6 +335,69 @@ fn runtime_agent_loop_goal_met_terminates_without_apply_patch() {
     service.terminate_all_pane_processes().unwrap();
 }
 
+/// A provider failure must release the predecessor before another iteration
+/// starts, including modes that must rebind the pane to a fresh conversation.
+#[test]
+fn runtime_agent_loop_provider_failure_then_goal_met_in_each_mode() {
+    for mode in ["", "--fork ", "--new "] {
+        let mut service = test_runtime_service();
+        let _primary = service
+            .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
+            .unwrap();
+        service.start_initial_pane_process(None).unwrap();
+        let parent = service
+            .agent_shell_store_mut()
+            .enter_or_resume("%1")
+            .unwrap()
+            .session_id
+            .clone();
+        mark_test_pane_ready(&mut service, "%1");
+        service
+            .execute_agent_shell_loop_command(
+                "%1",
+                &format!("/loop {mode}--limit 3 --goal 'checks pass' run checks"),
+            )
+            .unwrap();
+        let prior = service.agent_turn_ledger().turn("turn-1").unwrap().clone();
+        let profile = service.agent_turn_model_profile("turn-1").unwrap().clone();
+        service
+            .fail_agent_turn_for_provider_error(
+                &prior,
+                &profile.provider,
+                &profile,
+                &MezError::invalid_state("fixture provider unavailable"),
+            )
+            .unwrap();
+        assert_eq!(
+            service.agent_turn_ledger().turn("turn-1").unwrap().state,
+            AgentTurnState::Failed,
+        );
+        assert_eq!(service.agent_loop_turn("turn-2").unwrap().iteration, 2);
+        let next = service.agent_turn_ledger().turn("turn-2").unwrap();
+        assert_eq!(
+            next.conversation_id == prior.conversation_id,
+            mode.is_empty()
+        );
+        let done = service
+            .execute_agent_turn_with_provider(
+                "turn-2",
+                &RuntimeBatchProvider {
+                    response: runtime_say_response("turn-2", "[loop goal: met]", true),
+                },
+                runtime_model_profile("runtime-batch", "test"),
+            )
+            .unwrap();
+        assert_eq!(done.terminal_state, AgentTurnState::Completed);
+        assert!(!service.agent_loop_is_active("%1"));
+        assert!(service.agent_turn_ledger().turn("turn-3").is_none());
+        assert_eq!(
+            service.agent_shell_store().get("%1").unwrap().session_id,
+            parent
+        );
+        service.terminate_all_pane_processes().unwrap();
+    }
+}
+
 /// Verifies stopping a `/loop`-owned turn clears the pane loop controller
 /// state before the turn finishes interrupted.
 ///

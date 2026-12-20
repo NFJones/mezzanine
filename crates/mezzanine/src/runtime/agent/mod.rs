@@ -368,6 +368,14 @@ pub(crate) struct RuntimeCompactionStatus {
     pub(crate) pause: Option<&'static str>,
 }
 
+/// Ordinary isolated loop exit prepared by the exact terminal work turn.
+#[derive(Debug)]
+struct DeferredLoopRestore {
+    work: RuntimeAgentLoopTurn,
+    objective: Option<String>,
+    status: Option<String>,
+}
+
 /// Owns application-side agent execution state and lifecycle invariants.
 ///
 /// The component begins with visible agent-subshell lifecycle state and grows
@@ -487,6 +495,8 @@ pub(crate) struct RuntimeAgentComponent {
     /// only for the exact turn whose shell completion released the pane's
     /// running-turn slot.
     agent_loop_continuations: BTreeMap<String, super::agent_state::RuntimeDeferredLoopContinuation>,
+    /// Ordinary isolated loop exits waiting for the exact terminal shell slot.
+    agent_loop_restores: BTreeMap<String, DeferredLoopRestore>,
     /// Per-signature correction retry limit for failed model actions.
     agent_action_failure_retry_limit: usize,
     /// Phase-local MAAP correction allowance for newly dispatched requests.
@@ -5413,6 +5423,9 @@ impl RuntimeSessionService {
         self.agent
             .agent_loop_continuations
             .retain(|_, pending| pending.continuation.loop_id != loop_id);
+        self.agent
+            .agent_loop_restores
+            .retain(|_, pending| pending.work.loop_id != loop_id);
         Some(state)
     }
 
@@ -5455,6 +5468,9 @@ impl RuntimeSessionService {
         self.agent
             .agent_loop_continuations
             .retain(|_, pending| pending.continuation.pane_id != pane_id);
+        self.agent
+            .agent_loop_restores
+            .retain(|_, pending| pending.work.pane_id != pane_id);
     }
 
     /// Records one loop continuation awaiting its predecessor's settlement.

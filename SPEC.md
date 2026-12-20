@@ -8730,6 +8730,14 @@ failure on the invoking pane without reclassifying or replaying the settled
 iteration.
 The `/loop` command MUST accept `--limit <int>` as a per-command positive
 integer override for `agents.loop_limit`.
+A work iteration that settles as Failed counts toward that limit. If capacity
+remains, the controller MUST offer a fresh iteration after ordinary terminal
+settlement, subject to existing admission gates. Failure MUST NOT satisfy the
+patch-free or goal-met stopping rule, and failure at the limit MUST be reported
+as exhaustion, not success. This MUST NOT replay the previous request or its
+effects. Interruption, a provider safety stop, a retained provider refusal,
+and a permission or admission denial that inhibits new work MUST NOT start a
+fresh iteration.
 The `/loop` command MUST accept `--goal <string>` as an optional non-empty
 semantic completion condition. Goal values containing whitespace MUST be
 accepted when quoted, while empty, malformed, or duplicate goal values MUST be

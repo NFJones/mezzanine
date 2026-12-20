@@ -137,7 +137,7 @@ pub(crate) struct RuntimePreparedRoutedCleanupParentRestore {
     operation: RoutedCleanupOperation,
 }
 
-/// Runtime-only provenance of an initial code-owned loop binding. This does
+/// Runtime-only provenance of a code-owned loop binding. This does
 /// not create any edge: a transaction may migrate only independently validated
 /// existing cleanup obligations. An initially processless loop can later have
 /// genuine fresh children, but cannot recover any prior native owner's edges.
@@ -153,8 +153,8 @@ pub(super) struct RuntimeOwnedLoopCleanupBinding {
     owner: Option<CleanupProcessOwner>,
 }
 
-/// One-shot atomic cleanup transaction for initial ordinary loop binding or
-/// its owned restoration. All old proofs are captured before shell mutation.
+/// One-shot atomic cleanup transaction for an ordinary loop binding or its
+/// owned restoration. All old proofs are captured before shell mutation.
 #[derive(Debug)]
 pub(crate) struct RuntimePreparedOwnedLoopCleanupRebind {
     /// Full installed operation and exact turn witnesses at preparation.
@@ -169,22 +169,41 @@ pub(crate) struct RuntimePreparedOwnedLoopCleanupRebind {
     incoming_parent: Option<CleanupBinding>,
     /// Only already-valid outgoing obligations can observe a new qualifier.
     outgoing: Vec<(String, RuntimeSubagentCleanupOwnership)>,
-    /// Exact earlier operation required for restoration; None for initial bind.
+    /// Exact earlier operation required for a rebind; None for initial bind.
     previous: Option<RuntimeOwnedLoopCleanupBinding>,
     /// Intended target sealed before the bind, never inferred after mutation.
     target: String,
 }
 
 impl RuntimeSessionService {
-    /// Captures only the first installed non-routed loop's own durable binding.
-    /// Later iterations retain their existing ordering/guard behavior.
-    pub(crate) fn prepare_initial_loop_cleanup_rebind(
+    /// Captures the installed non-routed loop's durable binding on its first
+    /// iteration, or checks its exact prior work binding on later iterations.
+    pub(crate) fn prepare_loop_work_cleanup_rebind(
         &self,
         state: &RuntimeAgentLoopState,
         target: &str,
     ) -> Result<Option<RuntimePreparedOwnedLoopCleanupRebind>> {
-        if state.routed_parent_turn_id.is_some() || state.iteration != 1 {
+        if state.routed_parent_turn_id.is_some() {
             return Ok(None);
+        }
+        if state.iteration != 1 {
+            let previous = self
+                .agent
+                .subagent_cleanup
+                .owned_loops
+                .get(&state.loop_id)
+                .filter(|binding| {
+                    state.work_conversation_id.as_deref() == Some(&binding.current_conversation_id)
+                        && self.owned_loop_cleanup_binding_matches(state, binding)
+                })
+                .ok_or_else(|| {
+                    MezError::invalid_state(
+                        "owned loop cleanup binding changed before continuation",
+                    )
+                })?;
+            return self
+                .prepare_owned_loop_cleanup_rebind(state, target, Some(previous.clone()))
+                .map(Some);
         }
         if self
             .agent
@@ -218,18 +237,7 @@ impl RuntimeSessionService {
         let Some(previous) = self.agent.subagent_cleanup.owned_loops.get(&state.loop_id) else {
             return Ok(None);
         };
-        let binding = self.capture_cleanup_binding(&format!("agent-{}", state.invoking_pane_id));
-        if previous.pane_id != state.invoking_pane_id
-            || previous.original_conversation_id != state.parent_conversation_id
-            || self
-                .agent_shell_store()
-                .get(&state.invoking_pane_id)
-                .is_none_or(|shell| shell.session_id != previous.current_conversation_id)
-            || previous
-                .owner
-                .as_ref()
-                .is_some_and(|owner| binding.as_ref().map(|b| &b.process) != Some(owner))
-        {
+        if !self.owned_loop_cleanup_binding_matches(state, previous) {
             return Err(MezError::invalid_state(
                 "owned loop cleanup binding changed before restoration",
             ));
@@ -240,6 +248,24 @@ impl RuntimeSessionService {
             Some(previous.clone()),
         )
         .map(Some)
+    }
+
+    fn owned_loop_cleanup_binding_matches(
+        &self,
+        state: &RuntimeAgentLoopState,
+        previous: &RuntimeOwnedLoopCleanupBinding,
+    ) -> bool {
+        let binding = self.capture_cleanup_binding(&format!("agent-{}", state.invoking_pane_id));
+        previous.pane_id == state.invoking_pane_id
+            && previous.original_conversation_id == state.parent_conversation_id
+            && self
+                .agent_shell_store()
+                .get(&state.invoking_pane_id)
+                .is_some_and(|shell| shell.session_id == previous.current_conversation_id)
+            && previous
+                .owner
+                .as_ref()
+                .is_none_or(|owner| binding.as_ref().map(|b| &b.process) == Some(owner))
     }
 
     /// Seals an installed ordinary loop and every currently valid affected edge.
@@ -343,7 +369,7 @@ impl RuntimeSessionService {
             edge.current_parent_conversation_id = prepared.target.clone();
             self.agent.subagent_cleanup.ownership.insert(child, edge);
         }
-        if prepared.previous.is_some() {
+        if prepared.target == state.parent_conversation_id {
             self.agent
                 .subagent_cleanup
                 .owned_loops
@@ -355,7 +381,10 @@ impl RuntimeSessionService {
                     pane_id: state.invoking_pane_id.clone(),
                     original_conversation_id: state.parent_conversation_id.clone(),
                     current_conversation_id: prepared.target,
-                    owner: prepared.binding.map(|binding| binding.process),
+                    owner: match prepared.previous {
+                        Some(previous) => previous.owner,
+                        None => prepared.binding.map(|binding| binding.process),
+                    },
                 },
             );
         }

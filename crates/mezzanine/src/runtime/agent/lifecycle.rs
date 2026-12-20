@@ -293,6 +293,7 @@ impl RuntimeSessionService {
         if finished.visibility == AgentShellVisibility::Hidden {
             self.advance_pane_shell_prompt_after_agent_exit(pane_id)?;
         }
+        self.finish_deferred_agent_loop_restore(turn)?;
         self.retry_provider_log_handoffs_for_turn(turn_id);
         if matches!(
             state,
@@ -603,6 +604,9 @@ impl RuntimeSessionService {
             self.retire_subagent_cleanup_pane_binding(&turn.pane_id);
             self.agent_shell_store_mut().remove_session(&turn.pane_id)
         };
+        if pane_present {
+            self.finish_deferred_agent_loop_restore(turn)?;
+        }
         self.retry_provider_log_handoffs_for_turn(&turn.turn_id);
         if pane_present
             && matches!(
