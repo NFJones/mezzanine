@@ -13,6 +13,9 @@ use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
+#[cfg(target_os = "linux")]
+mod classic_writer;
+
 /// Fences a native-qualified daemon's route against concurrent publication.
 /// The root and destination come from the receiving service, not the callback.
 /// Keep the returned lock through the source transaction, but never through a
