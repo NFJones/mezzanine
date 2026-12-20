@@ -15,7 +15,7 @@ const deferred = () => {
 };
 
 function fixture({ initial = paired(1), attach, pulse, send } = {}) {
-  const listeners = new Map(), timers = new Map(), probes = [], attaches = [], pulses = [], reports = [];
+  const listeners = new Map(), timers = new Map(), probes = [], attaches = [], pulses = [], reports = [], gaps = [];
   let nextTimer = 0, route;
   const current = startManagedCopilotObserver({
     initial,
@@ -35,11 +35,14 @@ function fixture({ initial = paired(1), attach, pulse, send } = {}) {
       reports.push(call);
       return send ? send(call) : durable;
     },
-    gap: async (_target, _receipt, _nonce, reason) => ({ observed: true, reason }),
+    gap: async (target, _receipt, _nonce, reason) => {
+      gaps.push({ target, reason });
+      return { observed: true, reason };
+    },
     setTimeout: (callback, delay) => { timers.set(++nextTimer, { callback, delay }); return nextTimer; },
     clearTimeout: id => timers.delete(id),
   });
-  return { ...current, listeners, timers, probes, attaches, pulses, reports,
+  return { ...current, listeners, timers, probes, attaches, pulses, reports, gaps,
     observe() {
       const data = { accounting: { sourceSessionId: "source", usageId: "call", sequence: 1 },
         model: "fixture", inputTokens: 10, outputTokens: 4 };
@@ -111,6 +114,7 @@ test("an old in-flight report cannot dequeue or stop the successor", async () =>
   assert.equal(f.reports[0].report, f.reports[1].report);
   assert.notEqual(f.reports[0].nonce, f.reports[1].nonce);
   assert.equal(f.reports[1].receipt.generation, 2);
+  assert.deepEqual(f.gaps, [{ target: { socket: "/fixture/2.sock", generation: 2 }, reason: "observer-lost" }]);
   f.stop();
 });
 
@@ -126,6 +130,35 @@ test("delivery loss parks retries until the resolver confirms a route", async ()
   await f.refresh(paired(2));
   assert.equal(f.reports.length, 2);
   assert.equal(f.reports[0].report, f.reports[1].report);
+  f.stop();
+});
+
+test("transient delivery loss resumes the same route only after a new pulse", async () => {
+  const renewed = deferred();
+  const f = fixture({
+    pulse: call => call.sequence === 1 ? positive(1) : renewed.promise,
+    send: () => f.reports.length === 1 ? undefined : durable,
+  });
+  f.observe();
+  await settle();
+  assert.equal(f.reports.length, 1);
+  const original = f.reports[0];
+  assert(original.signal.aborted);
+
+  await f.refresh(paired(1));
+  assert.equal(f.attaches.length, 1);
+  assert.deepEqual(f.pulses.map(call => call.sequence), [1, 2]);
+  assert.equal(f.pulses[1].nonce, original.nonce);
+  assert.equal(f.reports.length, 1);
+  renewed.resolve(positive(2));
+  await settle();
+  assert.equal(f.reports.length, 2);
+  const resumed = f.reports[1];
+  assert.equal(resumed.report, original.report);
+  assert.equal(resumed.receipt, original.receipt);
+  assert.equal(resumed.nonce, original.nonce);
+  assert.deepEqual(resumed.target, original.target);
+  assert.deepEqual(f.gaps, []);
   f.stop();
 });
 
@@ -153,5 +186,28 @@ test("unconfirmed startup starts no SDK listeners, probes or timers", () => {
     assert.equal(f.listeners.size, 0);
     assert.equal(f.attaches.length, 0);
     assert.equal(f.timers.size, 0);
+  }
+});
+
+test("a terminal observer refusal records one gap only after a successor qualifies", async () => {
+  for (const refusal of ["pulse", "report"]) {
+    const successor = deferred();
+    const f = fixture({
+      pulse: call => call.target.generation === 2 ? successor.promise
+        : refusal === "pulse" ? { observed: false, terminal: true } : positive(call.sequence),
+      send: call => call.target.generation === 1 ? { terminal: true } : durable,
+    });
+    f.observe();
+    await settle();
+    await f.refresh(paired(1));
+    assert.equal(f.attaches.length, 1, "terminal refusal must fence the current route");
+    await f.refresh(paired(2));
+    assert.deepEqual(f.gaps, [], "attachment alone cannot qualify a gap");
+    successor.resolve(positive(1));
+    await settle();
+    assert.deepEqual(f.gaps, [{ target: { socket: "/fixture/2.sock", generation: 2 }, reason: "observer-lost" }]);
+    assert.equal(f.reports.filter(call => call.target.generation === 2).length, 1);
+    if (refusal === "report") assert.equal(f.reports[0].report, f.reports[1].report);
+    f.stop();
   }
 });

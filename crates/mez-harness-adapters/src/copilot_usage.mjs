@@ -132,12 +132,15 @@ export function createCopilotUsageReporter({ send, gap, setTimeout, clearTimeout
       else queue.push({ report, attempts: 0 });
       void pump();
     },
-    /** Fence the previous observer without discarding or reprojecting reports. */
-    suspendForHandoff(next) {
+    /** Fence the previous observer without discarding or reprojecting reports.
+     * A definitive refusal records a sticky gap, gated by the next positive pulse.
+     */
+    suspendForHandoff(next, observerLost = false) {
       if (stopped || !Number.isSafeInteger(next) || next <= generation) return;
       generation = next;
       qualified = false;
       clearRetry();
+      if (observerLost) note("observer-lost");
     },
     /** A positive pulse qualifies only the observer generation that sent it. */
     acknowledgePulse(reply, sequence, observedGeneration = 1) {

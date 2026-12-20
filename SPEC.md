@@ -878,6 +878,24 @@ MUST fence pending/late attachment before any pulse lifetime starts; successful
 attachment MUST end startup retries permanently. These retries MUST NOT create
 an enrollment, claim early provider admission or supply observer freshness.
 
+Revision 8 is a compiled installer candidate, not the default selection.
+On supported Linux managed launches it resolves the daemon incarnation's
+launch server without pane hints. With no original association and no inherited
+Mez launch markers, it instead waits or selects the newest eligible local
+server in the daemon's startup namespace. A selected route stays sticky through
+transient failure; confirmed loss allows a compatible successor. Route selection
+alone MUST NOT enroll an observer. Neither selection nor attachment qualifies
+delivery: a positive pulse from the current observer is required. A transient
+failure parks queued reports without marking observer loss or replacing the
+selected binding. Exact generation-bound retirement or a confirmed generation
+change away from a previously proven observer records a bounded `observer-lost`
+gap; the gap is eligible for delivery only after a successor's positive pulse.
+Managed extension ingress remains disabled.
+The candidate's bounded live queue survives route changes only within the same
+extension lifetime. Shutdown or process loss can discard undelivered reports;
+neither a reload nor a later successful pulse proves continuous coverage, and
+the extension MUST NOT import history to fill that gap.
+
 This revision MAY default only a missing supported
 settings.json /enabledFeatureFlags/EXTENSIONS boolean totrue, never broad
 experimental features. It MUST preserve JSONC comments/trivia, authored flag

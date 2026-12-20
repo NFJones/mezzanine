@@ -194,6 +194,26 @@ test("managed pulse rejects a receipt from an old route and a cancelled transpor
   { observed: true, sequence: 1, changed: true });
 });
 
+test("managed pulse requires an exact generation-bound retirement, not a generic RPC error", async () => {
+  const id = "copilot-paired-pulse";
+  const operation = ({ session, peerHelper }, original, socket) =>
+    managedCopilotTransport({ session, peerHelper }).pulse({ socket, generation: 7 },
+      { ...original, pairing_generation: 7, observer_epoch: 3 }, "b".repeat(64), 1);
+  const reply = fields => exchange(frame(JSON.stringify({ jsonrpc: "2.0", id, ...fields })),
+    undefined, false, peerHelper, 1, operation);
+  for (const code of [-32002, -32005, -32006, -32011]) {
+    assert.equal(await reply({ error: { code, message: "PRIVATE" } }), undefined);
+  }
+  for (const result of [{ observer_retired: true },
+    { pairing_generation: 6, observer_retired: true },
+    { pairing_generation: 7, observer_retired: false },
+    { pairing_generation: 7, observer_retired: true, extra: "PRIVATE" }]) {
+    assert.equal(await reply({ result }), undefined);
+  }
+  assert.deepEqual(await reply({ result: { pairing_generation: 7, observer_retired: true } }),
+    { observed: false, terminal: true });
+});
+
 /** Rejection, changed epochs/sessions, private extras and duplicate aliases
  * cannot turn arbitrary reply data into current observer selectors.
  */

@@ -153,7 +153,10 @@ async function exchange(target, operation, extra, project) {
             if (size !== end + 4 + length) return;
             const reply = decode(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(end + 4, size)));
             if (reply?.jsonrpc !== "2.0" || reply.id !== id) { cancel(); return; }
-            if (exact(reply, ["jsonrpc", "id", "error"]) && [-32002, -32005, -32006].includes(reply.error?.code)) {
+            // Keep the ordinary contract. Managed conflicts and refusals can
+            // also mean a temporarily unavailable route or admission worker.
+            if (generation === undefined && exact(reply, ["jsonrpc", "id", "error"])
+                && [-32002, -32005, -32006].includes(reply.error?.code)) {
               finish(project(undefined, true));
               return;
             }
@@ -162,6 +165,10 @@ async function exchange(target, operation, extra, project) {
             if (generation !== undefined) {
               if (value?.pairing_generation !== generation) { cancel(); return; }
               const { pairing_generation: _, ...rest } = value;
+              if (exact(rest, ["observer_retired"]) && rest.observer_retired === true) {
+                finish(project(undefined, true));
+                return;
+              }
               value = rest;
             }
             finish(project(value, false));

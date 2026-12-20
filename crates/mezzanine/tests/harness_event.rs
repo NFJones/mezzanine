@@ -165,27 +165,34 @@ fn standalone_copilot_bootstrap_and_direct_exec_are_neutral_and_preserving() {
     assert_eq!(installed["manifest_revision"], 7);
     assert_eq!(bootstrap(&[])["result"], "unchanged");
     let extension = vendor.join("extensions/mezzanine");
+    // Bootstrap still ships revision 7, independent of the dormant managed
+    // candidate. Compare on-disk bytes to the frozen predecessor inputs.
     for (name, source) in [
         (
             "extension.mjs",
-            std::str::from_utf8(mez_harness_adapters::assets::COPILOT_ENTRY).unwrap(),
+            include_bytes!("../../mez-harness-adapters/src/history/copilot_entry_v7.mjs")
+                .as_slice(),
         ),
         (
             "copilot_extension.mjs",
-            std::str::from_utf8(mez_harness_adapters::assets::COPILOT_EXTENSION).unwrap(),
+            include_bytes!("../../mez-harness-adapters/src/history/copilot_extension_v7.mjs")
+                .as_slice(),
         ),
         (
             "copilot_lifetime.mjs",
-            std::str::from_utf8(mez_harness_adapters::assets::COPILOT_LIFETIME).unwrap(),
+            include_bytes!("../../mez-harness-adapters/src/history/copilot_lifetime_v6.mjs")
+                .as_slice(),
         ),
         (
             "copilot_usage.mjs",
-            std::str::from_utf8(mez_harness_adapters::assets::COPILOT_USAGE).unwrap(),
+            include_bytes!("../../mez-harness-adapters/src/history/copilot_usage_v6.mjs")
+                .as_slice(),
         ),
     ] {
         assert_eq!(
-            std::fs::read_to_string(extension.join(name)).unwrap(),
-            source
+            std::fs::read(extension.join(name)).unwrap(),
+            source,
+            "{name}"
         );
     }
     assert_eq!(

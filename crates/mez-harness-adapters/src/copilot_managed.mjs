@@ -17,13 +17,13 @@ export function startManagedCopilotObserver({ session, initial, resolveRoute, at
   const shutdown = new AbortController();
   let epoch = 1, binding, active, timer;
 
-  const retire = () => {
+  const retire = (observerLost = false) => {
     const previous = active;
     active = undefined;
-    if (!previous) return;
+    if (!previous && !observerLost) return;
     if (!Number.isSafeInteger(epoch + 1)) stop();
-    else usage.suspendForHandoff(++epoch);
-    previous.controller.abort();
+    else usage.suspendForHandoff(++epoch, observerLost);
+    previous?.controller.abort();
   };
   const stop = () => {
     if (shutdown.signal.aborted) return;
@@ -41,8 +41,9 @@ export function startManagedCopilotObserver({ session, initial, resolveRoute, at
     catch { /* unavailable transport requires another route check */ }
     if (active !== issued) return;
     if (!reply || reply.terminal === true) {
-      if (reply?.terminal === true) issued.binding.terminal = true;
-      recheck();
+      const terminal = reply?.terminal === true;
+      if (terminal) issued.binding.terminal = true;
+      recheck(terminal);
       return;
     }
     return reply;
@@ -64,14 +65,16 @@ export function startManagedCopilotObserver({ session, initial, resolveRoute, at
       const sequence = owner.sequence;
       const reply = await pulse(owner.route, owner.receipt, owner.nonce, sequence, signal);
       if (active !== issued) return;
-      if (reply?.observed === false && reply.terminal === true) owner.terminal = true;
+      const terminal = reply?.observed === false && reply.terminal === true;
+      if (terminal) owner.terminal = true;
       if (reply?.observed !== true || reply.sequence !== sequence || typeof reply.changed !== "boolean") {
-        recheck();
+        recheck(terminal);
         return;
       }
       if (!Number.isSafeInteger(sequence + 1)) { owner.terminal = true; retire(); return; }
       owner.sequence++;
       issued.proven = true;
+      owner.wasProven = true;
       usage.acknowledgePulse(reply, sequence, issued.epoch);
     } catch {
       if (active === issued) recheck();
@@ -85,7 +88,10 @@ export function startManagedCopilotObserver({ session, initial, resolveRoute, at
       return;
     }
     if (!binding || route.generation > binding.route.generation) {
-      retire();
+      // A newer generation confirms a handoff even if an earlier waiting or
+      // transient result already suspended the old observer. A route alone
+      // never reported observer health: only record loss of a proven owner.
+      retire(binding?.wasProven === true);
       binding = { route: Object.freeze({ socket: route.socket, generation: route.generation }),
         nonce: randomBytes(32).toString("hex"), sequence: 1 };
     }
@@ -95,8 +101,8 @@ export function startManagedCopilotObserver({ session, initial, resolveRoute, at
     }
   }
 
-  function recheck() {
-    retire();
+  function recheck(observerLost = false) {
+    retire(observerLost);
     // If there is no timer, a serialized resolver probe is already underway.
     if (timer === undefined) return;
     clearTimeout(timer);
