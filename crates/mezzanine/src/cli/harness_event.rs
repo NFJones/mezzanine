@@ -335,10 +335,17 @@ async fn exchange_result_mode(
             if (observed.process_id, observed.start_token) != expected {
                 return Err(unavailable());
             }
-            Some(origin)
+            Some(std::sync::Arc::new(origin))
         } else {
             crate::runtime::authenticated_unix_peer_uid(stream.as_raw_fd(), uid)?;
             None
+        };
+        let mut qualified;
+        let stream: &mut dyn EventExchangeStream = if let Some(origin) = &origin {
+            qualified = crate::runtime::UnixOriginStream::new(&mut stream, Some(origin.clone()));
+            &mut qualified
+        } else {
+            &mut stream
         };
         let frame = Zeroizing::new(crate::control::encode_control_body(body));
         stream.write_all(&frame).await?;
@@ -360,6 +367,11 @@ async fn exchange_result_mode(
                     return Err(MezError::invalid_state("event reply unavailable"));
                 }
                 if let Some(origin) = &origin {
+                    if !origin.writer_confirmed() {
+                        return Err(MezError::forbidden(
+                            "paired event server writer unavailable",
+                        ));
+                    }
                     origin.reobserve().map_err(|_| {
                         MezError::forbidden("paired event server identity unavailable")
                     })?;
@@ -388,6 +400,9 @@ async fn exchange_result_mode(
     .await
     .map_err(|_| MezError::invalid_state("event exchange deadline"))?
 }
+
+trait EventExchangeStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> EventExchangeStream for T {}
 
 /// Only explicit request failures settle a queued observation. Capacity, I/O,
 /// invalid server state, and unrecognized error envelopes leave it pending.
