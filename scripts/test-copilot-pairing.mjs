@@ -136,8 +136,9 @@ async function qualifyStickyRoute(withReceipt, hook = false, missingReceipt = fa
     length.writeBigUInt64BE(BigInt(Buffer.byteLength(config)));
     const digest = createHash("sha256").update("harness-pairing-root/1").update(length).update(config).digest("hex");
     const created = Math.floor(Date.now() / 1000);
-    const stat = withReceipt ? await import("node:fs/promises").then(fs => fs.readFile("/proc/self/stat", "utf8")) : "";
+    const stat = await import("node:fs/promises").then(fs => fs.readFile("/proc/self/stat", "utf8"));
     const start = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19]);
+    assert(Number.isSafeInteger(start) && start > 0);
     const original = withReceipt ? {
       protocol: "mezzanine-harness-pairing/1", root: config, runtime_root: runtime,
       token: Buffer.alloc(32, 2).toString("base64url"), original_server: `${process.pid}:${start}:initial:${created}`,
@@ -156,6 +157,7 @@ async function qualifyStickyRoute(withReceipt, hook = false, missingReceipt = fa
       }), { mode: 0o600 });
     }
     const rows = [];
+    const instanceFor = (id, started) => `${process.pid}:${start}:${id}:${started}`;
     async function addServer(id, started) {
       const socket = join(runtime, `${id}.sock`);
       const endpoint = { socket, stalled: false };
@@ -177,7 +179,7 @@ async function qualifyStickyRoute(withReceipt, hook = false, missingReceipt = fa
             const { event_id, external_session_id, pairing_generation } = request.params;
             const body = JSON.stringify({ jsonrpc: "2.0", id: request.id, result: {
               protocol: "copilot-paired-hook/1", durable: true, event_id,
-              external_session_id, pairing_generation, server_instance: callbacks.length === 1 ? "wrong-server" : id,
+              external_session_id, pairing_generation, server_instance: callbacks.length === 1 ? "wrong-server" : instanceFor(id, started),
             } });
             peer.end(`Content-Length: ${Buffer.byteLength(body)}\r\nContent-Type: application/vnd.mezzanine.control+json; version=1\r\n\r\n${body}`);
             return;
@@ -186,7 +188,7 @@ async function qualifyStickyRoute(withReceipt, hook = false, missingReceipt = fa
           if (endpoint.stalled) return;
           const body = JSON.stringify({ jsonrpc: "2.0", id: "pairing-probe", result: {
             protocol: "mezzanine-harness-pairing/1",
-            server_instance: original && id === original.session ? original.original_server : id,
+            server_instance: original && id === original.session ? original.original_server : instanceFor(id, started),
             original_server: original?.original_server ?? id, original_socket: original?.original_socket ?? socket,
             started_at_unix_seconds: started, created_at_unix_seconds: started,
             session_id: id, config_root_digest: digest,
@@ -247,7 +249,7 @@ async function qualifyStickyRoute(withReceipt, hook = false, missingReceipt = fa
       const { event_id, ...params } = callbacks[0].params;
       assert.match(event_id, /^[a-f0-9]{32}$/);
       assert.deepEqual(params, { timestamp: 42, event: "sessionStart", external_session_id: "fixture",
-        session_boundary: "startup", pairing_generation: 1, server_instance: "initial" });
+        session_boundary: "startup", pairing_generation: 1, server_instance: instanceFor("initial", 10) });
       // An idle worker must release its launch marker before a new enqueue.
       const workers = join(config, "harness-pairing", "workers");
       const idleDeadline = performance.now() + 3000;

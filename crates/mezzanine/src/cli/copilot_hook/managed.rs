@@ -224,8 +224,13 @@ async fn drain(route: &PairingRoute, daemon: &ProcessParentIdentity) -> Result<b
             ));
         }
         let body = request(&observation, &state, server)?;
-        let Ok(reply) =
-            super::super::harness_event::exchange_result(Path::new(socket), &body, RPC_ID).await
+        let Ok(reply) = super::super::harness_event::exchange_paired_result(
+            Path::new(socket),
+            &body,
+            RPC_ID,
+            server,
+        )
+        .await
         else {
             return Ok(false);
         };

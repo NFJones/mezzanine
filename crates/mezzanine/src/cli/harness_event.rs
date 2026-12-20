@@ -210,7 +210,45 @@ pub(super) async fn exchange_result(
     body: &str,
     expected_id: &str,
 ) -> Result<serde_json::Value> {
-    match exchange_result_mode(socket, body, expected_id, false, false).await? {
+    exchange_result_from(socket, body, expected_id, None).await
+}
+
+/// Uses the same bounded exchange, but requires the actual connected peer to
+/// match the selected native server incarnation before sending and after reply.
+pub(super) async fn exchange_paired_result(
+    socket: &std::path::Path,
+    body: &str,
+    expected_id: &str,
+    server_instance: &str,
+) -> Result<serde_json::Value> {
+    let identity = paired_peer_identity(server_instance)
+        .ok_or_else(|| MezError::invalid_state("paired event server identity unavailable"))?;
+    exchange_result_from(socket, body, expected_id, Some(identity)).await
+}
+
+fn paired_peer_identity(server_instance: &str) -> Option<(u32, u64)> {
+    let mut parts = server_instance.splitn(3, ':');
+    let pid = parts.next()?.parse::<u32>().ok().filter(|&pid| pid > 0)?;
+    let birth = parts
+        .next()?
+        .parse::<u64>()
+        .ok()
+        .filter(|&birth| birth > 0)?;
+    let (session, created) = parts.next()?.rsplit_once(':')?;
+    let created = created.parse::<u64>().ok()?;
+    (!session.is_empty()
+        && crate::integrations::harness_pairing::server_instance_id(pid, birth, session, created)
+            == server_instance)
+        .then_some((pid, birth))
+}
+
+async fn exchange_result_from(
+    socket: &std::path::Path,
+    body: &str,
+    expected_id: &str,
+    peer: Option<(u32, u64)>,
+) -> Result<serde_json::Value> {
+    match exchange_result_mode(socket, body, expected_id, false, false, peer).await? {
         HeartbeatExchange::Observed(value) => Ok(value),
         HeartbeatExchange::Rejected => Err(MezError::invalid_state("event rejected")),
         HeartbeatExchange::Forbidden => Err(MezError::invalid_state("event rejected")),
@@ -229,7 +267,7 @@ pub(super) async fn exchange_event_result(
     body: &str,
     expected_id: &str,
 ) -> Result<EventExchangeResult> {
-    match exchange_result_mode(socket, body, expected_id, false, true).await? {
+    match exchange_result_mode(socket, body, expected_id, false, true, None).await? {
         HeartbeatExchange::Observed(value) => Ok(EventExchangeResult::Observed(value)),
         HeartbeatExchange::Rejected => Ok(EventExchangeResult::Rejected),
         HeartbeatExchange::Forbidden => Err(MezError::invalid_state("event rejected")),
@@ -253,7 +291,7 @@ pub(super) async fn exchange_heartbeat_result(
     socket: &std::path::Path,
     body: &str,
 ) -> Result<HeartbeatExchange> {
-    exchange_result_mode(socket, body, "harness-source", true, false).await
+    exchange_result_mode(socket, body, "harness-source", true, false, None).await
 }
 
 /// Recognizes only the exact bounded control authorization-error schema.
@@ -284,13 +322,24 @@ async fn exchange_result_mode(
     expected_id: &str,
     heartbeat: bool,
     classify_rejected: bool,
+    peer: Option<(u32, u64)>,
 ) -> Result<HeartbeatExchange> {
     tokio::time::timeout(EXCHANGE_DEADLINE, async {
         let mut stream = tokio::net::UnixStream::connect(socket).await?;
-        crate::runtime::authenticated_unix_peer_uid(
-            stream.as_raw_fd(),
-            crate::runtime::current_effective_uid(),
-        )?;
+        let uid = crate::runtime::current_effective_uid();
+        let origin = if let Some(expected) = peer {
+            let unavailable = || MezError::forbidden("paired event server identity unavailable");
+            let origin = crate::runtime::capture_unix_origin(stream.as_raw_fd(), uid)
+                .map_err(|_| unavailable())?;
+            let observed = origin.reobserve().map_err(|_| unavailable())?;
+            if (observed.process_id, observed.start_token) != expected {
+                return Err(unavailable());
+            }
+            Some(origin)
+        } else {
+            crate::runtime::authenticated_unix_peer_uid(stream.as_raw_fd(), uid)?;
+            None
+        };
         let frame = Zeroizing::new(crate::control::encode_control_body(body));
         stream.write_all(&frame).await?;
         let mut response = Zeroizing::new(Vec::new());
@@ -309,6 +358,11 @@ async fn exchange_result_mode(
             {
                 if consumed != response.len() {
                     return Err(MezError::invalid_state("event reply unavailable"));
+                }
+                if let Some(origin) = &origin {
+                    origin.reobserve().map_err(|_| {
+                        MezError::forbidden("paired event server identity unavailable")
+                    })?;
                 }
                 let value = crate::protocol::strict_json::decode(body.as_bytes())
                     .map_err(|_| MezError::invalid_state("event reply unavailable"))?;
@@ -375,6 +429,78 @@ pub(super) async fn run<W: Write>(socket: &SocketSelection, stdout: &mut W) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A native mismatch closes the connected socket without sending a frame.
+    /// An otherwise identical exchange to the observed incarnation succeeds.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn paired_exchange_requires_the_connected_server_incarnation() {
+        use crate::integrations::harness_pairing::{
+            current_process_start_token, server_instance_id,
+        };
+        use std::os::unix::fs::DirBuilderExt;
+
+        struct SocketDirectory(std::path::PathBuf);
+        impl Drop for SocketDirectory {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let path = std::path::Path::new("/tmp")
+            .join(format!("mez-paired-peer-{:032x}", rand::random::<u128>()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .unwrap();
+        let root = SocketDirectory(path);
+        let socket = root.0.join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let pid = std::process::id();
+        let birth = current_process_start_token(pid);
+        assert_ne!(birth, 0);
+        for (expected_pid, expected_birth, matches) in [
+            (pid + 1, birth, false),
+            (pid, birth + 1, false),
+            (pid, birth, true),
+        ] {
+            let selected = server_instance_id(expected_pid, expected_birth, "test:session", 1);
+            let server = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut byte = [0];
+                let read = stream.read(&mut byte).await.unwrap();
+                assert_eq!(read, usize::from(matches));
+                if matches {
+                    let frame = crate::control::encode_control_body("{}");
+                    assert_eq!(byte[0], frame[0]);
+                    let mut rest = vec![0; frame.len() - 1];
+                    stream.read_exact(&mut rest).await.unwrap();
+                    assert_eq!(rest, frame[1..]);
+                    stream
+                        .write_all(&crate::control::encode_control_body(
+                            r#"{"jsonrpc":"2.0","id":"paired-test","result":{"durable":true}}"#,
+                        ))
+                        .await
+                        .unwrap();
+                }
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    exchange_paired_result(&socket, "{}", "paired-test", &selected),
+                    server
+                )
+            })
+            .await
+            .unwrap();
+            if matches {
+                assert_eq!(result.unwrap(), serde_json::json!({"durable": true}));
+            } else {
+                assert_eq!(
+                    result.unwrap_err().kind(),
+                    crate::error::MezErrorKind::Forbidden
+                );
+            }
+        }
+    }
 
     /// Only the exact fixed authorization-error schema can supply terminal
     /// heartbeat evidence. No text, generic result, other code, mismatched ID,
@@ -461,7 +587,7 @@ mod tests {
                         .unwrap();
                 };
                 let (result, ()) = tokio::join!(
-                    exchange_result_mode(&socket, "{}", "harness-source", heartbeat, false),
+                    exchange_result_mode(&socket, "{}", "harness-source", heartbeat, false, None),
                     server
                 );
                 assert_eq!(
