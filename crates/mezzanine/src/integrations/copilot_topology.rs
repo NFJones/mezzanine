@@ -33,7 +33,15 @@ pub(crate) fn launch_route(
         }
         let receipt =
             harness_pairing::read_receipt(expected_root.unwrap_or(&route.root), &envelope.token)?;
+        let issuer = harness_pairing::server_instance_id(
+            receipt.original_server_pid,
+            receipt.original_server_start_token,
+            &receipt.session,
+            receipt.created_at_unix_seconds,
+        );
         if receipt.uid != current_effective_uid()
+            || receipt.original_server_start_token == 0
+            || receipt.original_server != issuer
             || receipt.original_server != envelope.original_server
             || receipt.original_socket != envelope.original_socket
             || receipt.session != envelope.session
@@ -175,9 +183,10 @@ mod tests {
         let root = fixture.0.as_path();
         let socket = root.join("control.sock");
         let server_pid = std::process::id();
-        let start = harness_pairing::current_process_start_token(server_pid);
+        let start = 123;
+        let server = harness_pairing::server_instance_id(server_pid, start, "fixture", 1);
         let raw = harness_pairing::create_launch_envelope(
-            root, root, &socket, "fixture", "@1", "%1", "server", server_pid, start, 1,
+            root, root, &socket, "fixture", "@1", "%1", &server, server_pid, start, 1,
         )
         .unwrap();
         let envelope = harness_pairing::parse_envelope(&raw).unwrap();
@@ -187,11 +196,26 @@ mod tests {
             start_token: start,
         };
         let route = launch_route(&daemon, Some(&envelope), Some(root)).unwrap();
-        assert_eq!(route.original_server.as_deref(), Some("server"));
+        assert_eq!(route.original_server.as_deref(), Some(server.as_str()));
         assert!(!route.is_no_original());
         assert!(launch_route(&daemon, Some(&envelope), Some(&root.join("other"))).is_err());
         let mut mismatched = envelope;
         mismatched.pane = "%2".into();
+        assert!(launch_route(&daemon, Some(&mismatched), Some(root)).is_err());
+        let raw = harness_pairing::create_launch_envelope(
+            root,
+            root,
+            &socket,
+            "fixture",
+            "@1",
+            "%1",
+            &server,
+            server_pid,
+            start + 1,
+            1,
+        )
+        .unwrap();
+        let mismatched = harness_pairing::parse_envelope(&raw).unwrap();
         assert!(launch_route(&daemon, Some(&mismatched), Some(root)).is_err());
     }
 

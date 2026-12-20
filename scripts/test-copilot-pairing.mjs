@@ -132,9 +132,12 @@ async function qualifyStickyRoute(withReceipt, hook = false) {
     const length = Buffer.alloc(8);
     length.writeBigUInt64BE(BigInt(Buffer.byteLength(config)));
     const digest = createHash("sha256").update("harness-pairing-root/1").update(length).update(config).digest("hex");
+    const created = Math.floor(Date.now() / 1000);
+    const stat = withReceipt ? await import("node:fs/promises").then(fs => fs.readFile("/proc/self/stat", "utf8")) : "";
+    const start = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19]);
     const original = withReceipt ? {
       protocol: "mezzanine-harness-pairing/1", root: config, runtime_root: runtime,
-      token: Buffer.alloc(32, 2).toString("base64url"), original_server: "initial",
+      token: Buffer.alloc(32, 2).toString("base64url"), original_server: `${process.pid}:${start}:initial:${created}`,
       original_socket: join(runtime, "initial.sock"), session: "initial", window: "@1", pane: "%1",
     } : undefined;
     if (original) {
@@ -143,12 +146,10 @@ async function qualifyStickyRoute(withReceipt, hook = false) {
       const { runtime_root: _runtime, ...receipt } = original;
       // Isolated probe-only fixture. The real issuing server and admission
       // path are intentionally not simulated by the resolver test.
-      const stat = await import("node:fs/promises").then(fs => fs.readFile("/proc/self/stat", "utf8"));
-      const start = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19]);
       assert(Number.isSafeInteger(start) && start > 0);
       await writeFile(join(grants, `${original.token}.json`), JSON.stringify({ ...receipt,
         original_server_pid: process.pid, original_server_start_token: start,
-        uid: process.geteuid(), created_at_unix_seconds: Math.floor(Date.now() / 1000),
+        uid: process.geteuid(), created_at_unix_seconds: created,
       }), { mode: 0o600 });
     }
     const rows = [];
@@ -181,7 +182,8 @@ async function qualifyStickyRoute(withReceipt, hook = false) {
           requests.push(request);
           if (endpoint.stalled) return;
           const body = JSON.stringify({ jsonrpc: "2.0", id: "pairing-probe", result: {
-            protocol: "mezzanine-harness-pairing/1", server_instance: id,
+            protocol: "mezzanine-harness-pairing/1",
+            server_instance: original && id === original.session ? original.original_server : id,
             original_server: original?.original_server ?? id, original_socket: original?.original_socket ?? socket,
             started_at_unix_seconds: started, created_at_unix_seconds: started,
             session_id: id, config_root_digest: digest,
