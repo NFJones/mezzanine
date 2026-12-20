@@ -4,11 +4,13 @@
  * separately supply real writer/creator/root evidence. No provider is used.
  */
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { createServer } from "node:net";
-import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
-import { attachCopilotObserver, pulseCopilotObserver, reportCopilotTerminal, reportCopilotUsageGap, copilotRoutingConfigured } from "../crates/mez-harness-adapters/src/copilot_extension.mjs";
+import { promisify } from "node:util";
+import { attachCopilotObserver, pulseCopilotObserver, reportCopilotTerminal, reportCopilotUsageGap, copilotRoutingConfigured, managedCopilotTransport } from "../crates/mez-harness-adapters/src/copilot_extension.mjs";
 
 const type = "application/vnd.mezzanine.control+json; version=1";
 const peerHelper = process.env.MEZ_TEST_PEER_HELPER;
@@ -46,12 +48,14 @@ async function exchange(reply, check = () => {}, fragmented = false, helper = pe
       try {
         assert.equal(bytes.subarray(0, end).toString(), `Content-Length: ${length}\r\nContent-Type: ${type}`);
         assert.equal(bytes.length, end + 4 + length);
-        check(JSON.parse(bytes.subarray(end + 4).toString()));
-        if (reply === null) return;
+        const request = JSON.parse(bytes.subarray(end + 4).toString());
+        check(request);
+        const response = typeof reply === "function" ? reply(request) : reply;
+        if (response === null) return;
         if (fragmented) {
-          socket.write(reply.slice(0, 7));
-          setImmediate(() => socket.end(reply.slice(7)));
-        } else socket.end(reply);
+          socket.write(response.slice(0, 7));
+          setImmediate(() => socket.end(response.slice(7)));
+        } else socket.end(response);
       } catch (error) { failure = error; socket.destroy(); }
     });
   });
@@ -60,7 +64,7 @@ async function exchange(reply, check = () => {}, fragmented = false, helper = pe
     await chmod(path, 0o600);
     const options = { mez: `${path}\x1fPRIVATE-UNUSED-DISCOVERY`, pane: "%1", session: "session-a", peerHelper: helper };
     const original = { external_session_id: "session-a", generation: 1, observer_witness: "a".repeat(64), run_id: 2, observer_epoch: 1, agent_id: "agent-a" };
-    const result = typeof operation === "function" ? await operation(options, original)
+    const result = typeof operation === "function" ? await operation(options, original, path)
       : operation === "pulse" ? await pulseCopilotObserver(options, original, "b".repeat(64), 1)
       : await attachCopilotObserver(options);
     if (failure) throw failure;
@@ -85,6 +89,109 @@ test("Copilot extension attaches with one fixed content-free frame", async () =>
   assert.deepEqual(result, { external_session_id: "session-a", generation: 1,
     observer_witness: "a".repeat(64), run_id: 2, observer_epoch: 1, agent_id: "agent-a" });
   assert(Object.isFrozen(result));
+});
+
+test("candidate entry joins a managed session without pane hints and pulses before sending queued usage", async () => {
+  const calls = [];
+  const generation = 7;
+  const reply = request => {
+    const id = request.id;
+    let result;
+    switch (id) {
+      case "copilot-paired-attach":
+        result = { ...receipt().result, observer_instance: "copilot-managed-hooks-1" };
+        break;
+      case "copilot-paired-pulse":
+        result = { observed: true, sequence: 1, changed: true };
+        break;
+      case "copilot-paired-terminal":
+        result = { accepted: true, durable: true, applied: true, revision: 1,
+          coverage: { source: "terminal-observation-external-reported", origin: "unattributed", reasoning_known: false } };
+        break;
+      default: assert.fail("unexpected observer operation");
+    }
+    return frame(JSON.stringify({ jsonrpc: "2.0", id, result: { pairing_generation: generation, ...result } }));
+  };
+  await exchange(reply, request => {
+    assert.equal(request.method, `agent/external/${request.id}`);
+    assert.equal(request.params.external_session_id, "session-a");
+    assert.equal(request.params.pairing_generation, generation);
+    assert(!Object.hasOwn(request.params, "pane_id"));
+    assert(!JSON.stringify(request).includes("PRIVATE"));
+    calls.push(request);
+  }, false, peerHelper, 3, async (_options, _original, socket) => {
+    const root = await mkdtemp("/tmp/mez-copilot-entry-");
+    try {
+      const sdk = join(root, "node_modules/@github/copilot-sdk");
+      await mkdir(sdk, { recursive: true });
+      await writeFile(join(sdk, "package.json"), JSON.stringify({ type: "module", exports: { "./extension": "./extension.mjs" } }));
+      await writeFile(join(sdk, "extension.mjs"), `export async function joinSession() {
+        return { sessionId: "session-a", on(name, callback) {
+          if (name !== "assistant.usage") return;
+          const data = { accounting: { sourceSessionId: "source-a", usageId: "usage-a", sequence: 1 },
+            model: "fixture-model", inputTokens: 10, outputTokens: 4, prompt: "PRIVATE" };
+          callback({ type: "assistant.usage", data });
+          data.inputTokens = 100;
+        } };
+      }`);
+      const source = new URL("../crates/mez-harness-adapters/src/", import.meta.url);
+      for (const member of ["entry", "extension", "lifetime", "managed", "pairing", "startup", "usage"]) {
+        const name = `copilot_${member}.mjs`;
+        await copyFile(new URL(name, source), join(root, name));
+      }
+      // Simulate only resolver output here. Delegate connected-FD verification
+      // to the genuine native checker and send all observer frames from Node.
+      const helper = join(root, "helper");
+      const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
+      const route = JSON.stringify({ generation, socket, status: "paired" });
+      await writeFile(helper, `#!/bin/sh\ncase "$1" in\n  copilot-pairing-route) printf '%s\\n' ${quote(route)};;\n  harness-peer) exec ${quote(peerHelper)} harness-peer;;\n  *) exit 2;;\nesac\n`, { mode: 0o700 });
+      await writeFile(join(root, "peer_helper.mjs"), `export const peerHelper = ${JSON.stringify(helper)};\n`);
+      const { stdout, stderr } = await promisify(execFile)(process.execPath, [join(root, "copilot_entry.mjs")], {
+        env: {}, timeout: 10000, maxBuffer: 4096,
+      });
+      assert.equal(stdout, "");
+      assert.equal(stderr, "");
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+  assert.deepEqual(calls.map(call => call.id), ["copilot-paired-attach", "copilot-paired-pulse", "copilot-paired-terminal"]);
+  assert.equal(calls[2].params.observer_id, calls[1].params.observer_id);
+  assert.deepEqual(calls[2].params.counters, { input_tokens: 10, output_tokens: 4 });
+});
+
+test("managed attachment sends no pane and requires a receipt for the selected generation", async () => {
+  const operation = ({ session, peerHelper }, _original, socket) =>
+    managedCopilotTransport({ session, peerHelper }).attach({ socket, generation: 7 });
+  const reply = receipt();
+  reply.id = "copilot-paired-attach";
+  Object.assign(reply.result, { pairing_generation: 7, observer_epoch: 3, observer_instance: "copilot-managed-hooks-1" });
+  const result = await exchange(frame(JSON.stringify(reply)), request => {
+    assert.deepEqual(request, { jsonrpc: "2.0", id: "copilot-paired-attach", method: "agent/external/copilot-paired-attach",
+      params: { pairing_generation: 7, external_session_id: "session-a" } });
+  }, true, peerHelper, 1, operation);
+  assert.equal(result.pairing_generation, 7);
+  assert.equal(result.observer_epoch, 3);
+  assert(Object.isFrozen(result));
+  reply.result.pairing_generation = 6;
+  assert.equal(await exchange(frame(JSON.stringify(reply)), undefined, false, peerHelper, 1, operation), undefined);
+  assert.equal(await exchange(null, undefined, false, "/tmp/mez-copilot-deliberately-absent-helper", 0, operation), undefined);
+});
+
+test("managed pulse rejects a receipt from an old route and a cancelled transport", async () => {
+  for (const [generation, signal] of [[6, undefined], [7, AbortSignal.abort()]]) {
+    assert.equal(await exchange(null, undefined, false, peerHelper, 0, ({ session, peerHelper }, original, socket) =>
+      managedCopilotTransport({ session, peerHelper }).pulse({ socket, generation: 7 },
+        { ...original, pairing_generation: generation }, "b".repeat(64), 1, signal)), undefined);
+  }
+  const id = "copilot-paired-pulse";
+  const reply = frame(JSON.stringify({ jsonrpc: "2.0", id, result: { pairing_generation: 7, observed: true, sequence: 1, changed: true } }));
+  assert.deepEqual(await exchange(reply, request => {
+    assert.deepEqual(request, { jsonrpc: "2.0", id, method: `agent/external/${id}`,
+      params: { external_session_id: "session-a", pairing_generation: 7, generation: 1, observer_epoch: 3,
+        observer_witness: "a".repeat(64), observer_id: "b".repeat(64), sequence: 1 } });
+  }, false, peerHelper, 1, ({ session, peerHelper }, original, socket) =>
+    managedCopilotTransport({ session, peerHelper }).pulse({ socket, generation: 7 },
+      { ...original, pairing_generation: 7, observer_epoch: 3 }, "b".repeat(64), 1)),
+  { observed: true, sequence: 1, changed: true });
 });
 
 /** Rejection, changed epochs/sessions, private extras and duplicate aliases
