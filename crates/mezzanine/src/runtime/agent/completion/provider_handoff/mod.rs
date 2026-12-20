@@ -661,11 +661,7 @@ impl RuntimeSessionService {
         inhibits_new_work: bool,
     ) -> Result<crate::runtime::agent::TerminalResultDisposition> {
         if !self.provider_refusal_is_armed(&turn.turn_id) {
-            return self.emit_subagent_task_result_for_provider_failure(
-                turn,
-                execution,
-                inhibits_new_work,
-            );
+            return self.emit_subagent_task_result_for_failure(turn, execution, inhibits_new_work);
         }
         let group = self
             .agent

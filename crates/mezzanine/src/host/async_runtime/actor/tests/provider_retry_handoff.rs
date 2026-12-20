@@ -117,6 +117,135 @@ fn retry_failure(dispatch: &RuntimeAgentProviderDispatch) -> RuntimeEvent {
     })
 }
 
+/// An issued provider failure that exhausts its per-turn retry policy starts
+/// a fresh loop turn, not another claim of the failed request. The original
+/// event remains inert on redelivery, including after the final iteration.
+#[tokio::test(flavor = "current_thread")]
+async fn terminal_provider_claim_failures_advance_loop_once_per_iteration() {
+    let (_fixture, mut service, primary) = super::replay_epoch_publication::setup();
+    service.configure_provider_retry_policy(mez_agent::ProviderRetryPolicy {
+        max_attempts: 0,
+        unlimited: false,
+        initial_delay_ms: 1_000,
+        max_delay_ms: 1_000,
+    });
+    service
+        .execute_agent_shell_command(&primary, "/loop --limit 3 continue offline")
+        .unwrap();
+    let (_, mut actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+    for iteration in 1..=3 {
+        let turn = actor
+            .service
+            .agent_shell_store()
+            .get("%1")
+            .unwrap()
+            .running_turn_id
+            .clone()
+            .expect("fresh loop turn");
+        assert_eq!(
+            actor.service.agent_loop_turn(&turn).unwrap().iteration,
+            iteration
+        );
+        let claim = claim_provider(&mut actor, &turn).await;
+        assert!(claim.context.durable().blocks().iter().all(|block| {
+            !block.content.contains("Failed execution diagnostic:")
+                && !block.content.contains("connection reset")
+        }));
+        fail_provider(&mut actor, &claim).await.unwrap();
+        assert_eq!(
+            actor.service.agent_turn_ledger().turn(&turn).unwrap().state,
+            mez_agent::AgentTurnState::Failed
+        );
+        assert!(
+            !actor
+                .apply_runtime_event(retry_failure(&claim))
+                .await
+                .unwrap()
+                .applied
+        );
+        if iteration < 3 {
+            assert_eq!(actor.service.agent_turn_ledger().turns().len(), iteration);
+            assert!(
+                actor
+                    .service
+                    .waiting_loop_continuation_for_pane("%1")
+                    .is_some()
+            );
+            let completion = super::completion_source_handoff::next_completion(&mut actor).await;
+            let conversation = match &completion {
+                AsyncRuntimeRequest::CompleteBookkeepingCandidate { work, history } => {
+                    assert!(history.is_ok(), "{history:?}");
+                    assert_eq!(work.candidate.turn.turn_id, turn);
+                    work.candidate.turn.conversation_id.clone()
+                }
+                _ => panic!("failed iteration did not archive its terminal result"),
+            };
+            Box::pin(actor.handle_request(completion)).await;
+            let (store, path, batch, claim_id) =
+                super::loop_reuse_continuation::hold_checked_loop_append(&mut actor, &conversation)
+                    .await;
+            let worker_batch = batch.clone();
+            let worker_store = store.clone();
+            let bytes = tokio::task::spawn_blocking(move || {
+                worker_store.commit_accounted_transcript_batch(&worker_batch, claim_id)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            let rows = store.inspect(&conversation).unwrap();
+            let diagnostics: Vec<_> = rows
+                .iter()
+                .filter(|row| row.turn_id == turn && row.content.contains("connection reset"))
+                .collect();
+            assert_eq!(diagnostics.len(), 1);
+            assert_eq!(diagnostics[0].role, mez_agent::TranscriptRole::System);
+            assert_eq!(actor.service.agent_turn_ledger().turns().len(), iteration);
+            let accepted = actor
+                .apply_runtime_event(RuntimeEvent::Persistence(
+                    PersistenceEvent::TranscriptClaim {
+                        claim_id,
+                        attempt: None,
+                        outcome: Box::new(PersistenceEvent::TranscriptCompleted {
+                            conversation_id: conversation,
+                            first_sequence: batch.first_sequence(),
+                            batch,
+                            path,
+                            bytes,
+                        }),
+                    },
+                ))
+                .await
+                .unwrap();
+            assert!(accepted.applied);
+            let completion = super::completion_source_handoff::next_completion(&mut actor).await;
+            match &completion {
+                AsyncRuntimeRequest::CompleteLoopContinuationSource { result, .. } => {
+                    assert!(result.is_ok(), "iteration {iteration}: {result:?}");
+                }
+                other => panic!(
+                    "iteration {iteration}: unexpected worker completion: {:?}",
+                    std::mem::discriminant(other)
+                ),
+            }
+            Box::pin(actor.handle_request(completion)).await;
+        }
+        assert_eq!(
+            actor.service.agent_turn_ledger().turns().len(),
+            iteration + usize::from(iteration < 3)
+        );
+    }
+    assert!(!actor.service.agent_loop_is_active("%1"));
+    assert!(
+        actor
+            .service
+            .agent_shell_store()
+            .get("%1")
+            .unwrap()
+            .running_turn_id
+            .is_none()
+    );
+}
+
 /// Selects only provider-retry schedules, leaving unrelated timer work intact.
 fn retry_schedules(effects: &[RuntimeSideEffect]) -> Vec<(RuntimeTimerKey, u64)> {
     effects

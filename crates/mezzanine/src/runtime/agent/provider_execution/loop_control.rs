@@ -85,6 +85,10 @@ impl RuntimeSessionService {
             || (failed
                 && !inhibits_new_work
                 && execution.request.messages.provider_safety_stop().is_none()
+                && !execution
+                    .request
+                    .messages
+                    .provider_failure_inhibits_new_work()
                 && !loop_failure_inhibits_new_work(execution)
                 && !self.provider_refusal_is_armed(&turn.turn_id)))
         {

@@ -2551,6 +2551,10 @@ fn provider_worker_event(
                 AgentProviderEvent::LocalRequestFailure {
                     failure: Box::new(event),
                 }
+            } else if error.provider_summary_stopped() {
+                AgentProviderEvent::SummaryStopped {
+                    failure: Box::new(event),
+                }
             } else {
                 event
             };

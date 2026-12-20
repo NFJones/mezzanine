@@ -2444,6 +2444,20 @@ impl AsyncRuntimeSessionActor {
             }
             event => (event, false),
         };
+        let (provider_event, summary_stopped) = match provider_event {
+            AgentProviderEvent::SummaryStopped { failure } => {
+                if !matches!(
+                    *failure,
+                    AgentProviderEvent::Failed { .. } | AgentProviderEvent::CanonicalFailure { .. }
+                ) {
+                    return Err(MezError::invalid_args(
+                        "summary stop wrapper requires one provider failure",
+                    ));
+                }
+                (*failure, true)
+            }
+            event => (event, false),
+        };
         let (provider_event, recovery, incurred_usage) = match provider_event {
             AgentProviderEvent::CanonicalFailure {
                 failure,
@@ -2462,6 +2476,7 @@ impl AsyncRuntimeSessionActor {
         match provider_event {
             AgentProviderEvent::CanonicalFailure { .. }
             | AgentProviderEvent::BudgetSettled { .. }
+            | AgentProviderEvent::SummaryStopped { .. }
             | AgentProviderEvent::LocalRequestFailure { .. } => {
                 unreachable!("the validated wrapper is unwrapped once above")
             }
@@ -2570,6 +2585,9 @@ impl AsyncRuntimeSessionActor {
                 );
                 if local_request_failure {
                     error = error.with_agent_request_assembly_failure();
+                }
+                if summary_stopped {
+                    error = error.with_provider_summary_stop();
                 }
                 if let Some(state) = provider_output_limit_state {
                     error = error.with_provider_output_limit_state(*state);

@@ -143,6 +143,7 @@ fn safety_checkpoint_execution(
         None => false,
     };
     let mut request = original.clone();
+    request.messages.inhibit_new_work_after_provider_failure();
     if let Some(stop) = stop {
         request.messages.set_provider_safety_stop(stop);
     }
@@ -277,6 +278,27 @@ pub(super) struct FailureSummaryInput<'a> {
     pub(super) error: &'a MezError,
     /// Summary validation and stage context.
     pub(super) scope: FailureSummaryScope<'a>,
+    /// Invocation-local observation, independent of whether a summary is adopted.
+    pub(super) stopped: &'a std::sync::atomic::AtomicBool,
+}
+
+impl FailureSummaryInput<'_> {
+    /// A response-only summary or its usage-bearing fallback cannot authorize
+    /// new work that the original provider failure stopped.
+    fn retain_admission_stop(
+        &self,
+        mut execution: Option<AgentTurnExecution>,
+    ) -> Option<AgentTurnExecution> {
+        if let Some(execution) = &mut execution
+            && crate::integrations::agent::provider::provider_failure_inhibits_new_work(self.error)
+        {
+            execution
+                .request
+                .messages
+                .inhibit_new_work_after_provider_failure();
+        }
+        execution
+    }
 }
 
 /// Advances a failed summary provider call and installs a repair request when needed.
@@ -404,6 +426,7 @@ pub(super) fn summarize_provider_failure_execution<P: ModelProvider>(
     previous_request: &ModelRequest,
     error: &MezError,
     latest_response_usage: mez_agent::ModelTokenUsage,
+    stopped: &std::sync::atomic::AtomicBool,
 ) -> Option<AgentTurnExecution> {
     let failed = failed_provider_error_execution(
         previous_request.clone(),
@@ -419,6 +442,7 @@ pub(super) fn summarize_provider_failure_execution<P: ModelProvider>(
         FailureSummaryInput {
             failed_response: failed.response.clone(),
             error,
+            stopped,
             scope: FailureSummaryScope {
                 stage: "provider_error",
                 available_mcp_servers: &[],
@@ -468,15 +492,20 @@ pub(super) fn summarize_controller_failure_execution<P: ModelProvider>(
         input.failed_response.latest_request_usage,
         &[],
     );
-    loop {
+    let execution = loop {
         let response = match provider.send_request(negotiation.request()) {
             Ok(response) => response,
             Err(error) => {
                 progress.observe(error.provider_incurred_usage(), None, &[]);
-                if advance_failure_summary_provider_failure(&mut negotiation, &error) {
+                if crate::integrations::agent::provider::provider_failure_inhibits_new_work(&error)
+                {
+                    input
+                        .stopped
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                } else if advance_failure_summary_provider_failure(&mut negotiation, &error) {
                     continue;
                 }
-                return failed_summary_with_observed_usage(
+                break failed_summary_with_observed_usage(
                     previous_request,
                     &input.failed_response,
                     &progress,
@@ -492,17 +521,18 @@ pub(super) fn summarize_controller_failure_execution<P: ModelProvider>(
             input.scope,
             &mut progress,
         ) {
-            FailureSummaryResponsePlan::Finish(execution) => return Some(*execution),
+            FailureSummaryResponsePlan::Finish(execution) => break Some(*execution),
             FailureSummaryResponsePlan::Continue => {}
             FailureSummaryResponsePlan::Reject => {
-                return failed_summary_with_observed_usage(
+                break failed_summary_with_observed_usage(
                     previous_request,
                     &input.failed_response,
                     &progress,
                 );
             }
         }
-    }
+    };
+    input.retain_admission_stop(execution)
 }
 
 /// Attempts one response-only provider call to summarize a provider failure.
@@ -512,6 +542,7 @@ pub(super) async fn summarize_provider_failure_execution_async<P: AsyncModelProv
     previous_request: &ModelRequest,
     error: &MezError,
     latest_response_usage: mez_agent::ModelTokenUsage,
+    stopped: &std::sync::atomic::AtomicBool,
 ) -> Option<AgentTurnExecution> {
     let failed = failed_provider_error_execution(
         previous_request.clone(),
@@ -527,6 +558,7 @@ pub(super) async fn summarize_provider_failure_execution_async<P: AsyncModelProv
         FailureSummaryInput {
             failed_response: failed.response.clone(),
             error,
+            stopped,
             scope: FailureSummaryScope {
                 stage: "provider_error",
                 available_mcp_servers: &[],
@@ -581,7 +613,7 @@ pub(super) async fn summarize_controller_failure_execution_async<P: AsyncModelPr
         input.failed_response.latest_request_usage,
         &[],
     );
-    loop {
+    let execution = loop {
         let response = match provider
             .send_request_async_for_purpose(
                 negotiation.request(),
@@ -592,10 +624,15 @@ pub(super) async fn summarize_controller_failure_execution_async<P: AsyncModelPr
             Ok(response) => response,
             Err(error) => {
                 progress.observe(error.provider_incurred_usage(), None, &[]);
-                if advance_failure_summary_provider_failure(&mut negotiation, &error) {
+                if crate::integrations::agent::provider::provider_failure_inhibits_new_work(&error)
+                {
+                    input
+                        .stopped
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                } else if advance_failure_summary_provider_failure(&mut negotiation, &error) {
                     continue;
                 }
-                return failed_summary_with_observed_usage(
+                break failed_summary_with_observed_usage(
                     previous_request,
                     &input.failed_response,
                     &progress,
@@ -611,17 +648,18 @@ pub(super) async fn summarize_controller_failure_execution_async<P: AsyncModelPr
             input.scope,
             &mut progress,
         ) {
-            FailureSummaryResponsePlan::Finish(execution) => return Some(*execution),
+            FailureSummaryResponsePlan::Finish(execution) => break Some(*execution),
             FailureSummaryResponsePlan::Continue => {}
             FailureSummaryResponsePlan::Reject => {
-                return failed_summary_with_observed_usage(
+                break failed_summary_with_observed_usage(
                     previous_request,
                     &input.failed_response,
                     &progress,
                 );
             }
         }
-    }
+    };
+    input.retain_admission_stop(execution)
 }
 
 #[cfg(test)]
@@ -713,7 +751,8 @@ mod tests {
                 &turn,
                 &request,
                 &error,
-                Default::default()
+                Default::default(),
+                &Default::default(),
             )
             .is_none()
         );
@@ -723,7 +762,8 @@ mod tests {
                 &turn,
                 &request,
                 &error,
-                Default::default()
+                Default::default(),
+                &Default::default(),
             )
             .await
             .is_none()
@@ -820,6 +860,7 @@ mod tests {
                 &request,
                 &error,
                 Default::default(),
+                &Default::default(),
             )
             .await
             .unwrap();
@@ -859,6 +900,7 @@ mod tests {
             &request,
             &legacy,
             Default::default(),
+            &Default::default(),
         )
         .await
         .unwrap();

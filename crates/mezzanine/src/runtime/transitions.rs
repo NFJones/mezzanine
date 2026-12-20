@@ -416,6 +416,12 @@ pub enum ProcessEvent {
 /// Event emitted by an async agent provider worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentProviderEvent {
+    /// The issued worker observed an admission stop while summarizing failure.
+    /// The original failure still owns settlement and accounting.
+    SummaryStopped {
+        /// Original failure, optionally carrying canonical recovery facts.
+        failure: Box<AgentProviderEvent>,
+    },
     /// Local checked context/request refusal, independent of display text.
     /// Only one ordinary failure or its canonical recovery wrapper is allowed;
     /// the actor still checks the exact original claim before applying it.

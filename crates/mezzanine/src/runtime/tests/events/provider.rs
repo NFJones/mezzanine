@@ -2716,7 +2716,8 @@ fn runtime_provider_failure_persists_and_finishes_turn() {
     );
     let entries = transcript_store.inspect(&conversation_id).unwrap();
     assert!(entries.iter().any(|entry| {
-        entry.role == mez_agent::transcript::TranscriptRole::Assistant
+        entry.role == mez_agent::transcript::TranscriptRole::System
+            && entry.content.starts_with("Failed execution diagnostic:\n")
             && entry.content.contains("provider_error")
     }));
     let audit = fs::read_to_string(&audit_path).unwrap();
@@ -2824,7 +2825,8 @@ fn runtime_provider_parse_failure_persists_raw_provider_text() {
     assert_eq!(error.kind(), crate::error::MezErrorKind::InvalidArgs);
     let entries = transcript_store.inspect(&conversation_id).unwrap();
     assert!(entries.iter().any(|entry| {
-        entry.role == mez_agent::transcript::TranscriptRole::Assistant
+        entry.role == mez_agent::transcript::TranscriptRole::System
+            && entry.content.starts_with("Failed execution diagnostic:\n")
             && entry
                 .content
                 .contains("{\"protocol\":\"maap/1\",\"actions\":[]}")

@@ -61,7 +61,7 @@ pub(crate) fn decide_provider_failure_recovery(
         // consumer of this typed outcome, not a message-based repair decision.
         return Decision::Terminal;
     }
-    if error.is_agent_request_assembly_failure() {
+    if error.is_agent_request_assembly_failure() || error.provider_summary_stopped() {
         return Decision::Terminal;
     }
     if error.recovery_facts().is_some_and(|facts| {

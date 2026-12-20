@@ -1492,8 +1492,8 @@ impl RuntimeSessionService {
         )
     }
 
-    /// Carries runtime-owned provider failures that may not admit fresh work.
-    pub(super) fn emit_subagent_task_result_for_provider_failure(
+    /// Carries runtime-owned failure dispositions that may not admit fresh work.
+    pub(super) fn emit_subagent_task_result_for_failure(
         &mut self,
         turn: &AgentTurnRecord,
         execution: &AgentTurnExecution,

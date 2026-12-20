@@ -67,6 +67,7 @@ pub struct AgentTurnRunner<'a, P> {
 #[cfg(test)]
 struct SyncProductAgentTurnEnvironment<'runner, 'config, P> {
     runner: &'runner AgentTurnRunner<'config, P>,
+    summary_stopped: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(test)]
@@ -190,6 +191,7 @@ impl<P: ModelProvider> AgentTurnEnvironment for SyncProductAgentTurnEnvironment<
             previous_request,
             error,
             latest_response_usage,
+            &self.summary_stopped,
         )
     }
 
@@ -208,6 +210,7 @@ impl<P: ModelProvider> AgentTurnEnvironment for SyncProductAgentTurnEnvironment<
             FailureSummaryInput {
                 failed_response,
                 error,
+                stopped: &self.summary_stopped,
                 scope: FailureSummaryScope {
                     stage,
                     available_mcp_servers: &self.runner.available_mcp_servers,
@@ -279,8 +282,11 @@ impl<'a, P: ModelProvider> AgentTurnRunner<'a, P> {
         interaction_kind: Option<mez_agent::ModelInteractionKind>,
         limits: AgentTurnLimits,
     ) -> Result<AgentTurnExecution> {
-        let environment = SyncProductAgentTurnEnvironment { runner: self };
-        run_ready_turn(mez_agent::run_agent_turn_async_with_limits(
+        let environment = SyncProductAgentTurnEnvironment {
+            runner: self,
+            summary_stopped: Default::default(),
+        };
+        let result = run_ready_turn(mez_agent::run_agent_turn_async_with_limits(
             &environment,
             ledger,
             turn,
@@ -288,7 +294,8 @@ impl<'a, P: ModelProvider> AgentTurnRunner<'a, P> {
             allowed_actions,
             interaction_kind,
             limits,
-        ))
+        ));
+        retain_summary_stop(result, &environment.summary_stopped)
     }
 
     /// Executes the `run_turn_with_shell_executor` operation for the owning subsystem.
@@ -413,12 +420,34 @@ impl<'a, P: ModelProvider> AgentTurnRunner<'a, P> {
     }
 }
 
+/// Stopping the summary inhibits further work without changing the original
+/// result type, recovery facts, or accounting path.
+fn retain_summary_stop(
+    result: Result<AgentTurnExecution>,
+    stopped: &std::sync::atomic::AtomicBool,
+) -> Result<AgentTurnExecution> {
+    if !stopped.load(std::sync::atomic::Ordering::Relaxed) {
+        return result;
+    }
+    match result {
+        Ok(mut execution) => {
+            execution
+                .request
+                .messages
+                .inhibit_new_work_after_provider_failure();
+            Ok(execution)
+        }
+        Err(error) => Err(error.with_provider_summary_stop()),
+    }
+}
+
 /// Product effects supplied to the canonical lower production turn loop.
 struct ProductAgentTurnEnvironment<'runner, 'config, P> {
     runner: &'runner AgentTurnRunner<'config, P>,
     previous_request: Option<&'runner ModelRequest>,
     progress: Option<tokio::sync::mpsc::Sender<mez_agent::StreamingSayEvent>>,
     provider_interaction_index: std::sync::atomic::AtomicUsize,
+    summary_stopped: std::sync::atomic::AtomicBool,
 }
 
 impl<P: AsyncModelProvider> AgentTurnEnvironment for ProductAgentTurnEnvironment<'_, '_, P> {
@@ -581,6 +610,7 @@ impl<P: AsyncModelProvider> AgentTurnEnvironment for ProductAgentTurnEnvironment
             previous_request,
             error,
             latest_response_usage,
+            &self.summary_stopped,
         )
         .await
     }
@@ -600,6 +630,7 @@ impl<P: AsyncModelProvider> AgentTurnEnvironment for ProductAgentTurnEnvironment
             FailureSummaryInput {
                 failed_response,
                 error,
+                stopped: &self.summary_stopped,
                 scope: FailureSummaryScope {
                     stage,
                     available_mcp_servers: &self.runner.available_mcp_servers,
@@ -673,6 +704,7 @@ impl<'a, P: AsyncModelProvider> AgentTurnRunner<'a, P> {
             previous_request,
             progress,
             provider_interaction_index: std::sync::atomic::AtomicUsize::new(0),
+            summary_stopped: Default::default(),
         };
         self.run_turn_with_deadline(
             ledger,
@@ -709,6 +741,7 @@ impl<'a, P: AsyncModelProvider> AgentTurnRunner<'a, P> {
             previous_request,
             progress,
             provider_interaction_index: std::sync::atomic::AtomicUsize::new(0),
+            summary_stopped: Default::default(),
         };
         self.run_turn_with_deadline(
             ledger,
@@ -773,7 +806,7 @@ impl<'a, P: AsyncModelProvider> AgentTurnRunner<'a, P> {
                 .map_err(|_| ()),
         };
         match result {
-            Ok(result) => result,
+            Ok(result) => retain_summary_stop(result, &environment.summary_stopped),
             Err(_) => {
                 ledger.finish_turn(&turn_id, mez_agent::AgentTurnState::Failed)?;
                 Err(MezError::invalid_state(format!(

@@ -155,6 +155,26 @@ impl<'a> RuntimeTranscriptProjection<'a> {
         // so exclude them rather than backdating or coalescing user events.
         execution_entries.retain(|entry| entry.role != TranscriptRole::User);
         self.account_recovery_diagnostic(&mut execution_entries, turn, execution)?;
+        // In a replay-owned archive, this failure has no accepted response
+        // or effects to qualify its display text as an assistant source.
+        // Keep the diagnostic bytes, but do not offer them as model history.
+        if self
+            .context
+            .is_some_and(mez_agent::AgentContext::has_replay_owner)
+            && execution.terminal_state == mez_agent::AgentTurnState::Failed
+            && execution.response.action_batch.is_none()
+            && execution.action_results.is_empty()
+            && execution.response.provider_transcript_events.is_empty()
+        {
+            let display = execution_entries
+                .iter_mut()
+                .find(|entry| entry.role == TranscriptRole::Assistant)
+                .ok_or_else(|| MezError::invalid_state("failed execution display row is absent"))?;
+            display.role = TranscriptRole::System;
+            display
+                .content
+                .insert_str(0, "Failed execution diagnostic:\n");
+        }
         self.insert_initial_user_transcript_event(
             &mut execution_entries,
             conversation_id,

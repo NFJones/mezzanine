@@ -466,7 +466,7 @@ use deepseek::DeepSeekChatCompletionsDialect;
 use errors::provider_maap_parse_error;
 pub(crate) use errors::{
     bounded_provider_event_kind, provider_error_retry_class, provider_error_retry_class_from_parts,
-    provider_event_error_from_parts, provider_event_error_kind,
+    provider_event_error_from_parts, provider_event_error_kind, provider_failure_inhibits_new_work,
 };
 use mez_agent::OpenAiResponsesStreamDecoder;
 use mez_agent::openai_responses_endpoint_for_base_url;

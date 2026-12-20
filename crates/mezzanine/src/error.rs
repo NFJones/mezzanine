@@ -846,6 +846,7 @@ enum VerifiedTranscriptMismatch {
 const MESSAGE_CAPACITY: u8 = 1 << 0;
 const LOCAL_TRANSCRIPT_PRECOMMIT_RETRYABLE: u8 = 1 << 1;
 const AGENT_REQUEST_ASSEMBLY_FAILURE: u8 = 1 << 2;
+const PROVIDER_SUMMARY_STOP: u8 = 1 << 3;
 
 /// Carries Mez Error state for this subsystem.
 ///
@@ -1062,6 +1063,17 @@ impl MezError {
     pub(crate) fn with_agent_request_assembly_failure(mut self) -> Self {
         self.flags |= AGENT_REQUEST_ASSEMBLY_FAILURE;
         self
+    }
+
+    /// Preserve the summary's admission stop without replacing the original error.
+    pub(crate) fn with_provider_summary_stop(mut self) -> Self {
+        self.flags |= PROVIDER_SUMMARY_STOP;
+        self
+    }
+
+    /// Reports an invocation-owned stop observed during failure summarization.
+    pub(crate) fn provider_summary_stopped(&self) -> bool {
+        self.flags & PROVIDER_SUMMARY_STOP != 0
     }
 
     /// Records typed local provenance; never infer it from error text.

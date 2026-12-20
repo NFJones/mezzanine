@@ -252,6 +252,19 @@ async fn hold_waiting_append(
         actor.handle_request(AsyncRuntimeRequest::CompleteBookkeepingCandidate { work, history }),
     )
     .await;
+    hold_checked_loop_append(actor, &conversation).await
+}
+
+/// Drives receipt admission for a loop whose bookkeeping worker has returned.
+pub(super) async fn hold_checked_loop_append(
+    actor: &mut AsyncRuntimeSessionActor,
+    conversation: &str,
+) -> (
+    crate::storage::transcript::AgentTranscriptStore,
+    std::path::PathBuf,
+    crate::storage::transcript::TranscriptAppendBatch,
+    u64,
+) {
     assert!(
         actor
             .service
@@ -264,7 +277,7 @@ async fn hold_waiting_append(
             .take_pending_agent_history_preparations()
             .is_empty()
     );
-    super::replay_epoch_publication::settle_receipt_prerequisite_writes(actor, &conversation).await;
+    super::replay_epoch_publication::settle_receipt_prerequisite_writes(actor, conversation).await;
     let completion = super::completion_source_handoff::next_completion(actor).await;
     assert!(
         matches!(&completion, AsyncRuntimeRequest::CompleteTranscriptReceipts { results, .. }

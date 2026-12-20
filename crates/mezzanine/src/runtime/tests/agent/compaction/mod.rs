@@ -590,10 +590,11 @@ fn persisted_compaction_failure(
     rows.iter()
         .find(|row| {
             row.turn_id == turn
-                && row.role == mez_agent::transcript::TranscriptRole::Assistant
+                && row.role == mez_agent::transcript::TranscriptRole::System
+                && row.content.starts_with("Failed execution diagnostic:\n")
                 && row.content.contains("Auxiliary compaction:")
         })
-        .expect("terminal assistant record must retain auxiliary provenance")
+        .expect("terminal diagnostic must retain auxiliary provenance")
         .content
         .clone()
 }

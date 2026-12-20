@@ -23,6 +23,48 @@ pub(crate) fn provider_error_retry_class(error: &MezError) -> ProviderErrorRetry
     )
 }
 
+/// Identifies provider failures that must not lead to a fresh work iteration.
+/// A legacy safety warning may stop work but cannot authorize a checkpoint.
+pub(crate) fn provider_failure_inhibits_new_work(error: &MezError) -> bool {
+    use crate::error::MezErrorKind;
+    use mez_agent::provider_error::{ProviderSafetyStop, provider_error_has_legacy_safety_warning};
+
+    let payload = error.provider_failure_json();
+    error.provider_summary_stopped()
+        || matches!(
+            error.kind(),
+            MezErrorKind::Forbidden | MezErrorKind::BudgetSuspended
+        )
+        || ProviderSafetyStop::from_failure_json(payload).is_some()
+        || provider_error_has_legacy_safety_warning(error.message())
+        || payload
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .is_some_and(|failure| {
+                matches!(failure["status_code"].as_u64(), Some(401 | 403))
+                    || [
+                        "/error",
+                        "/body/error",
+                        "/response/error",
+                        "/body/response/error",
+                    ]
+                    .into_iter()
+                    .filter_map(|path| failure.pointer(path))
+                    .any(|error| {
+                        ["type", "code"].into_iter().any(|field| {
+                            matches!(
+                                error[field].as_str(),
+                                Some(
+                                    "authentication_error"
+                                        | "invalid_api_key"
+                                        | "permission_error"
+                                        | "permission_denied"
+                                )
+                            )
+                        })
+                    })
+            })
+}
+
 /// Classifies provider failure fields after an error crosses an async boundary.
 ///
 /// Provider worker events carry the stable error kind, message, and sanitized

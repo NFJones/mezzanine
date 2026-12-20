@@ -227,6 +227,161 @@ fn runtime_agent_loop_safety_checkpoint_does_not_continue() {
     service.terminate_all_pane_processes().unwrap();
 }
 
+/// A local notice or response-only explanation cannot reopen stopped work.
+#[test]
+fn runtime_agent_loop_provider_stop_does_not_start_successor() {
+    use std::cell::Cell;
+
+    struct StoppedProvider {
+        calls: Cell<usize>,
+        original: MezError,
+        summary: Option<Result<mez_agent::ModelResponse>>,
+    }
+
+    impl ModelProvider for StoppedProvider {
+        fn provider_id(&self) -> &str {
+            "runtime-batch"
+        }
+
+        fn send_request(
+            &self,
+            request: &mez_agent::ModelRequest,
+        ) -> Result<mez_agent::ModelResponse> {
+            let call = self.calls.get();
+            self.calls.set(call + 1);
+            match call {
+                0 => Err(self.original.clone()),
+                1 => {
+                    assert_eq!(
+                        request.interaction_kind,
+                        mez_agent::ModelInteractionKind::FailureSummary
+                    );
+                    self.summary
+                        .clone()
+                        .expect("no checkpoint or summary for an untyped safety warning")
+                }
+                _ => panic!("terminal failure must not retry"),
+            }
+        }
+    }
+
+    let legacy = MezError::invalid_state(
+        "OpenAI Responses API returned status 503: This content was flagged for possible cybersecurity risk.",
+    ).with_provider_failure_json(r#"{"status_code":503}"#);
+    let auth = MezError::invalid_state("fixture credential rejected").with_provider_failure_json(
+        r#"{"error":{"type":"authentication_error","code":"invalid_api_key"}}"#,
+    );
+    let forbidden = MezError::forbidden("fixture access denied");
+    let http_denial = MezError::invalid_state("fixture HTTP access denied")
+        .with_provider_failure_json(r#"{"status_code":403}"#);
+    let summary_safety_stop = MezError::invalid_state("fixture summary stopped")
+        .with_provider_failure_json(r#"{"type":"provider_safety_stop","reason":"content_filter"}"#);
+    let ordinary = MezError::invalid_state("fixture original request failed");
+    let spent = mez_agent::ModelTokenUsage {
+        input_tokens: 7,
+        output_tokens: 2,
+        ..Default::default()
+    };
+    for (original, summary, fallback_usage, expect_raw_summary_stop) in [
+        (legacy, None, None, false),
+        (
+            http_denial,
+            Some(Ok(runtime_say_response("turn-1", "[loop goal: met]", true))),
+            None,
+            false,
+        ),
+        (
+            forbidden,
+            Some(Err(MezError::invalid_state("fixture summary unavailable")
+                .with_provider_incurred_usage(spent))),
+            Some(spent),
+            false,
+        ),
+        (
+            auth.clone(),
+            Some(Err(MezError::invalid_state("fixture summary unavailable"))),
+            None,
+            false,
+        ),
+        (ordinary.clone(), Some(Err(summary_safety_stop)), None, true),
+        (
+            ordinary,
+            Some(Err(auth.with_provider_incurred_usage(spent))),
+            Some(spent),
+            false,
+        ),
+    ] {
+        let mut service = test_runtime_service();
+        let _primary = service
+            .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
+            .unwrap();
+        service.start_initial_pane_process(None).unwrap();
+        service
+            .agent_shell_store_mut()
+            .enter_or_resume("%1")
+            .unwrap();
+        mark_test_pane_ready(&mut service, "%1");
+        service
+            .execute_agent_shell_loop_command(
+                "%1",
+                "/loop --limit 3 --goal 'checks pass' run checks",
+            )
+            .unwrap();
+        let expected_calls = 1 + usize::from(summary.is_some());
+        let provider = StoppedProvider {
+            calls: Cell::new(0),
+            original,
+            summary,
+        };
+        let result = service.execute_agent_turn_with_provider(
+            "turn-1",
+            &provider,
+            runtime_model_profile("runtime-batch", "test"),
+        );
+        if expected_calls == 1
+            || fallback_usage.is_some()
+            || provider.summary.as_ref().is_some_and(Result::is_ok)
+        {
+            let execution = result.unwrap();
+            assert_eq!(execution.terminal_state, AgentTurnState::Failed);
+            assert_eq!(execution.request.messages.provider_safety_stop(), None);
+            assert!(
+                execution
+                    .request
+                    .messages
+                    .provider_failure_inhibits_new_work()
+            );
+            if let Some(usage) = fallback_usage {
+                assert_eq!(execution.response.usage, usage);
+                assert!(
+                    execution
+                        .response
+                        .raw_text
+                        .contains(provider.original.message())
+                );
+                assert!(execution.action_results.is_empty());
+            }
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.message(), provider.original.message());
+            assert_eq!(
+                error.provider_failure_json(),
+                provider.original.provider_failure_json()
+            );
+            assert_eq!(error.provider_summary_stopped(), expect_raw_summary_stop);
+        }
+        assert_eq!(provider.calls.get(), expected_calls);
+        assert_eq!(
+            service.agent_turn_ledger().turn("turn-1").unwrap().state,
+            AgentTurnState::Failed
+        );
+        assert!(!service.agent_loop_is_active("%1"));
+        assert!(service.agent_turn_ledger().turn("turn-2").is_none());
+        assert!(service.pending_agent_provider_tasks().is_empty());
+        service.terminate_all_pane_processes().unwrap();
+    }
+}
+
 /// Verifies a goal-mode `/loop` keeps its current iteration parked when MAAP
 /// `wait` is awaiting peer mail instead of settling into a fresh iteration.
 #[test]
@@ -396,6 +551,55 @@ fn runtime_agent_loop_provider_failure_then_goal_met_in_each_mode() {
         );
         service.terminate_all_pane_processes().unwrap();
     }
+}
+
+/// A blocking hook settles the loop without offering the denied work again.
+#[test]
+fn runtime_agent_loop_hook_block_does_not_start_successor() {
+    use crate::integrations::hooks::{HookEvent, HookFailureKind};
+
+    let mut service = test_runtime_service();
+    let _primary = service
+        .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
+        .unwrap();
+    service.start_initial_pane_process(None).unwrap();
+    let parent = service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap()
+        .session_id
+        .clone();
+    mark_test_pane_ready(&mut service, "%1");
+    service
+        .execute_agent_shell_loop_command("%1", "/loop --new --limit 3 run checks")
+        .unwrap();
+    let turn = service.agent_turn_ledger().turn("turn-1").unwrap().clone();
+    let profile = service.agent_turn_model_profile("turn-1").unwrap().clone();
+    service
+        .fail_agent_turn_for_hook_block(
+            &turn,
+            &profile,
+            &crate::runtime::RuntimeHookPipelineBlock {
+                hook_id: "fixture-deny".to_string(),
+                event: HookEvent::AgentTurnStart,
+                failure_kind: HookFailureKind::PolicyDenied,
+                message: "fixture denied turn start".to_string(),
+            },
+        )
+        .unwrap();
+
+    assert_eq!(
+        service.agent_turn_ledger().turn("turn-1").unwrap().state,
+        AgentTurnState::Failed,
+    );
+    assert!(!service.agent_loop_is_active("%1"));
+    assert!(service.agent_loop_turn("turn-1").is_none());
+    assert!(service.agent_turn_ledger().turn("turn-2").is_none());
+    assert_eq!(
+        service.agent_shell_store().get("%1").unwrap().session_id,
+        parent
+    );
+    service.terminate_all_pane_processes().unwrap();
 }
 
 /// Verifies stopping a `/loop`-owned turn clears the pane loop controller

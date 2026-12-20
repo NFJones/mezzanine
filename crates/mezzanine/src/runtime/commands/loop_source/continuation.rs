@@ -23,10 +23,18 @@ impl RuntimeSessionService {
             })
             .cloned()
             .ok_or_else(|| MezError::conflict("loop continuation owner changed"))?;
+        // Terminal settlement has already selected this exact successor. A
+        // failed predecessor must release its slot and clear the same history
+        // fences as a successful predecessor before any new work is started.
         if !self
             .agent_turn_ledger()
             .turn(predecessor)
-            .is_some_and(|turn| turn.state == AgentTurnState::Completed)
+            .is_some_and(|turn| {
+                matches!(
+                    turn.state,
+                    AgentTurnState::Completed | AgentTurnState::Failed
+                )
+            })
             || !self.agent_loop_turn(predecessor).is_some_and(|turn| {
                 turn.loop_id == state.loop_id
                     && turn.iteration.checked_add(1) == Some(state.iteration)
@@ -37,7 +45,7 @@ impl RuntimeSessionService {
                 .is_none_or(|session| session.running_turn_id.is_some())
         {
             return Err(MezError::conflict(
-                "loop predecessor has not released its completed turn",
+                "loop predecessor has not released its settled turn",
             ));
         }
         let waiting = match waiting {

@@ -46,6 +46,7 @@ pub struct ModelMessages {
     provider_request_epoch: Option<ProviderRequestEpoch>,
     recovery_facts: Option<crate::recovery_attribution::RecoveryFacts>,
     provider_safety_stop: Option<crate::provider_error::ProviderSafetyStop>,
+    provider_failure_inhibits_new_work: bool,
 }
 
 /// One typed cache-affecting component that begins a new model-context epoch.
@@ -201,6 +202,7 @@ impl ModelMessages {
         self.provider_request_epoch = None;
         self.recovery_facts = None;
         self.provider_safety_stop = None;
+        self.provider_failure_inhibits_new_work = false;
         std::sync::Arc::make_mut(&mut self.items).push(std::sync::Arc::new(message));
     }
 
@@ -209,6 +211,7 @@ impl ModelMessages {
         self.provider_request_epoch = None;
         self.recovery_facts = None;
         self.provider_safety_stop = None;
+        self.provider_failure_inhibits_new_work = false;
         std::sync::Arc::make_mut(&mut self.items).insert(index, std::sync::Arc::new(message));
     }
 
@@ -217,6 +220,7 @@ impl ModelMessages {
         self.provider_request_epoch = None;
         self.recovery_facts = None;
         self.provider_safety_stop = None;
+        self.provider_failure_inhibits_new_work = false;
         std::sync::Arc::make_mut(&mut self.items).retain(|message| predicate(message.as_ref()));
     }
 
@@ -228,6 +232,17 @@ impl ModelMessages {
     /// Returns the terminal category for diagnostics only; never grants a retry.
     pub fn provider_safety_stop(&self) -> Option<crate::provider_error::ProviderSafetyStop> {
         self.provider_safety_stop
+    }
+
+    /// Records an admission stop on a terminal result, outside model-visible text.
+    /// This does not qualify a legacy warning for a safety checkpoint request.
+    pub fn inhibit_new_work_after_provider_failure(&mut self) {
+        self.provider_failure_inhibits_new_work = true;
+    }
+
+    /// Returns the original provider failure's no-new-work disposition.
+    pub fn provider_failure_inhibits_new_work(&self) -> bool {
+        self.provider_failure_inhibits_new_work
     }
 
     /// Returns sealed canonical recovery observations for this result request.
@@ -272,6 +287,7 @@ impl From<Vec<ModelMessage>> for ModelMessages {
             provider_request_epoch: None,
             recovery_facts: None,
             provider_safety_stop: None,
+            provider_failure_inhibits_new_work: false,
         }
     }
 }
