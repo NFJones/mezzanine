@@ -7,28 +7,12 @@ use crate::integrations::copilot_topology;
 use crate::integrations::harness_pairing::{self, PairedSelection, PairingRoute};
 use crate::runtime::{RuntimeEnv, current_effective_uid, default_socket_directory};
 use mez_mux::process::{
-    ProcessParentIdentity, process_environment_for_pid, process_executable_identity_for_pid,
-    process_parent_identity_for_pid,
+    ProcessParentIdentity, process_environment_for_pid, process_parent_identity_for_pid,
 };
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::time::Duration;
-
-/// Positive topology selection currently uses Linux procfs. Inaccessible or
-/// non-user-owned process records are not eligible for the pairing path.
-#[cfg(target_os = "linux")]
-fn same_user_process(pid: u32) -> bool {
-    use std::os::unix::fs::MetadataExt;
-
-    std::fs::metadata(format!("/proc/{pid}"))
-        .is_ok_and(|metadata| metadata.uid() == current_effective_uid())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn same_user_process(_pid: u32) -> bool {
-    false
-}
 
 /// This helper is spawned directly by the extension, which is itself a daemon
 /// child. PIDs are derived from the live tree, never supplied by the caller.
@@ -46,27 +30,14 @@ fn observe_extension() -> Result<Option<ExtensionAncestry>> {
         process_parent_identity_for_pid(helper.parent_process_id).ok_or_else(unavailable)?;
     let daemon =
         process_parent_identity_for_pid(writer.parent_process_id).ok_or_else(unavailable)?;
-    let managed =
-        copilot_topology::observed_managed_server(daemon.process_id).ok_or_else(unavailable)?;
-    if process_parent_identity_for_pid(daemon.process_id) != Some(daemon)
+    let managed = copilot_topology::verify_managed_server(&daemon).ok_or_else(unavailable)?;
+    if (managed && !copilot_topology::same_user_process(writer.process_id))
         || process_parent_identity_for_pid(writer.process_id) != Some(writer)
         || process_parent_identity_for_pid(helper.process_id) != Some(helper)
     {
         return Err(unavailable());
     }
-    if !managed {
-        return Ok(None);
-    }
-    let executable =
-        process_executable_identity_for_pid(daemon.process_id).map_err(|_| unavailable())?;
-    if !same_user_process(writer.process_id)
-        || !same_user_process(daemon.process_id)
-        || executable.start_token != daemon.start_token
-        || executable.executable_path.file_name() != Some(std::ffi::OsStr::new("copilot"))
-    {
-        return Err(unavailable());
-    }
-    Ok(Some(ExtensionAncestry {
+    Ok(managed.then_some(ExtensionAncestry {
         helper,
         writer,
         daemon,
