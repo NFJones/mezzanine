@@ -9,6 +9,7 @@
 use super::{Args, MezError, Result, SocketSelection, Write};
 use std::time::{Duration, Instant};
 
+mod managed;
 mod pairing;
 
 /// Literal supported classic event names, not SDK or permissionRequest aliases.
@@ -36,8 +37,11 @@ pub(crate) fn run_internal_process(arguments: &[std::ffi::OsString]) -> Option<u
     if arguments.len() == 2 && arguments[1] == "copilot-pairing-route" {
         return Some(u8::from(pairing::print_extension_route().is_err()));
     }
+    if arguments.len() == 2 && arguments[1] == "copilot-pairing-worker" {
+        return Some(managed::run_worker());
+    }
     if arguments.len() != 3
-        || arguments[1] != "copilot-hook"
+        || (arguments[1] != "copilot-hook" && arguments[1] != "copilot-route-hook")
         || !arguments[2]
             .to_str()
             .is_some_and(|event| EVENTS.contains(&event))
@@ -46,6 +50,19 @@ pub(crate) fn run_internal_process(arguments: &[std::ffi::OsString]) -> Option<u
     }
     let event = arguments[2].to_str()?;
     let mut stdout = std::io::stdout();
+    if arguments[1] == "copilot-route-hook" {
+        match pairing::observe_classic_daemon() {
+            Ok(Some(daemon)) => {
+                managed::observe(event, &daemon);
+                return Some(u8::from(writeln!(stdout, "{{}}").is_err()));
+            }
+            Ok(None) => {} // Only a stable non-match can use ordinary routing.
+            Err(_) => {
+                let _ = read_input_from(&std::io::stdin());
+                return Some(u8::from(writeln!(stdout, "{{}}").is_err()));
+            }
+        }
+    }
     let discovery = std::env::var_os("MEZ");
     if let Ok(Some(socket)) = super::env::socket_selection_from_mez(discovery.as_ref())
         && let Ok(runtime) = tokio::runtime::Builder::new_current_thread()

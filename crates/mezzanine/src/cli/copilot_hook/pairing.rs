@@ -4,7 +4,7 @@
 use super::{MezError, Result, Write};
 use crate::config::ConfigPaths;
 use crate::integrations::copilot_topology;
-use crate::integrations::harness_pairing::{self, PairedSelection, PairingRoute};
+use crate::integrations::harness_pairing::{self, PairedSelection, PairingRoute, PairingState};
 use crate::runtime::{RuntimeEnv, current_effective_uid, default_socket_directory};
 use mez_mux::process::{
     ProcessParentIdentity, process_environment_for_pid, process_parent_identity_for_pid,
@@ -44,7 +44,21 @@ fn observe_extension() -> Result<Option<ExtensionAncestry>> {
     }))
 }
 
-fn route_context(daemon: &ProcessParentIdentity) -> Result<PairingRoute> {
+/// Classic hooks and their fixed relinker are direct children of the managed
+/// daemon. A stable non-match is distinct from an unavailable observation.
+pub(super) fn observe_classic_daemon() -> Result<Option<ProcessParentIdentity>> {
+    let unavailable = || MezError::forbidden("Copilot hook ancestry unavailable");
+    let helper = process_parent_identity_for_pid(std::process::id()).ok_or_else(unavailable)?;
+    let daemon =
+        process_parent_identity_for_pid(helper.parent_process_id).ok_or_else(unavailable)?;
+    let managed = copilot_topology::verify_managed_server(&daemon).ok_or_else(unavailable)?;
+    if process_parent_identity_for_pid(helper.process_id) != Some(helper) {
+        return Err(unavailable());
+    }
+    Ok(managed.then_some(daemon))
+}
+
+pub(super) fn route_context(daemon: &ProcessParentIdentity) -> Result<PairingRoute> {
     let inherited = std::env::var_os(harness_pairing::ENV_VAR)
         .map(|association| {
             let text = association
@@ -155,48 +169,65 @@ async fn select_extension_route(
     let Some(_delivery) = harness_pairing::try_delivery_lock(&route.root, uid, daemon)? else {
         return Ok(ExtensionRouteReply::Waiting);
     };
+    let Some(state) = select_locked_route(route, daemon, Duration::from_secs(3), || {
+        Ok(observe_extension()?.as_ref() == Some(ancestry))
+    })
+    .await?
+    else {
+        return Ok(ExtensionRouteReply::Waiting);
+    };
+    let socket = state
+        .current_socket
+        .ok_or_else(|| MezError::invalid_state("published Copilot route has no socket"))?;
+    Ok(ExtensionRouteReply::Paired(PairedExtensionRoute {
+        generation: state.generation,
+        socket,
+        status: "paired",
+    }))
+}
+
+/// The caller owns the daemon delivery lock. Revalidate its native chain at
+/// publication, and release the route lock before the caller sends any frame.
+pub(super) async fn select_locked_route(
+    route: &PairingRoute,
+    daemon: &ProcessParentIdentity,
+    budget: Duration,
+    revalidate: impl FnOnce() -> Result<bool>,
+) -> Result<Option<PairingState>> {
+    let uid = current_effective_uid();
     let state_path =
         harness_pairing::state_file_path(&route.root, uid, daemon.process_id, daemon.start_token);
     let previous = harness_pairing::read_state(&state_path)?;
     let Ok(selection) = tokio::time::timeout(
-        Duration::from_secs(3),
+        budget,
         harness_pairing::resolve_pairing_route(route, daemon, previous.as_ref()),
     )
     .await
     else {
         // An incomplete probe is not evidence that the current server died.
-        return Ok(ExtensionRouteReply::Waiting);
+        return Ok(None);
     };
     let Some(_publication) = harness_pairing::try_route_lock(&route.root, uid, daemon)? else {
-        return Ok(ExtensionRouteReply::Waiting);
+        return Ok(None);
     };
-    if observe_extension()?.as_ref() != Some(ancestry) {
+    if !revalidate()? {
         return Err(MezError::forbidden(
             "Copilot ancestry changed during pairing",
         ));
     }
     match selection {
-        PairedSelection::Target { socket, reply } => {
-            let state = harness_pairing::persist_pairing_selection(
-                route,
-                daemon,
-                &state_path,
-                previous,
-                &reply,
-                &socket,
-            )?;
-            let socket = state
-                .current_socket
-                .ok_or_else(|| MezError::invalid_state("published Copilot route has no socket"))?;
-            Ok(ExtensionRouteReply::Paired(PairedExtensionRoute {
-                generation: state.generation,
-                socket,
-                status: "paired",
-            }))
-        }
+        PairedSelection::Target { socket, reply } => harness_pairing::persist_pairing_selection(
+            route,
+            daemon,
+            &state_path,
+            previous,
+            &reply,
+            &socket,
+        )
+        .map(Some),
         PairedSelection::NoServer | PairedSelection::Transient => {
             harness_pairing::persist_pairing_waiting(route, daemon, &state_path, previous);
-            Ok(ExtensionRouteReply::Waiting)
+            Ok(None)
         }
         PairedSelection::Rejected => Err(MezError::forbidden("Copilot pairing unavailable")),
     }

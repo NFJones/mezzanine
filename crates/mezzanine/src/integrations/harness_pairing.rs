@@ -591,7 +591,35 @@ pub(crate) fn try_cursor_relink_lock(
     uid: u32,
     daemon: &ProcessParentIdentity,
 ) -> Result<Option<fs::File>> {
-    let directory = root.join("harness-pairing").join("cursor-relink");
+    try_relink_lock(root, uid, daemon, "cursor-relink")
+}
+
+/// Copilot uses the same singleton discipline without changing Cursor's lock path.
+pub(crate) fn try_copilot_relink_lock(
+    root: &Path,
+    uid: u32,
+    daemon: &ProcessParentIdentity,
+) -> Result<Option<fs::File>> {
+    try_relink_lock(root, uid, daemon, "copilot-relink")
+}
+
+/// Serializes Copilot enqueue-and-launch with the worker's final empty check
+/// and marker release. This lock does not span route probes or delivery.
+pub(crate) fn try_copilot_wake_lock(
+    root: &Path,
+    uid: u32,
+    daemon: &ProcessParentIdentity,
+) -> Result<Option<fs::File>> {
+    try_relink_lock(root, uid, daemon, "copilot-wake")
+}
+
+fn try_relink_lock(
+    root: &Path,
+    uid: u32,
+    daemon: &ProcessParentIdentity,
+    namespace: &str,
+) -> Result<Option<fs::File>> {
+    let directory = root.join("harness-pairing").join(namespace);
     let path = directory.join(format!(
         "{uid}-{}-{}.lock",
         daemon.process_id, daemon.start_token
@@ -1319,6 +1347,8 @@ pub(crate) fn groom_dead_pairing_records(root: &Path, uid: u32) {
         root.join("harness-pairing").join("delivery"),
         root.join("harness-pairing").join("routes"),
         root.join("harness-pairing").join("cursor-relink"),
+        root.join("harness-pairing").join("copilot-relink"),
+        root.join("harness-pairing").join("copilot-wake"),
     ] {
         let Ok(entries) = fs::read_dir(&directory) else {
             continue;

@@ -7,6 +7,7 @@ import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import test from "node:test";
@@ -112,10 +113,13 @@ test("native Copilot route stays sticky through a timeout and rehomes after loss
   () => qualifyStickyRoute(false));
 test("native Copilot route prefers the receipt's original server over a newer server", nativeOnly,
   () => qualifyStickyRoute(true));
+test("native Copilot relinker retains a classic callback until its exact durable ACK", nativeOnly,
+  () => qualifyStickyRoute(false, true));
 
-async function qualifyStickyRoute(withReceipt) {
+async function qualifyStickyRoute(withReceipt, hook = false) {
   const root = await mkdtemp("/tmp/mez-cpr-");
   const servers = [], connections = new Set(), requests = [];
+  const callbacks = [];
   let child, exited;
   try {
     const daemon = join(root, "copilot");
@@ -163,7 +167,18 @@ async function qualifyStickyRoute(withReceipt) {
           const length = Number(/^Content-Length: (\d+)/i.exec(frame.toString())?.[1]);
           if (!length || frame.length < end + 4 + length) return;
           peer.off("data", receive);
-          requests.push(JSON.parse(frame.subarray(end + 4, end + 4 + length)));
+          const request = JSON.parse(frame.subarray(end + 4, end + 4 + length));
+          if (hook && request.method === "agent/external/copilot-paired-hook") {
+            callbacks.push(request);
+            const { event_id, external_session_id, pairing_generation } = request.params;
+            const body = JSON.stringify({ jsonrpc: "2.0", id: request.id, result: {
+              protocol: "copilot-paired-hook/1", durable: true, event_id,
+              external_session_id, pairing_generation, server_instance: callbacks.length === 1 ? "wrong-server" : id,
+            } });
+            peer.end(`Content-Length: ${Buffer.byteLength(body)}\r\nContent-Type: application/vnd.mezzanine.control+json; version=1\r\n\r\n${body}`);
+            return;
+          }
+          requests.push(request);
           if (endpoint.stalled) return;
           const body = JSON.stringify({ jsonrpc: "2.0", id: "pairing-probe", result: {
             protocol: "mezzanine-harness-pairing/1", server_instance: id,
@@ -200,6 +215,40 @@ async function qualifyStickyRoute(withReceipt) {
       const { value } = await lines.next();
       assert(value, "native route helper did not return a reply");
       return decodeCopilotPairingRoute(`${value}\n`);
+    }
+    if (hook) {
+      child.stdin.write("h");
+      assert.equal((await lines.next()).value, "{}");
+      const spool = join(config, "harness-pairing", "spool");
+      const [entry] = await readdir(spool);
+      assert(entry);
+      const pending = () => readdir(join(spool, entry)).then(names => names.filter(name => name.endsWith(".json")));
+      assert.equal((await pending()).length, 1);
+      await addServer("initial", 10);
+      const deadline = performance.now() + 5000;
+      while ((await pending()).length && performance.now() < deadline) await delay(20);
+      assert.deepEqual(await pending(), []);
+      assert.equal(callbacks.length, 2);
+      assert.deepEqual(callbacks[0], callbacks[1]);
+      const { event_id, ...params } = callbacks[0].params;
+      assert.match(event_id, /^[a-f0-9]{32}$/);
+      assert.deepEqual(params, { timestamp: 42, event: "sessionStart", external_session_id: "fixture",
+        session_boundary: "startup", pairing_generation: 1, server_instance: "initial" });
+      // An idle worker must release its launch marker before a new enqueue.
+      const workers = join(config, "harness-pairing", "workers");
+      const idleDeadline = performance.now() + 3000;
+      while ((await readdir(workers)).length && performance.now() < idleDeadline) await delay(20);
+      assert.deepEqual(await readdir(workers), []);
+      child.stdin.write("h");
+      assert.equal((await lines.next()).value, "{}");
+      const restartDeadline = performance.now() + 3000;
+      while ((callbacks.length < 3 || (await pending()).length) && performance.now() < restartDeadline) await delay(20);
+      assert.equal(callbacks.length, 3);
+      assert.notEqual(callbacks[2].params.event_id, event_id);
+      assert.deepEqual(await pending(), []);
+      child.stdin.end();
+      assert.deepEqual(await exited, [0, null]);
+      return;
     }
     if (!original) {
       assert.deepEqual(await probe(), { status: "waiting" });
