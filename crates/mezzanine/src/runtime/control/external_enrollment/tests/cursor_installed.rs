@@ -223,6 +223,17 @@ async fn installed_cursor_paired_handoff(
         for index in 0..254 {
             std::fs::File::create(fences.join(format!("{index:064x}.json"))).unwrap();
         }
+        // Leave room for the first real prompt on the successor, but not a
+        // second generation. Stop for the admitted generation must still work.
+        let state = fences.join(format!("{source_id}.json"));
+        let mut saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+        saved["seen_generations"] = serde_json::json!(
+            (0..4095)
+                .map(|i| format!("retired-{i}"))
+                .collect::<Vec<_>>()
+        );
+        std::fs::write(state, saved.to_string()).unwrap();
     }
 
     // Lose the original endpoint without terminating the worker. The successor
@@ -261,6 +272,12 @@ async fn installed_cursor_paired_handoff(
                     }),
                 ),
                 (
+                    "beforeSubmitPrompt",
+                    serde_json::json!({
+                        "conversation_id": "worker-claim", "generation_id": "overflow-turn",
+                    }),
+                ),
+                (
                     "sessionStart",
                     serde_json::json!({
                         "session_id": "other-claim", "conversation_id": "other-claim",
@@ -287,7 +304,8 @@ async fn installed_cursor_paired_handoff(
                     }),
                 ),
             ] {
-                let overflow = payload["session_id"] == "overflow-claim";
+                let overflow = payload["session_id"] == "overflow-claim"
+                    || payload["generation_id"] == "overflow-turn";
                 if overflow && !project_scope {
                     continue;
                 }

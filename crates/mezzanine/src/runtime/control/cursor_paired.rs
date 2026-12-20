@@ -638,8 +638,9 @@ impl RuntimeSessionService {
                             "Cursor generation retired",
                         ));
                     } else if state.seen_generations.len() >= MAX_GENERATIONS {
-                        return Err(MezError::new(
-                            MezErrorKind::RateLimited,
+                        // This session cannot reclaim generation fences. Settle
+                        // this callback without blocking its Stop or End.
+                        return Err(MezError::conflict(
                             "Cursor generation fence capacity unavailable",
                         ));
                     } else {

@@ -2008,6 +2008,8 @@ No session label or metadata proves pane authority, project trust, or usage. A
 retired session label cannot be reused within the same daemon incarnation without
 distinct claim evidence. The daemon retains at most 256 session labels, including
 retired labels; reaching the limit does not evict a prior session's fence.
+A session retains at most 4,096 generation labels. Permanent refusals at either
+limit report a spool gap without blocking terminal callbacks for admitted work.
 Detached rows report `source_scope: "server"` and
 `usage_coverage: "unavailable-counter-schema"`. Use `paired_source_id` to
 correlate the same daemon session across a handoff; `agent_id` identifies its
