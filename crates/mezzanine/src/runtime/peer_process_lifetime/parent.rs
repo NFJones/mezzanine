@@ -117,6 +117,32 @@ impl UnixParentProcess {
             ))
         }
     }
+
+    /// Captures the next direct ancestor of this retained process. The same
+    /// birth, relationship, UID and lifetime checks apply at each hop; callers
+    /// must still recheck the original writer before using a two-hop chain.
+    #[allow(
+        dead_code,
+        reason = "managed Copilot receiver admission is not connected yet"
+    )]
+    pub(crate) fn capture_parent(&self) -> io::Result<UnixParentProcess> {
+        #[cfg(target_os = "linux")]
+        {
+            let start = std::time::Instant::now();
+            capture_native_parent(
+                self.uid,
+                || self.reobserve(),
+                || start.elapsed() >= PARENT_BUDGET,
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Unix parent lifetime lookup unsupported",
+            ))
+        }
+    }
 }
 
 impl UnixOriginProcess {
@@ -150,20 +176,7 @@ impl UnixOriginProcess {
         &self,
         expired: impl FnMut() -> bool,
     ) -> io::Result<UnixParentProcess> {
-        let (identity, lifetime) = capture_parent_with(
-            self.uid(),
-            || self.reobserve(),
-            |pid| mez_mux::process::process_parent_identity_for_pid(pid).ok_or_else(unavailable),
-            parent_uid,
-            open_parent,
-            require_live_origin,
-            expired,
-        )?;
-        Ok(UnixParentProcess {
-            uid: self.uid(),
-            identity,
-            lifetime,
-        })
+        capture_native_parent(self.uid(), || self.reobserve(), expired)
     }
 
     /// Executes every cold native check under this fixture's explicit finite
@@ -185,6 +198,28 @@ impl UnixOriginProcess {
             start.elapsed().saturating_add(additional_elapsed) >= allowance
         })
     }
+}
+
+#[cfg(target_os = "linux")]
+fn capture_native_parent(
+    uid: u32,
+    observe_child: impl FnMut() -> io::Result<ProcessParentIdentity>,
+    expired: impl FnMut() -> bool,
+) -> io::Result<UnixParentProcess> {
+    let (identity, lifetime) = capture_parent_with(
+        uid,
+        observe_child,
+        |pid| mez_mux::process::process_parent_identity_for_pid(pid).ok_or_else(unavailable),
+        parent_uid,
+        open_parent,
+        require_live_origin,
+        expired,
+    )?;
+    Ok(UnixParentProcess {
+        uid,
+        identity,
+        lifetime,
+    })
 }
 
 /// Reuses bounded complete Linux credential evidence and its existing fail-closed

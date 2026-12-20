@@ -111,6 +111,12 @@ async fn unix_parent_lifetime_real_death_orders_are_independent() {
         assert_eq!(parent.identity.process_id, child.0.id());
         assert_eq!(parent.uid(), helper.uid());
         assert!(parent.is_live());
+        // The middle process must select its real parent from native evidence.
+        // Keep both anchors to distinguish the loss of the edge from the loss
+        // of the ancestor itself.
+        let grandparent = parent.capture_parent().unwrap();
+        assert_eq!(grandparent.identity.process_id, std::process::id());
+        assert_eq!(grandparent.uid(), helper.uid());
         let flags = unsafe { libc::fcntl(parent.lifetime.as_raw_fd(), libc::F_GETFD) };
         assert_ne!(flags & libc::FD_CLOEXEC, 0);
         if !parent_first {
@@ -138,6 +144,8 @@ async fn unix_parent_lifetime_real_death_orders_are_independent() {
         }
         assert!(!parent.is_live());
         assert!(parent.reobserve().is_err());
+        assert!(parent.capture_parent().is_err());
+        assert_eq!(grandparent.reobserve().unwrap(), grandparent.identity);
         if parent_first {
             assert!(
                 helper.is_live(),
