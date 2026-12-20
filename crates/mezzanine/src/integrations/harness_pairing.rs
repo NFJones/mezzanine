@@ -827,7 +827,7 @@ async fn probe_server_body(
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let origin = if require_native_server {
             match crate::runtime::capture_unix_origin(stream.as_raw_fd(), expected_uid) {
-                Ok(origin) => Some(origin),
+                Ok(origin) => Some(std::sync::Arc::new(origin)),
                 Err(_) => return ProbeOutcome::Rejected,
             }
         } else if crate::runtime::authenticated_unix_peer_uid(stream.as_raw_fd(), expected_uid)
@@ -837,13 +837,26 @@ async fn probe_server_body(
         } else {
             None
         };
+        // Arm credentials before the request can elicit any response bytes.
+        if origin.is_some()
+            && crate::runtime::enable_unix_writer_credentials(stream.as_raw_fd()).is_err()
+        {
+            return ProbeOutcome::Rejected;
+        }
         if stream.write_all(&frame).await.is_err() {
             return ProbeOutcome::Transient;
         }
+        let mut qualified;
+        let reader: &mut (dyn tokio::io::AsyncRead + Unpin + Send) = if let Some(origin) = &origin {
+            qualified = crate::runtime::UnixOriginStream::new(&mut stream, Some(origin.clone()));
+            &mut qualified
+        } else {
+            &mut stream
+        };
         let mut bytes = Vec::new();
         let mut buffer = [0u8; 4096];
         loop {
-            let count = match stream.read(&mut buffer).await {
+            let count = match reader.read(&mut buffer).await {
                 Ok(0) => return ProbeOutcome::Transient,
                 Ok(count) => count,
                 Err(_) => return ProbeOutcome::Transient,
@@ -892,9 +905,12 @@ async fn probe_server_body(
             {
                 return ProbeOutcome::Rejected;
             }
-            // A claimed ID cannot turn a response from a different socket
-            // owner into evidence that the original server was replaced.
+            // Neither a different reply writer nor a mismatched instance can
+            // establish that the original paired server was replaced.
             if let Some(origin) = &origin {
+                if !origin.writer_confirmed() {
+                    return ProbeOutcome::Rejected;
+                }
                 let Ok(identity) = origin.reobserve() else {
                     return ProbeOutcome::Transient;
                 };
