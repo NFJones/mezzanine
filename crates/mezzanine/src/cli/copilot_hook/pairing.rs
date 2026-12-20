@@ -132,7 +132,7 @@ fn no_original_route(daemon: &ProcessParentIdentity) -> Result<PairingRoute> {
         tmpdir: read_path(b"TMPDIR")?,
         uid: current_effective_uid(),
     })?;
-    Ok(PairingRoute::no_original(
+    Ok(PairingRoute::copilot_no_original(
         paths.root().to_path_buf(),
         runtime.path,
         daemon,

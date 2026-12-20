@@ -931,8 +931,28 @@ impl PairingRoute {
         runtime_root: PathBuf,
         daemon: &ProcessParentIdentity,
     ) -> Self {
+        Self::no_original_in_domain(root, runtime_root, daemon, cursor_no_original_token)
+    }
+
+    /// Copilot must not adopt a synthetic launch token issued for Cursor.
+    pub(crate) fn copilot_no_original(
+        root: PathBuf,
+        runtime_root: PathBuf,
+        daemon: &ProcessParentIdentity,
+    ) -> Self {
+        Self::no_original_in_domain(root, runtime_root, daemon, |root, uid, daemon| {
+            no_original_token("copilot-no-original-pairing/1", root, uid, daemon)
+        })
+    }
+
+    fn no_original_in_domain(
+        root: PathBuf,
+        runtime_root: PathBuf,
+        daemon: &ProcessParentIdentity,
+        token_for: fn(&str, u32, &ProcessParentIdentity) -> String,
+    ) -> Self {
         let root_digest = root_digest(&root);
-        let token = cursor_no_original_token(
+        let token = token_for(
             &root_digest,
             crate::runtime::current_effective_uid(),
             daemon,
@@ -957,8 +977,17 @@ pub(crate) fn cursor_no_original_token(
     uid: u32,
     daemon: &ProcessParentIdentity,
 ) -> String {
+    no_original_token("cursor-no-original-pairing/1", root_digest, uid, daemon)
+}
+
+fn no_original_token(
+    domain: &str,
+    root_digest: &str,
+    uid: u32,
+    daemon: &ProcessParentIdentity,
+) -> String {
     synthetic_token(&[
-        "cursor-no-original-pairing/1",
+        domain,
         root_digest,
         &uid.to_string(),
         &daemon.process_id.to_string(),
@@ -1838,6 +1867,13 @@ mod tests {
         let digest = root_digest(&root);
         let daemon = test_daemon();
         let route = PairingRoute::no_original(root.clone(), runtime_root.clone(), &daemon);
+        let copilot =
+            PairingRoute::copilot_no_original(root.clone(), runtime_root.clone(), &daemon);
+        let state_path = state_file_path(&root, uid, daemon.process_id, daemon.start_token);
+        persist_pairing_waiting(&copilot, &daemon, &state_path, None);
+        let copilot_state = read_state(&state_path).unwrap().unwrap();
+        assert!(state_matches_route(&copilot_state, &copilot, &daemon));
+        assert!(!state_matches_route(&copilot_state, &route, &daemon));
         assert_eq!(
             resolve_pairing_route(&route, &daemon, None).await,
             PairedSelection::NoServer

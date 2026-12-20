@@ -83,9 +83,13 @@ test("native managed server waits in its own startup namespace", {
   }
 });
 
-test("native Copilot route stays sticky through a timeout and rehomes after loss", {
-  skip: process.platform !== "linux" || !process.env.MEZ_TEST_PEER_HELPER,
-}, async () => {
+const nativeOnly = { skip: process.platform !== "linux" || !process.env.MEZ_TEST_PEER_HELPER };
+test("native Copilot route stays sticky through a timeout and rehomes after loss", nativeOnly,
+  () => qualifyStickyRoute(false));
+test("native Copilot route prefers the receipt's original server over a newer server", nativeOnly,
+  () => qualifyStickyRoute(true));
+
+async function qualifyStickyRoute(withReceipt) {
   const root = await mkdtemp("/tmp/mez-cpr-");
   const servers = [], connections = new Set(), requests = [];
   let child, exited;
@@ -100,6 +104,25 @@ test("native Copilot route stays sticky through a timeout and rehomes after loss
     const length = Buffer.alloc(8);
     length.writeBigUInt64BE(BigInt(Buffer.byteLength(config)));
     const digest = createHash("sha256").update("harness-pairing-root/1").update(length).update(config).digest("hex");
+    const original = withReceipt ? {
+      protocol: "mezzanine-harness-pairing/1", root: config, runtime_root: runtime,
+      token: Buffer.alloc(32, 2).toString("base64url"), original_server: "initial",
+      original_socket: join(runtime, "initial.sock"), session: "initial", window: "@1", pane: "%1",
+    } : undefined;
+    if (original) {
+      const grants = join(config, "harness-pairing", "grants");
+      await mkdir(grants, { recursive: true, mode: 0o700 });
+      const { runtime_root: _runtime, ...receipt } = original;
+      // Isolated probe-only fixture. The real issuing server and admission
+      // path are intentionally not simulated by the resolver test.
+      const stat = await import("node:fs/promises").then(fs => fs.readFile("/proc/self/stat", "utf8"));
+      const start = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19]);
+      assert(Number.isSafeInteger(start) && start > 0);
+      await writeFile(join(grants, `${original.token}.json`), JSON.stringify({ ...receipt,
+        original_server_pid: process.pid, original_server_start_token: start,
+        uid: process.geteuid(), created_at_unix_seconds: Math.floor(Date.now() / 1000),
+      }), { mode: 0o600 });
+    }
     const rows = [];
     async function addServer(id, started) {
       const socket = join(runtime, `${id}.sock`);
@@ -119,8 +142,9 @@ test("native Copilot route stays sticky through a timeout and rehomes after loss
           requests.push(JSON.parse(frame.subarray(end + 4, end + 4 + length)));
           if (endpoint.stalled) return;
           const body = JSON.stringify({ jsonrpc: "2.0", id: "pairing-probe", result: {
-            protocol: "mezzanine-harness-pairing/1", server_instance: id, original_server: id,
-            original_socket: socket, started_at_unix_seconds: started, created_at_unix_seconds: started,
+            protocol: "mezzanine-harness-pairing/1", server_instance: id,
+            original_server: original?.original_server ?? id, original_socket: original?.original_socket ?? socket,
+            started_at_unix_seconds: started, created_at_unix_seconds: started,
             session_id: id, config_root_digest: digest,
           } });
           peer.end(`Content-Length: ${Buffer.byteLength(body)}\r\nContent-Type: application/vnd.mezzanine.control+json; version=1\r\n\r\n${body}`);
@@ -135,8 +159,14 @@ test("native Copilot route stays sticky through a timeout and rehomes after loss
       endpoint.close = () => new Promise(resolve => server.close(resolve));
       return endpoint;
     }
+    let first, second;
+    if (original) {
+      first = await addServer("initial", 10);
+      second = await addServer("successor", 20);
+    }
     child = spawn(daemon, ["--server", "--port", "0", "--managed-server", process.env.MEZ_TEST_PEER_HELPER, home], {
-      env: { HOME: home, MEZ_TMPDIR: root, MEZ_TEST_REPEAT_ROUTE: "1" },
+      env: { HOME: home, MEZ_TMPDIR: root, MEZ_TEST_REPEAT_ROUTE: "1",
+        ...(original ? { MEZ_PAIRING: JSON.stringify(original) } : {}) },
       stdio: ["pipe", "pipe", "inherit"],
     });
     exited = once(child, "close");
@@ -147,10 +177,12 @@ test("native Copilot route stays sticky through a timeout and rehomes after loss
       assert(value, "native route helper did not return a reply");
       return decodeCopilotPairingRoute(`${value}\n`);
     }
-    assert.deepEqual(await probe(), { status: "waiting" });
-    const first = await addServer("initial", 10);
+    if (!original) {
+      assert.deepEqual(await probe(), { status: "waiting" });
+      first = await addServer("initial", 10);
+    }
     assert.deepEqual(await probe(), { status: "paired", socket: first.socket, generation: 1 });
-    const second = await addServer("successor", 20);
+    second ??= await addServer("successor", 20);
     assert.deepEqual(await probe(), { status: "paired", socket: first.socket, generation: 1 });
     first.stalled = true;
     assert.deepEqual(await probe(), { status: "waiting" });
@@ -158,7 +190,8 @@ test("native Copilot route stays sticky through a timeout and rehomes after loss
     assert.deepEqual(await probe(), { status: "paired", socket: second.socket, generation: 2 });
     assert.equal(requests.length, 4);
     for (const request of requests) assert.deepEqual(request, {
-      jsonrpc: "2.0", id: "pairing-probe", method: "agent/external/pairing-probe", params: { no_original: true },
+      jsonrpc: "2.0", id: "pairing-probe", method: "agent/external/pairing-probe",
+      params: original ? { launch_token: original.token } : { no_original: true },
     });
     child.stdin.end();
     assert.deepEqual(await exited, [0, null]);
@@ -169,4 +202,4 @@ test("native Copilot route stays sticky through a timeout and rehomes after loss
     if (exited) await exited;
     await rm(root, { recursive: true, force: true });
   }
-});
+}
