@@ -239,7 +239,7 @@ async fn drain(route: &PairingRoute, daemon: &ProcessParentIdentity) -> Result<b
         {
             return Ok(false);
         }
-        harness_pairing::remove_spool_payload(&path)?;
+        harness_pairing::remove_copilot_spool_payload(&path)?;
     }
     // An append may have happened during delivery; let the worker check again.
     Ok(false)

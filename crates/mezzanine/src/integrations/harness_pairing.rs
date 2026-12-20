@@ -757,6 +757,14 @@ pub(crate) fn remove_spool_payload(path: &Path) -> Result<()> {
     fs::remove_file(path).map_err(|_| MezError::invalid_state("pairing spool cleanup unavailable"))
 }
 
+/// After an exact managed Copilot receipt, publish the removal before sending
+/// a later event. If the sync fails, the caller must stop draining this batch.
+pub(crate) fn remove_copilot_spool_payload(path: &Path) -> Result<()> {
+    remove_spool_payload(path)?;
+    sync_publication_directory(path)
+        .map_err(|_| MezError::invalid_state("Copilot spool removal not confirmed"))
+}
+
 fn probe_body(token: &str) -> Result<String> {
     if !valid_token(token) {
         return Err(MezError::invalid_args("pairing probe unavailable"));
