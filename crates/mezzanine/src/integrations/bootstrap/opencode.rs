@@ -166,7 +166,9 @@ pub(crate) fn completed_report(
         mode: "delta".to_string(),
         baseline: false,
         observed_at: snapshot.completed_at_ms / 1000,
-        completion_ms: Some(snapshot.completed_at_ms),
+        // The historical delta carries milliseconds in event_id, not in the
+        // fingerprint payload. The paired observation derives its own field.
+        completion_ms: None,
         model: mez_agent::ModelTokenUsageKey::new(snapshot.provider, snapshot.model),
         counters: snapshot.counters,
     }))
@@ -294,6 +296,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(pair.legacy().event_id, "completed:100001");
+        assert_eq!(pair.legacy().completion_ms, None);
+        assert_eq!(pair.observation().completion_ms, Some(100001));
         assert_eq!(
             pair.legacy().epoch,
             format!("opencode-message:{}", pair.observation().event_id)
@@ -424,19 +428,19 @@ mod tests {
     fn opencode_completed_reports_replay_once_and_reject_corrections() {
         use crate::storage::token_usage::{TokenHistoryScope, TokenUsageStore};
 
+        let owner = "01234567-89ab-cdef-0123-456789abcdef";
         let root = std::env::temp_dir().join(format!(
             "mez-opencode-replay-{}",
             crate::storage::token_usage::new_token_usage_event_id()
         ));
         let store = TokenUsageStore::new(root.join("usage.sqlite"));
         let bytes = br#"{"role":"assistant","sessionID":"bound","id":"message","providerID":"provider","modelID":"model","time":{"completed":100000},"tokens":{"input":10,"output":4,"reasoning":2,"cache":{"read":3,"write":5}},"text":"PRIVATE"}"#;
-        let report = completed_report(RELEASE, "bound", "server-owner", None, bytes)
+        let report = completed_report(RELEASE, "bound", owner, None, bytes)
             .unwrap()
             .unwrap();
-        let other_version =
-            completed_report("any-local-version", "bound", "server-owner", None, bytes)
-                .unwrap()
-                .unwrap();
+        let other_version = completed_report("any-local-version", "bound", owner, None, bytes)
+            .unwrap()
+            .unwrap();
         assert_eq!(
             other_version.epoch, report.epoch,
             "version must not mint charged identity"
@@ -458,7 +462,7 @@ mod tests {
         let changed_time = completed_report(
             RELEASE,
             "bound",
-            "server-owner",
+            owner,
             None,
             &serde_json::to_vec(&changed_time).unwrap(),
         )
@@ -473,7 +477,7 @@ mod tests {
         let changed = completed_report(
             RELEASE,
             "bound",
-            "server-owner",
+            owner,
             None,
             &serde_json::to_vec(&corrected).unwrap(),
         )
@@ -485,7 +489,7 @@ mod tests {
         let other = completed_report(
             RELEASE,
             "bound",
-            "server-owner",
+            owner,
             None,
             &serde_json::to_vec(&corrected).unwrap(),
         )
@@ -501,7 +505,7 @@ mod tests {
         assert_eq!(usage.usage.input_tokens, 37);
         assert_eq!(usage.usage.output_tokens, 12);
         assert!(
-            completed_report(RELEASE, "different", "server-owner", None, bytes)
+            completed_report(RELEASE, "different", owner, None, bytes)
                 .unwrap()
                 .is_none()
         );
