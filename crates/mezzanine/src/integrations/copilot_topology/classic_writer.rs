@@ -11,14 +11,41 @@ fn unavailable() -> MezError {
     MezError::forbidden("Copilot classic writer unavailable")
 }
 
-/// Retains the daemon lifetime and the route publication lock. Do not keep
-/// this guard across a reply or any socket exchange.
+/// Retains the daemon lifetime and the route publication lock. Drop the
+/// guard at actor settlement before handing the reply to the socket writer.
 pub(crate) struct ClassicWriter {
-    _daemon: UnixParentProcess,
+    daemon: UnixParentProcess,
+    association: String,
     _route_lock: std::fs::File,
 }
 
 impl ClassicWriter {
+    pub(crate) fn daemon(&self) -> &ProcessParentIdentity {
+        &self.daemon.identity
+    }
+
+    /// Inert binding to the verified receipt or daemon startup namespace.
+    pub(crate) fn association(&self) -> &str {
+        &self.association
+    }
+
+    /// Nonblocking check for the final actor publication fence.
+    pub(crate) fn daemon_is_live(&self) -> bool {
+        self.daemon.is_live()
+    }
+
+    /// Full native recheck on the worker after durable I/O.
+    pub(crate) fn revalidate(&self, origin: &UnixOriginProcess) -> Result<()> {
+        let writer = observe_relinker(origin)?;
+        let daemon = self.daemon.reobserve().map_err(|_| unavailable())?;
+        if writer.parent_process_id != daemon.process_id
+            || verify_managed_server(&daemon) != Some(true)
+        {
+            return Err(unavailable());
+        }
+        Ok(())
+    }
+
     /// Qualify a relinker of this Mez executable, anchored to the actual Unix
     /// writer. The server instance, socket and root must be receiver-owned.
     pub(crate) fn capture(
@@ -50,7 +77,11 @@ impl ClassicWriter {
             return Err(unavailable());
         }
         Ok(Self {
-            _daemon: daemon,
+            daemon,
+            association: harness_pairing::digest(&[
+                "copilot-lifecycle-association/1",
+                &route.token,
+            ]),
             _route_lock: lock,
         })
     }

@@ -1,6 +1,7 @@
 //! Managed classic callbacks retain only normalized live metadata. The fixed
 //! relinker runs under the same daemon, not a pane, and selection supplies no
-//! enrollment authority. Only a matching durable ACK retires an entry.
+//! enrollment authority. Only a matching applied receipt or recorded gap
+//! retires an entry. Transport and uncertain storage outcomes keep it queued.
 
 use super::{MezError, Observation, Result, pairing, project, read_input_from};
 use crate::integrations::copilot_paired_hook::{HookEvent, HookReceipt, METHOD, RELINKER_COMMAND};
@@ -120,6 +121,9 @@ async fn worker(route: &PairingRoute, daemon: &ProcessParentIdentity) -> Result<
     let Some(relink) = harness_pairing::try_copilot_relink_lock(&route.root, uid, daemon)? else {
         return Ok(());
     };
+    // An idle relinker can exit before its daemon does. Reclaim those dead
+    // incarnations when a later qualified relinker starts, not in the hook.
+    harness_pairing::groom_dead_pairing_records(&route.root, uid);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     let mut delay = Duration::from_millis(100);
     let mut idle = false;
@@ -178,6 +182,17 @@ async fn worker(route: &PairingRoute, daemon: &ProcessParentIdentity) -> Result<
             break;
         }
     }
+    if harness_pairing::process_matches_identity(daemon.process_id, daemon.start_token)
+        && !harness_pairing::read_spool_payloads(
+            &route.root,
+            uid,
+            daemon.process_id,
+            daemon.start_token,
+        )?
+        .is_empty()
+    {
+        diagnostic(route, daemon, "spool-delivery-window-exhausted");
+    }
     Ok(())
 }
 
@@ -235,7 +250,7 @@ async fn drain(route: &PairingRoute, daemon: &ProcessParentIdentity) -> Result<b
             return Ok(false);
         };
         if !HookReceipt::deserialize(&reply)
-            .is_ok_and(|receipt| receipt.acknowledges(&observation, state.generation, server))
+            .is_ok_and(|receipt| receipt.settles(&observation, state.generation, server))
         {
             return Ok(false);
         }

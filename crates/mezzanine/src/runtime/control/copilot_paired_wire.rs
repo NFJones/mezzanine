@@ -11,7 +11,9 @@ use serde_json::{Map, Value};
 #[cfg(target_os = "linux")]
 mod classic;
 #[cfg(target_os = "linux")]
-pub(crate) use classic::{ClassicObservation, ClassicObservationWork};
+pub(crate) use classic::{ClassicCommit, ClassicObservation, ClassicObservationWork};
+#[cfg(target_os = "linux")]
+mod lifecycle;
 
 const MAX_PARAMS_BYTES: usize = 4096;
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;

@@ -981,6 +981,29 @@ inert. Unrecoverable error MAY report interrupted; exact sessionEnd MAY retire
 only its original session, including detached /clear ends. No payload content,
 transcript path, PID, title or counters MAY enter transport. Silence MUST NOT
 attest continuous observer health or auto-renew a parent-only lease.
+
+The separate Linux managed classic ingress `agent/external/copilot-paired-hook`
+MUST qualify the fixed native relinker as the actual Unix writer, its live
+Copilot daemon parent, and the receiver's current server pairing and generation.
+It MUST NOT grant a pane binding, an extension observer, or accounting authority.
+The receiver MAY record only inert lifecycle facts under the verified daemon
+incarnation and boot identity. It MUST retain at most 256 session fences and
+64 recent exact event receipts plus 64 recent exact gap records per incarnation.
+A newer `sessionStart` MAY
+reopen an ended run; distinct events with a non-increasing timestamp for that
+session MUST NOT advance it. Exact retained retries MUST NOT repeat a transition.
+The receiver MUST sync the replacement file and its containing directory before
+returning a `copilot-paired-hook/1` durable receipt for the exact event, session,
+pairing generation and receiver instance. Storage failure or lost native
+qualification MUST NOT return success. A missed reply does not undo committed
+state. A qualified but unapplicable transition MAY instead receive a matching
+`copilot-paired-hook-gap/1` result with `durable: false` after durable recording
+of the gap, without changing a session fence. Only one of those two exact results
+may remove the entry. If the 15-second retry window ends with entries still
+pending, record the content-free `spool-delivery-window-exhausted` diagnostic
+and retain the entries for a later qualified hook wake; server startup alone
+does not wake an idle relinker. This path does not activate the revision-8 extension.
+
 Bootstrap MUST report lifecycle unverified and accounting unavailable-safe-
 activation. Documented OTel activation is environment/VS Code/enterprise policy,
 not an owned ordinary user-hook setting; bootstrap MUST NOT fabricate settings,

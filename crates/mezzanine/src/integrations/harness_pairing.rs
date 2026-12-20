@@ -453,8 +453,12 @@ pub(crate) fn read_source_state<T: serde::de::DeserializeOwned>(
     path: &Path,
     limit: usize,
 ) -> Result<Option<T>> {
-    if !path.exists() {
-        return Ok(None);
+    // Only an absent directory entry permits initialization. In particular,
+    // a dangling link is existing but unqualified state, not an empty store.
+    match fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
     }
     let bytes = read_private(path, limit)?;
     Ok(Some(decode_strict(&bytes)?))
@@ -2143,6 +2147,37 @@ mod tests {
             Some(fence)
         );
         drop(_lock);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Classic Copilot stores one boot-scoped lifecycle record alongside the
+    /// route state. The filename must be recognized even if the route is gone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn copilot_lifecycle_grooming_preserves_the_live_incarnation() {
+        let root = temporary_root("copilot-fence-grooming");
+        let uid = crate::runtime::current_effective_uid();
+        let daemon = test_daemon();
+        let boot = crate::host::native_clock::native_boot_uuid().unwrap();
+        let lifecycle_path = |birth| {
+            state_directory(&root).join(format!(
+                "{uid}-{}-{birth}-copilot-{boot}.json",
+                daemon.process_id,
+            ))
+        };
+        let live = lifecycle_path(daemon.start_token);
+        let dead = lifecycle_path(daemon.start_token + 1);
+        let state = serde_json::json!({"version": 1});
+        write_source_state(&live, &state).unwrap();
+        write_source_state(&dead, &state).unwrap();
+
+        groom_dead_pairing_records(&root, uid);
+
+        assert!(!dead.exists());
+        assert_eq!(
+            read_source_state(&live, source_state_limit()).unwrap(),
+            Some(state)
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -170,6 +170,58 @@ pub(crate) fn verify_managed_server(daemon: &ProcessParentIdentity) -> Option<bo
     (process_parent_identity_for_pid(pid).as_ref() == Some(daemon)).then_some(managed)
 }
 
+/// A managed extension host must be a direct child running the daemon's own
+/// executable in the observed two-argument bootstrap mode. This qualifies a
+/// process shape, not an extension module, session, or connected Unix writer.
+#[cfg(target_os = "linux")]
+pub(crate) fn verify_managed_extension_host(
+    writer: &ProcessParentIdentity,
+    daemon: &ProcessParentIdentity,
+) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use mez_mux::process::{classify_linux_process_arguments, process_parent_identity_for_pid};
+        use std::os::unix::fs::MetadataExt;
+
+        let same_executable = || {
+            let key = |pid| {
+                let metadata = std::fs::metadata(format!("/proc/{pid}/exe")).ok()?;
+                metadata
+                    .is_file()
+                    .then_some((metadata.dev(), metadata.ino()))
+            };
+            key(writer.process_id).is_some_and(|identity| key(daemon.process_id) == Some(identity))
+        };
+        writer.parent_process_id == daemon.process_id
+            && same_user_process(writer.process_id)
+            && verify_managed_server(daemon) == Some(true)
+            && same_executable()
+            && classify_linux_process_arguments(writer.process_id, is_extension_bootstrap)
+                == Some(true)
+            && process_parent_identity_for_pid(writer.process_id).as_ref() == Some(writer)
+            && process_parent_identity_for_pid(daemon.process_id).as_ref() == Some(daemon)
+            && same_executable()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (writer, daemon);
+        false
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_extension_bootstrap(arguments: &[Vec<u8>]) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+
+    let [program, bootstrap] = arguments else {
+        return false;
+    };
+    let bootstrap = Path::new(std::ffi::OsStr::from_bytes(bootstrap));
+    program.rsplit(|byte| *byte == b'/').next() == Some(b"copilot")
+        && bootstrap.is_absolute()
+        && bootstrap.ends_with("preloads/extension_bootstrap.mjs")
+}
+
 /// Linux process ownership check for the managed routing path. Other hosts
 /// cannot positively classify this topology.
 pub(crate) fn same_user_process(pid: u32) -> bool {

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) const METHOD: &str = "agent/external/copilot-paired-hook";
 pub(crate) const RECEIPT_PROTOCOL: &str = "copilot-paired-hook/1";
+pub(crate) const GAP_PROTOCOL: &str = "copilot-paired-hook-gap/1";
 /// The fixed native writer mode, shared by dispatch, spawn, and qualification.
 pub(crate) const RELINKER_COMMAND: &std::ffi::CStr = c"copilot-pairing-worker";
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
@@ -65,10 +66,13 @@ pub(crate) struct HookReceipt<'a> {
 }
 
 impl HookReceipt<'_> {
-    pub(crate) fn acknowledges(&self, event: &HookEvent, generation: u64, server: &str) -> bool {
-        self.protocol == RECEIPT_PROTOCOL
-            && self.durable
-            && self.event_id == event.event_id
+    /// Either an applied event or a recorded gap may retire the exact entry.
+    /// A gap is never a positive durable acknowledgment of the event itself.
+    pub(crate) fn settles(&self, event: &HookEvent, generation: u64, server: &str) -> bool {
+        matches!(
+            (self.protocol, self.durable),
+            (RECEIPT_PROTOCOL, true) | (GAP_PROTOCOL, false)
+        ) && self.event_id == event.event_id
             && self.external_session_id == event.external_session_id
             && self.pairing_generation == generation
             && self.server_instance == server

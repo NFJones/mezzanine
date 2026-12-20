@@ -25,8 +25,13 @@ fn observe_extension() -> Result<Option<ExtensionAncestry>> {
     let daemon =
         process_parent_identity_for_pid(writer.parent_process_id).ok_or_else(unavailable)?;
     let managed = copilot_topology::verify_managed_server(&daemon).ok_or_else(unavailable)?;
-    if (managed && !copilot_topology::same_user_process(writer.process_id))
-        || process_parent_identity_for_pid(writer.process_id) != Some(writer)
+    #[cfg(target_os = "linux")]
+    if managed && !copilot_topology::verify_managed_extension_host(&writer, &daemon) {
+        // Known managed ancestry with an unsupported host is a refusal, not
+        // permission to fall back to inherited pane hints.
+        return Err(unavailable());
+    }
+    if process_parent_identity_for_pid(writer.process_id) != Some(writer)
         || process_parent_identity_for_pid(helper.process_id) != Some(helper)
     {
         return Err(unavailable());

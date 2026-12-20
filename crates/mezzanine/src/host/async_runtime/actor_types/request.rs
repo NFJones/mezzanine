@@ -579,7 +579,7 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
     #[cfg(target_os = "linux")]
     CompleteCopilotClassicObservation {
         observation: crate::runtime::ClassicObservation,
-        result: Result<()>,
+        result: Result<crate::runtime::ClassicCommit>,
         connection: ControlConnectionState,
         output_prefix: Vec<u8>,
         consumed: usize,

@@ -2748,9 +2748,11 @@ impl AsyncRuntimeSessionActor {
                 consumed,
                 reply,
             } => {
-                let body = self
-                    .service
-                    .complete_copilot_classic_observation(observation, result);
+                let body = self.service.complete_copilot_classic_observation(
+                    observation,
+                    result,
+                    &connection,
+                );
                 super::copilot_classic::reply_classic(
                     body,
                     connection,

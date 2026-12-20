@@ -1869,6 +1869,25 @@ creator/root and current generation remain mandatory through actor settlement.
 Only bounded async admission supports it; initialized/remote/general control do
 not. Fixed helper stdin is strictly bounded64KiB/250ms; loss returns neutral `{}`.
 
+The separate Linux `agent/external/copilot-paired-hook` method is internal to
+the fixed native relinker. It carries the normalized event, safe-integer
+timestamp, event and external session IDs, current pairing generation and
+receiver instance, plus a boundary only for `sessionStart`. The receiving
+server independently qualifies the native writer, its managed daemon parent,
+and the current pairing; the wire fields cannot authorize admission. Success
+returns `copilot-paired-hook/1` with `durable: true` and the exact event ID,
+external session ID, generation and receiver instance after durable publication.
+An exact retained retry on a successor can acknowledge the same event without
+repeating its lifecycle transition. A permanently unapplicable transition, such
+as a timestamp tie with a distinct event ID, returns `copilot-paired-hook-gap/1`
+with `durable: false` and the same selectors only after its gap has been recorded
+durably. That result drains the entry without claiming it was applied. Other
+errors, uncertain storage outcomes and missed replies leave the entry pending.
+If the bounded relinker exits with pending entries, it records
+`spool-delivery-window-exhausted`; a subsequent qualified classic callback can
+resume delivery. This path does not enroll a pane or renew an observer, and
+supplies no usage counters or accounting authority.
+
 The revision7 installed entry retains the read-only startup retry introduced in
 revision5. It validates inert ordinary routing before importing/joining the SDK;
 missing/invalid routing starts no SDK work or timers. Configured hints still grant

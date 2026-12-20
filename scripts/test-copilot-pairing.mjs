@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
-import { createServer } from "node:net";
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { createConnection, createServer } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
@@ -97,6 +97,11 @@ test("native managed server waits in its own startup namespace", {
     await assert.rejects(run(daemon, args, {
       ...options, env: { ...options.env, MEZ_TEST_FORGED_ASSOCIATION: association },
     }), { code: 1, stdout: "", stderr: "" });
+    // An actual direct child with the same executable but the wrong mode
+    // must not be treated as managed or fall back to ordinary routing.
+    await assert.rejects(run(daemon, args, {
+      ...options, env: { ...options.env, MEZ_TEST_UNSUPPORTED_WRITER: "1" },
+    }), { code: 1, stdout: "", stderr: "" });
     assert.deepEqual(await readdir(config), [], "refusal must not publish pairing state");
     const { stdout, stderr } = await run(daemon, args, options);
     assert.equal(stderr, "");
@@ -109,6 +114,211 @@ test("native managed server waits in its own startup namespace", {
 });
 
 const nativeOnly = { skip: process.platform !== "linux" || !process.env.MEZ_TEST_PEER_HELPER };
+
+async function listAgentsAndUsage(socket) {
+  const peer = createConnection(socket);
+  const deadline = setTimeout(() => peer.destroy(new Error("agent list timed out")), 3000);
+  try {
+    for (const [id, method, params] of [
+      ["init", "control/initialize", {
+        client_name: "mez-test", requested_version: 2, requested_role: "primary",
+        client: { name: "mez-test", interactive: true, terminal: { columns: 80, rows: 24, term: "xterm-256color" } },
+      }],
+      ["list", "agent/list", {}],
+    ]) {
+      const body = JSON.stringify({ jsonrpc: "2.0", id, method, params });
+      peer.write(`Content-Length: ${Buffer.byteLength(body)}\r\nContent-Type: application/vnd.mezzanine.control+json; version=1\r\n\r\n${body}`);
+    }
+    let frame = Buffer.alloc(0);
+    let initialized = false;
+    for await (const chunk of peer) {
+      frame = Buffer.concat([frame, chunk]);
+      assert(frame.length <= 64 * 1024, "unexpected fixture reply size");
+      while (true) {
+        const end = frame.indexOf("\r\n\r\n");
+        if (end < 0) break;
+        const length = Number(/^Content-Length: (\d+)/im.exec(frame.subarray(0, end).toString())?.[1]);
+        assert(Number.isSafeInteger(length) && length > 0);
+        if (frame.length < end + 4 + length) break;
+        const reply = JSON.parse(frame.subarray(end + 4, end + 4 + length));
+        frame = frame.subarray(end + 4 + length);
+        if (!initialized) {
+          assert.equal(reply.id, "init");
+          assert.equal(reply.result?.granted_role, "primary");
+          initialized = true;
+          continue;
+        }
+        assert.equal(reply.id, "list");
+        assert(Array.isArray(reply.result?.agents));
+        assert(Array.isArray(reply.result?.external_token_usage));
+        return { agents: reply.result.agents, usage: reply.result.external_token_usage };
+      }
+    }
+    assert.fail("receiver closed before returning agent list");
+  } finally {
+    clearTimeout(deadline);
+    peer.destroy();
+  }
+}
+
+test("real Mez receivers durably settle and replay a classic callback across handoff", nativeOnly, async () => {
+  const root = await mkdtemp("/tmp/mez-cpr-");
+  const helper = process.env.MEZ_TEST_PEER_HELPER;
+  const uid = process.geteuid();
+  const home = join(root, "home"), runtime = join(root, `mez-${uid}`);
+  const pairing = join(home, ".config", "mezzanine", "harness-pairing");
+  const daemon = join(root, "copilot");
+  const env = { HOME: home, MEZ_TMPDIR: root, XDG_RUNTIME_DIR: root, SHELL: "/bin/sh", TERM: "xterm-256color" };
+  let child, childExit, server, serverExit;
+  function startDaemon() {
+    child = spawn(daemon, ["--server", "--port", "0", "--managed-server", helper, home], {
+      env: { ...env, MEZ_TEST_REPEAT_ROUTE: "1" }, stdio: ["pipe", "pipe", "inherit"],
+    });
+    childExit = once(child, "close");
+    return createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  }
+  function serve(name) {
+    server = spawn(helper, ["-S", join(runtime, `${name}.sock`), "serve", "--no-aux-sockets"], {
+      env, stdio: ["ignore", "ignore", "inherit"],
+    });
+    serverExit = once(server, "close");
+  }
+  try {
+    await mkdir(join(home, ".config", "mezzanine"), { recursive: true, mode: 0o700 });
+    await mkdir(runtime, { mode: 0o700 });
+    const fixture = fileURLToPath(new URL("./fixtures/copilot-managed-route.c", import.meta.url));
+    await promisify(execFile)("cc", ["-Wall", "-Wextra", "-Werror", "-o", daemon, fixture], { timeout: 10000 });
+    const lines = startDaemon();
+    child.stdin.write("h");
+    assert.equal((await lines.next()).value, "{}");
+    const spool = join(pairing, "spool");
+    const [owner] = await readdir(spool);
+    const spoolDir = join(spool, owner);
+    const pending = () => readdir(spoolDir).then(names => names.filter(name => name.endsWith(".json")));
+    const [entry] = await pending();
+    const pendingPath = join(spoolDir, entry);
+    const bytes = await readFile(pendingPath, "utf8");
+    const payload = JSON.parse(bytes);
+    assert.equal(payload.external_session_id, "fixture");
+
+    // Wait for the real worker to exhaust its bounded no-server window.
+    // A later receiver must not imply complete coverage or spontaneous wake.
+    const diagnostic = join(pairing, "diagnostics", `${owner}.txt`);
+    const readDiagnostic = () => readFile(diagnostic, "utf8").catch(error => {
+      if (error.code === "ENOENT") return "";
+      throw error;
+    });
+    const exhausted = "spool-delivery-window-exhausted";
+    const waitDeadline = performance.now() + 20000;
+    while (!(await readDiagnostic()).includes(exhausted) && performance.now() < waitDeadline) await delay(50);
+    assert((await readDiagnostic()).split("\n").includes(exhausted));
+    assert.deepEqual(await pending(), [entry]);
+
+    async function waitForReceipt() {
+      const deadline = performance.now() + 8000;
+      while ((await pending()).length && server.exitCode === null && performance.now() < deadline) await delay(20);
+      assert.equal(server.exitCode, null, "the real receiver exited during delivery");
+      assert.deepEqual(await pending(), [], "the real receiver did not acknowledge the queued callback");
+    }
+    serve("classic");
+    // The fixture wakes the relinker without creating a second event, so
+    // the assertions below can still distinguish the exact first receipt.
+    child.stdin.write("w");
+    await waitForReceipt();
+    assert((await readDiagnostic()).split("\n").includes(exhausted));
+    const stateDir = join(pairing, "state");
+    const lifecycleFiles = () => readdir(stateDir).then(names => names.filter(name => name.startsWith(`${owner}-copilot-`)));
+    const files = await lifecycleFiles();
+    assert.equal(files.length, 1);
+    const lifecyclePath = join(stateDir, files[0]);
+    const state = JSON.parse(await readFile(lifecyclePath, "utf8"));
+    assert.equal((await stat(lifecyclePath)).mode & 0o777, 0o600);
+    assert.equal(state.pairing_generation, 1);
+    assert.deepEqual(state.sessions, { fixture: { phase: "ready", timestamp: 42, run: 1 } });
+    assert.deepEqual(state.receipts, [payload]);
+
+    // Recreate the exact sender-side state of a reply lost after commit.
+    // Do not fire the vendor hook again: that would mint a distinct event ID.
+    const workers = join(pairing, "workers");
+    const idleDeadline = performance.now() + 3000;
+    while ((await readdir(workers)).length && performance.now() < idleDeadline) await delay(20);
+    assert.deepEqual(await readdir(workers), []);
+    server.kill();
+    await serverExit;
+    // A corrupt lifecycle record in otherwise healthy pairing storage must
+    // not be treated as empty or allow an ACK to retire the original event.
+    const committed = await readFile(lifecyclePath, "utf8");
+    const invalid = "{}";
+    await writeFile(lifecyclePath, invalid);
+    await writeFile(pendingPath, bytes, { mode: 0o600, flag: "wx" });
+    serve("successor");
+    child.stdin.write("w");
+    const routePath = join(stateDir, `${owner}.json`);
+    const routeGeneration = async () => JSON.parse(await readFile(routePath, "utf8")).generation;
+    const routeDeadline = performance.now() + 5000;
+    while (await routeGeneration() === 1 && performance.now() < routeDeadline) await delay(20);
+    assert.equal(await routeGeneration(), 2);
+    const successorSocket = join(runtime, "successor.sock");
+    const baseline = await listAgentsAndUsage(successorSocket);
+    assert(baseline.agents.every(agent => agent.harness === undefined));
+    assert.deepEqual(baseline.usage, []);
+    // Allow a full local delivery attempt before unblocking the worker.
+    await delay(1000);
+    assert.deepEqual(await pending(), [entry]);
+    assert.equal(await readFile(lifecyclePath, "utf8"), invalid);
+    const recovered = `${lifecyclePath}.recover`;
+    await writeFile(recovered, committed, { mode: 0o600, flag: "wx" });
+    await rename(recovered, lifecyclePath);
+    await waitForReceipt();
+    assert.deepEqual(await lifecycleFiles(), files);
+    assert.deepEqual(JSON.parse(await readFile(lifecyclePath, "utf8")), { ...state, pairing_generation: 2 });
+    assert.deepEqual(await listAgentsAndUsage(successorSocket), baseline);
+    // A different event ID at the same timestamp is a gap, not a positive
+    // ACK. It must not strand the following qualified end callback.
+    child.stdin.write("he");
+    assert.equal((await lines.next()).value, "{}");
+    assert.equal((await lines.next()).value, "{}");
+    await waitForReceipt();
+    const settled = JSON.parse(await readFile(lifecyclePath, "utf8"));
+    assert.deepEqual(settled.sessions, { fixture: { phase: "ended", timestamp: 43, run: 1 } });
+    assert.equal(settled.gaps.length, 1);
+    assert.equal(settled.gaps[0].event, "sessionStart");
+    assert.equal(settled.gaps[0].timestamp, 42);
+    assert.notEqual(settled.gaps[0].event_id, payload.event_id);
+    assert.deepEqual(settled.receipts.map(event => event.event), ["sessionStart", "sessionEnd"]);
+    assert.deepEqual(await listAgentsAndUsage(successorSocket), baseline);
+    child.stdin.end();
+    assert.deepEqual(await childExit, [0, null]);
+
+    // The previous relinker finished while its daemon was still alive. A
+    // new incarnation must reclaim that old state without inheriting its run.
+    const nextLines = startDaemon();
+    child.stdin.write("h");
+    assert.equal((await nextLines.next()).value, "{}");
+    const nextPrefix = `${uid}-${child.pid}-`;
+    const cleanupDeadline = performance.now() + 5000;
+    let nextState;
+    while (performance.now() < cleanupDeadline) {
+      nextState = (await readdir(stateDir)).find(name => name.startsWith(nextPrefix) && name.includes("-copilot-"));
+      if (nextState) break;
+      await delay(20);
+    }
+    assert(nextState, "the replacement daemon did not settle its own callback");
+    assert.deepEqual(await lifecycleFiles(), [], "the old incarnation's lifecycle file was not reclaimed");
+    const next = JSON.parse(await readFile(join(stateDir, nextState), "utf8"));
+    assert.equal(next.pairing_generation, 1);
+    assert.deepEqual(next.sessions, state.sessions);
+    assert.notEqual(next.receipts[0].event_id, payload.event_id);
+    child.stdin.end();
+    assert.deepEqual(await childExit, [0, null]);
+  } finally {
+    child?.stdin.end();
+    server?.kill();
+    await Promise.all([childExit, serverExit]);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("native Copilot route stays sticky through a timeout and rehomes after loss", nativeOnly,
   () => qualifyStickyRoute(false));
 test("native Copilot route prefers the receipt's original server over a newer server", nativeOnly,
