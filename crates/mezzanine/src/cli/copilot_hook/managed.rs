@@ -3,10 +3,12 @@
 //! enrollment authority. Only a matching durable ACK retires an entry.
 
 use super::{MezError, Observation, Result, pairing, project, read_input_from};
+use crate::integrations::copilot_paired_hook::{HookEvent, HookReceipt, METHOD};
 use crate::integrations::harness_pairing::{self, PairingRoute, PairingState, SpoolAppendError};
 use crate::runtime::current_effective_uid;
 use mez_mux::process::ProcessParentIdentity;
-use serde_json::{Value, json};
+use serde::Deserialize;
+use serde_json::json;
 use std::path::Path;
 use std::time::Duration;
 
@@ -14,18 +16,7 @@ const RPC_ID: &str = "copilot-paired-hook";
 const WORKER: &std::ffi::CStr = c"copilot-pairing-worker";
 const PROBE_BUDGET: Duration = Duration::from_secs(2);
 
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct QueuedHook {
-    event_id: String,
-    external_session_id: String,
-    timestamp: u64,
-    event: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    session_boundary: Option<String>,
-}
-
-impl From<Observation> for QueuedHook {
+impl From<Observation> for HookEvent {
     fn from(value: Observation) -> Self {
         Self {
             event_id: format!("{:032x}", rand::random::<u128>()),
@@ -37,54 +28,12 @@ impl From<Observation> for QueuedHook {
     }
 }
 
-impl QueuedHook {
-    fn valid(&self) -> bool {
-        let session = &self.external_session_id;
-        self.event_id.len() == 32
-            && self
-                .event_id
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-            && !session.is_empty()
-            && session.len() <= 128
-            && session
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
-            && (1..=9_007_199_254_740_991).contains(&self.timestamp)
-            && match self.event.as_str() {
-                "sessionStart" => matches!(
-                    self.session_boundary.as_deref(),
-                    Some("startup" | "resume" | "new")
-                ),
-                "userPromptSubmitted"
-                | "preToolUse"
-                | "postToolUse"
-                | "permission_prompt"
-                | "elicitation_dialog"
-                | "agentStop"
-                | "errorOccurred"
-                | "sessionEnd" => self.session_boundary.is_none(),
-                _ => false,
-            }
-    }
-
-    fn request(&self, state: &PairingState, server: &str) -> Result<String> {
-        let mut params = serde_json::to_value(self)
-            .map_err(|_| MezError::invalid_state("Copilot outbox encoding unavailable"))?;
-        params["pairing_generation"] = state.generation.into();
-        params["server_instance"] = server.into();
-        Ok(json!({"jsonrpc":"2.0", "id":RPC_ID, "method":"agent/external/copilot-paired-hook", "params":params}).to_string())
-    }
-
-    fn acknowledged(&self, reply: &Value, state: &PairingState, server: &str) -> bool {
-        reply.as_object().is_some_and(|object| object.len() == 6)
-            && reply["protocol"] == "copilot-paired-hook/1"
-            && reply["durable"] == true
-            && reply["event_id"] == self.event_id
-            && reply["external_session_id"] == self.external_session_id
-            && reply["pairing_generation"].as_u64() == Some(state.generation)
-            && reply["server_instance"] == server
-    }
+fn request(event: &HookEvent, state: &PairingState, server: &str) -> Result<String> {
+    let mut params = serde_json::to_value(event)
+        .map_err(|_| MezError::invalid_state("Copilot outbox encoding unavailable"))?;
+    params["pairing_generation"] = state.generation.into();
+    params["server_instance"] = server.into();
+    Ok(json!({"jsonrpc":"2.0", "id":RPC_ID, "method":METHOD, "params":params}).to_string())
 }
 
 fn diagnostic(route: &PairingRoute, daemon: &ProcessParentIdentity, code: &str) {
@@ -113,7 +62,7 @@ pub(super) fn observe(event: &str, daemon: &ProcessParentIdentity) {
     if pairing::observe_classic_daemon().ok().flatten().as_ref() != Some(daemon) {
         return;
     }
-    let Ok(payload) = serde_json::to_value(QueuedHook::from(observation)) else {
+    let Ok(payload) = serde_json::to_value(HookEvent::from(observation)) else {
         return;
     };
     let uid = current_effective_uid();
@@ -268,20 +217,22 @@ async fn drain(route: &PairingRoute, daemon: &ProcessParentIdentity) -> Result<b
         },
     );
     for (path, value) in entries {
-        let observation: QueuedHook = serde_json::from_value(value)
+        let observation: HookEvent = serde_json::from_value(value)
             .map_err(|_| MezError::invalid_state("Copilot outbox entry unavailable"))?;
         if !observation.valid() || !revalidate()? {
             return Err(MezError::forbidden(
                 "Copilot outbox owner or entry unavailable",
             ));
         }
-        let body = observation.request(&state, server)?;
+        let body = request(&observation, &state, server)?;
         let Ok(reply) =
             super::super::harness_event::exchange_result(Path::new(socket), &body, RPC_ID).await
         else {
             return Ok(false);
         };
-        if !observation.acknowledged(&reply, &state, server) {
+        if !HookReceipt::deserialize(&reply)
+            .is_ok_and(|receipt| receipt.acknowledges(&observation, state.generation, server))
+        {
             return Ok(false);
         }
         harness_pairing::remove_spool_payload(&path)?;

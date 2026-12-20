@@ -5,6 +5,7 @@
 
 pub(crate) mod agent;
 pub(crate) mod bootstrap;
+pub(crate) mod copilot_paired_hook;
 pub(crate) mod copilot_topology;
 pub(crate) mod cursor_topology;
 pub(crate) mod harness_pairing;
