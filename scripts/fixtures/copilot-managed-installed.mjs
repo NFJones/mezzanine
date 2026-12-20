@@ -88,6 +88,19 @@ function serve(name) {
   const socket = join(runtime, `${name}.sock`);
   return { socket, ...own(spawn(mez, ['-S', socket, 'serve', '--no-aux-sockets'], { stdio: 'ignore' })) };
 }
+async function ready(socket) {
+  const deadline = performance.now() + 8000;
+  for (;;) {
+    try {
+      const [reply] = await control(socket, [initialize]);
+      assert.equal(reply.result?.granted_role, 'primary');
+      return;
+    } catch (error) {
+      if (!['ENOENT', 'ECONNREFUSED'].includes(error.code) || performance.now() >= deadline) throw error;
+      await delay(50);
+    }
+  }
+}
 const initialize = ['control/initialize', {
   client_name: 'mez-test', requested_version: 2, requested_role: 'primary',
   client: { name: 'mez-test', interactive: true, terminal: { columns: 80, rows: 24, term: 'xterm-256color' } },
@@ -124,13 +137,48 @@ async function control(socket, requests) {
     peer.destroy();
   }
 }
+async function createSession(client) {
+  const session = await client.createSession({ requestExtensions: true });
+  assert(session.sessionId, 'no isolated session');
+  return session;
+}
+
+// Check the live vendor-launched bootstrap processes, not just successful
+// SDK session creation. Startup selectors are test evidence, not admission.
+async function waitForSessionHosts(daemonPid, sessions) {
+  const deadline = performance.now() + 8000;
+  async function procFile(pid, name) {
+    return readFile(`/proc/${pid}/${name}`, 'utf8').catch(error => {
+      if (['ENOENT', 'ESRCH', 'EACCES'].includes(error.code)) return '';
+      throw error;
+    });
+  }
+  while (performance.now() < deadline) {
+    const witnessed = new Set();
+    for (const pid of (await readdir('/proc')).filter(name => /^\d+$/.test(name))) {
+      const status = await procFile(pid, 'status');
+      if (Number(/^PPid:\s+(\d+)$/m.exec(status)?.[1]) !== daemonPid) continue;
+      const args = (await procFile(pid, 'cmdline')).split('\0');
+      if (args.length !== 3 || !args[1].endsWith('/preloads/extension_bootstrap.mjs')) continue;
+      const env = (await procFile(pid, 'environ')).split('\0');
+      for (const session of sessions) {
+        if (env.includes(`SESSION_ID=${session.sessionId}`)
+            && env.includes(`EXTENSION_PATH=${join(process.env.HOME, '.copilot/extensions/mezzanine/extension.mjs')}`)) {
+          witnessed.add(session);
+        }
+      }
+    }
+    if (witnessed.size === sessions.length) return;
+    await delay(50);
+  }
+  assert.fail('not all SDK sessions launched the installed extension under their daemon');
+}
+
 async function startSession(port, { CopilotClient, RuntimeConnection }) {
   const client = new CopilotClient({ connection: RuntimeConnection.forUri(`127.0.0.1:${port}`) });
   try {
     await client.start();
-    const session = await client.createSession({ requestExtensions: true });
-    assert(session.sessionId, 'no isolated session');
-    return { client, session };
+    return { client, session: await createSession(client) };
   } catch (error) {
     await client.stop();
     throw error;
@@ -157,7 +205,7 @@ try {
   assert.deepEqual(await install.exited, [0, null], 'candidate installation failed');
   await mkdir(runtime, { recursive: true, mode: 0o700 });
   const sdkApi = await import(pathToFileURL(sdk).href);
-  const { process: daemon, exited } = own(launchCopilot(copilot));
+  const { process: daemon } = own(launchCopilot(copilot));
   const outside = await startSession(await listeningPort(daemon), sdkApi);
   client = outside.client;
   await route(daemon.pid, null, 1, true);
@@ -173,13 +221,12 @@ try {
   await route(daemon.pid, second.socket, 2, true);
   await assertDirectAttachRefused(second.socket, outside.session, 2);
   console.log('extension resolver stayed sticky and rehomed after confirmed loss');
-  await outside.session.disconnect();
-  await client.stop();
-  client = undefined;
-  daemon.kill();
-  await exited;
 
-  const [init, pane] = await control(second.socket, [initialize, ['window/create', {
+  // Keep the outside daemon on second while a separate daemon launches
+  // under a real receipt from another receiver.
+  const original = serve('original');
+  await ready(original.socket);
+  const [init, pane] = await control(original.socket, [initialize, ['window/create', {
     name: 'copilot-fixture', select: false, idempotency_key: 'copilot-fixture',
     start_directory: '/fixture',
     shell_command: ['/node', '/probe.mjs', '--pane-launch'],
@@ -201,23 +248,21 @@ try {
   }
   const [panePid, panePort] = await paneReady();
   const newer = serve('newer');
-  const readyDeadline = performance.now() + 8000;
-  for (;;) {
-    try {
-      const [ready] = await control(newer.socket, [initialize]);
-      assert.equal(ready.result?.granted_role, 'primary');
-      break;
-    } catch (error) {
-      if (!['ENOENT', 'ECONNREFUSED'].includes(error.code) || performance.now() >= readyDeadline) throw error;
-      await delay(50);
-    }
-  }
+  await ready(newer.socket);
   const inside = await startSession(panePort, sdkApi);
   paneClient = inside.client;
-  await route(panePid, second.socket, 1, false);
-  await assertDirectAttachRefused(second.socket, inside.session, 1);
+  await route(panePid, original.socket, 1, false);
+  const sibling = await createSession(paneClient);
+  assert.notEqual(sibling.sessionId, inside.session.sessionId);
+  await waitForSessionHosts(panePid, [inside.session, sibling]);
+  await route(panePid, original.socket, 1, false);
+  await route(daemon.pid, second.socket, 2, true);
+  await assertDirectAttachRefused(original.socket, inside.session, 1);
+  await sibling.disconnect();
   await inside.session.disconnect();
-  console.log('installed extension preferred the receipt-backed original; direct managed attach RPC refused');
+  await outside.session.disconnect();
+  console.log('two live daemons kept separate routes; two installed session hosts shared the receipt-backed daemon');
+  console.log('direct managed attach RPC refused');
 } finally {
   try { await Promise.all([client?.stop(), paneClient?.stop()]); }
   finally {
