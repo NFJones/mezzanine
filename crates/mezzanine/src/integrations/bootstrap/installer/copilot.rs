@@ -237,6 +237,65 @@ mod tests {
         }
     }
 
+    /// Revision 8 must accept either exact predecessor receipt, including one
+    /// reached by completing a pre-upgrade journal. Authored settings stay inert.
+    #[test]
+    fn bootstrap_copilot_managed_candidate_recovers_both_revision7_variants() {
+        install_product_catalog().unwrap();
+        let old = [false, true]
+            .map(|owned| copilot_artifact::historical_activation_manifest(owned).unwrap());
+        let authored = br#"{/*keep*/"enabledFeatureFlags":{"EXTENSIONS":false},"theme":"dark"}"#;
+        for (owned, previous) in [false, true].into_iter().zip(&old) {
+            let current = copilot_artifact::managed_activation_manifest(owned).unwrap();
+            assert_eq!(current.revision, 8);
+            for boundary in 1..=previous.entries.len() + 1 {
+                let f = Fixture::new((!owned).then_some(authored.as_slice()));
+                let publisher = || Publisher::inspect_private(&f.root, &f.home).unwrap();
+                let accepted =
+                    plan_with_publisher(publisher(), previous, Operation::Install, &[]).unwrap();
+                accepted.fixture_interrupt_after(boundary);
+                assert!(accepted.apply().is_err());
+                let refresh =
+                    plan_with_publisher(publisher(), &current, Operation::Install, &old).unwrap();
+                assert!(refresh.recovery_pending());
+                refresh.apply().unwrap();
+                let bytes = fixture_private_receipt(&f.root, &f.home, "copilot")
+                    .unwrap()
+                    .unwrap();
+                let receipt: Receipt = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(receipt.manifest, current);
+                assert!(!f.journal().exists());
+                if !owned {
+                    assert_eq!(
+                        std::fs::read(f.root.join("settings.json")).unwrap(),
+                        authored
+                    );
+                }
+                plan_with_publisher(publisher(), &current, Operation::Uninstall, &old)
+                    .unwrap()
+                    .apply()
+                    .unwrap();
+                for entry in &current.entries {
+                    if entry.path != "settings.json" {
+                        assert!(!f.root.join(&entry.path).exists());
+                    }
+                }
+                if owned {
+                    let bytes = std::fs::read(f.root.join("settings.json")).unwrap();
+                    assert_eq!(
+                        jsonc::document(&bytes).unwrap(),
+                        serde_json::json!({"enabledFeatureFlags": {}})
+                    );
+                } else {
+                    assert_eq!(
+                        std::fs::read(f.root.join("settings.json")).unwrap(),
+                        authored
+                    );
+                }
+            }
+        }
+    }
+
     /// Missing defaults become exact leaf ownership; repeat is inert and
     /// uninstall removes only the owned leaf after unrelated authored edits.
     #[test]

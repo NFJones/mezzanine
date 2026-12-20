@@ -27,6 +27,40 @@ pub fn activation_manifest(owned: bool) -> Option<Manifest> {
     historical_activation_manifest(owned)
 }
 
+/// Compiled managed graph for installer qualification. Bootstrap continues to
+/// select revision 7 until the receiving server admits managed callbacks.
+pub fn managed_activation_manifest(owned: bool) -> Option<Manifest> {
+    let mut manifest = extension_manifest(
+        8,
+        include_bytes!("copilot_entry.mjs"),
+        include_bytes!("copilot_extension.mjs"),
+        Some(include_bytes!("copilot_lifetime.mjs")),
+        Some(include_bytes!("copilot_usage.mjs")),
+    )?;
+    for (path, bytes) in [
+        (
+            "extensions/mezzanine/copilot_managed.mjs",
+            include_bytes!("copilot_managed.mjs").as_slice(),
+        ),
+        (
+            "extensions/mezzanine/copilot_pairing.mjs",
+            include_bytes!("copilot_pairing.mjs").as_slice(),
+        ),
+        (
+            "extensions/mezzanine/copilot_startup.mjs",
+            include_bytes!("copilot_startup.mjs").as_slice(),
+        ),
+    ] {
+        manifest.entries.push(Entry {
+            path: path.into(),
+            artifact: Artifact::File {
+                bytes: bytes.to_vec(),
+            },
+        });
+    }
+    Some(activation_entry(manifest, owned))
+}
+
 /// Both revision-7 variants predate managed route selection. Their lifetime
 /// and usage bytes are identical to revision 6; entry/client are distinct.
 pub fn historical_activation_manifest(owned: bool) -> Option<Manifest> {
@@ -106,8 +140,12 @@ fn extension_manifest(
     lifetime: Option<&[u8]>,
     usage: Option<&[u8]>,
 ) -> Option<Manifest> {
-    let mut manifest = historical_lifecycle_manifest()?;
-    manifest.revision = revision;
+    let command = if revision == 8 {
+        "copilot-route-hook"
+    } else {
+        "copilot-hook"
+    };
+    let mut manifest = build(revision, LIFECYCLE_EVENTS, command)?;
     for (path, bytes) in [
         ("extensions/mezzanine/extension.mjs", entry),
         ("extensions/mezzanine/copilot_extension.mjs", client),
@@ -150,28 +188,31 @@ fn extension_manifest(
 
 /// Reconstructs exact revision2 hook bytes without the new extension graph.
 pub fn historical_lifecycle_manifest() -> Option<Manifest> {
-    build(
-        2,
-        &[
-            "sessionStart",
-            "userPromptSubmitted",
-            "preToolUse",
-            "postToolUse",
-            "notification",
-            "agentStop",
-            "errorOccurred",
-            "sessionEnd",
-        ],
-    )
+    build(2, LIFECYCLE_EVENTS, "copilot-hook")
 }
+
+const LIFECYCLE_EVENTS: &[&str] = &[
+    "sessionStart",
+    "userPromptSubmitted",
+    "preToolUse",
+    "postToolUse",
+    "notification",
+    "agentStop",
+    "errorOccurred",
+    "sessionEnd",
+];
 
 /// Reconstructs exact revision1 bytes independently of new event deployment.
 pub fn historical_manifest() -> Option<Manifest> {
-    build(1, &["sessionStart", "agentStop", "sessionEnd"])
+    build(
+        1,
+        &["sessionStart", "agentStop", "sessionEnd"],
+        "copilot-hook",
+    )
 }
 
 /// Literal reviewed event lists alone determine artifact authority and revision.
-fn build(revision: u32, events: &[&str]) -> Option<Manifest> {
+fn build(revision: u32, events: &[&str], command: &str) -> Option<Manifest> {
     let helper = std::env::current_exe().ok()?;
     let helper_text = helper.to_str()?;
     if !helper.is_absolute()
@@ -185,7 +226,7 @@ fn build(revision: u32, events: &[&str]) -> Option<Manifest> {
         hooks.insert(
             (*event).into(),
             serde_json::json!([{"type":"command","exec":helper_text,
-            "args":["copilot-hook",event],"timeoutSec":1}]),
+            "args":[command,event],"timeoutSec":1}]),
         );
     }
     Some(Manifest {
