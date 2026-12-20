@@ -305,6 +305,24 @@ async fn external_copilot_attachment_is_native_and_time_inert() {
             observer.observed_at,
         )
     };
+    // An otherwise-qualified direct writer cannot opt into managed mode by
+    // supplying a pairing generation, even for its own enrolled session.
+    let mut paired_connection = connection.clone();
+    let paired = serde_json::json!({
+        "jsonrpc": "2.0", "id": "paired-refusal",
+        "method": "agent/external/copilot-paired-attach",
+        "params": {"pairing_generation": 1, "external_session_id": "session-a"},
+    });
+    let reply = fixture
+        .service
+        .dispatch_runtime_control_body_for_connection(&paired.to_string(), &mut paired_connection);
+    let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(reply["id"], "paired-refusal");
+    assert_eq!(
+        reply["error"]["message"],
+        "paired Copilot callback requires bounded async native admission"
+    );
+    assert!(reply.get("result").is_none());
     for _ in 0..2 {
         let work = fixture
             .service

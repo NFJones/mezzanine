@@ -18,6 +18,7 @@ mod configuration;
 pub(crate) use configuration::StagedAuditRestore;
 mod context;
 mod context_records;
+mod copilot_paired_wire;
 mod external_agents;
 mod external_enrollment;
 mod external_presentation;
@@ -1368,6 +1369,10 @@ impl RuntimeSessionService {
                 return runtime_json_rpc_error("null", error.kind(), error.message());
             }
         };
+
+        if let Some(result) = copilot_paired_wire::reject_without_admission(&request) {
+            return result;
+        }
 
         if matches!(
             request.method.as_str(),
