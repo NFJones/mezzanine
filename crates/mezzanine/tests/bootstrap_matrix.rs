@@ -8,10 +8,9 @@ use std::path::{Path, PathBuf};
 /// by observation itself. New locks/journals/roots or content writes are visible.
 type Observation = (PathBuf, u64, u32, i64, i64, Option<Vec<u8>>);
 
-/// Deliberate independent pin to the current compiled OpenCode manifest. Earlier
-/// settled-receipt work advances it to15; historical7..10 byte/layout fixtures below
-/// remain independently frozen and must upgrade to this exact revision.
-const CURRENT_OPENCODE_REVISION: u64 = 15;
+/// Deliberate independent pin to the current compiled OpenCode manifest.
+/// Historical byte/layout fixtures below must upgrade to this exact revision.
+const CURRENT_OPENCODE_REVISION: u64 = 16;
 
 /// Returns bounded fixture observations for exact read-only comparisons.
 fn snapshot(root: &Path) -> Vec<Observation> {
@@ -111,6 +110,12 @@ fn bootstrap_binary_upgrades_historical_opencode_layouts() {
             for entry in entries {
                 let path = entry["path"].as_str().unwrap().to_owned();
                 let frozen = match path.as_str() {
+                    "plugins/mezzanine/opencode_tui.mjs" => {
+                        let bytes = mez_harness_adapters::history::opencode_tui_v15();
+                        std::fs::write(vendor.join(&path), &bytes).unwrap();
+                        entry["artifact"] = serde_json::json!({"File":{"bytes":bytes}});
+                        continue;
+                    }
                     "plugins/mezzanine/persistent_client.mjs" => Some(if revision == 10 {
                         mez_harness_adapters::assets::PERSISTENT_CLIENT_PRE_RESUME
                     } else if revision == 7 {

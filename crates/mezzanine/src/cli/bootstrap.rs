@@ -493,7 +493,7 @@ mod tests {
         assert_eq!(tree_snapshot(&home.0), before);
         let installed = invoke(&[]);
         assert_eq!(installed["result"], "installed");
-        assert_eq!(installed["manifest_revision"], 15);
+        assert_eq!(installed["manifest_revision"], 16);
         assert!(
             installed["changed_paths"]
                 .as_array()

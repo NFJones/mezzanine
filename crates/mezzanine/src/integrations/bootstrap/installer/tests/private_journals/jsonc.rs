@@ -13,7 +13,9 @@ fn bootstrap_jsonc_review_transitions_recover_and_reject_ambiguous_ownership() {
     let current = crate::integrations::bootstrap::compiled_manifest("opencode", None).unwrap();
     let old = crate::integrations::bootstrap::opencode_artifact::historical_manifest();
     for nested in [false, true] {
-        for boundary in 1..=if nested { 2 } else { 5 } {
+        // The historical transition also replaces the pre-usage TUI module.
+        let expected_changes = if nested { 2 } else { 6 };
+        for boundary in 1..=expected_changes {
             let fixture = Fixture::new();
             if nested {
                 fs::write(
@@ -45,7 +47,7 @@ fn bootstrap_jsonc_review_transitions_recover_and_reject_ambiguous_ownership() {
                 .unwrap();
             }
             let accepted = fixture.plan(&current, Operation::Install).unwrap();
-            assert_eq!(accepted.changes().len(), if nested { 2 } else { 5 });
+            assert_eq!(accepted.changes().len(), expected_changes);
             accepted.fixture_interrupt_after(boundary);
             assert!(accepted.apply().is_err());
             assert!(recover_private(&fixture.root, &fixture.home, &current).unwrap());
