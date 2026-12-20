@@ -116,7 +116,10 @@ test("native Copilot route prefers the receipt's original server over a newer se
 test("native Copilot relinker retains a classic callback until its exact durable ACK", nativeOnly,
   () => qualifyStickyRoute(false, true));
 
-async function qualifyStickyRoute(withReceipt, hook = false) {
+test("native Copilot route refuses pane launch markers without a receipt", nativeOnly,
+  () => qualifyStickyRoute(false, false, true));
+
+async function qualifyStickyRoute(withReceipt, hook = false, missingReceipt = false) {
   const root = await mkdtemp("/tmp/mez-cpr-");
   const servers = [], connections = new Set(), requests = [];
   const callbacks = [];
@@ -207,11 +210,20 @@ async function qualifyStickyRoute(withReceipt, hook = false) {
     }
     child = spawn(daemon, ["--server", "--port", "0", "--managed-server", process.env.MEZ_TEST_PEER_HELPER, home], {
       env: { HOME: home, MEZ_TMPDIR: root, MEZ_TEST_REPEAT_ROUTE: "1",
-        ...(original ? { MEZ_PAIRING: JSON.stringify(original) } : {}) },
+        ...(original ? { MEZ_PAIRING: JSON.stringify(original) } : {}),
+        ...(missingReceipt ? { MEZ_PANE: "%1" } : {}) },
       stdio: ["pipe", "pipe", "inherit"],
     });
     exited = once(child, "close");
     const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+    if (missingReceipt) {
+      await addServer("initial", 10);
+      child.stdin.end("r");
+      assert.equal((await lines.next()).done, true, "missing receipt must not produce a route or fallback reply");
+      assert.deepEqual(await exited, [1, null]);
+      assert.deepEqual(requests, [], "refusal must precede endpoint probes");
+      return;
+    }
     async function probe() {
       child.stdin.write("r");
       const { value } = await lines.next();

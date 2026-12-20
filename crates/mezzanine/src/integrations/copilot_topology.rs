@@ -72,8 +72,20 @@ fn no_original_route(daemon: &ProcessParentIdentity) -> Result<PairingRoute> {
         }
         Ok(first.map(|entry| OsString::from_vec(entry.value.to_vec())))
     };
-    if read_path(harness_pairing::ENV_VAR.as_bytes())?.is_some() {
-        return Err(unavailable());
+    // A launch that still advertises a Mez pane is not evidence of a daemon
+    // started outside Mez. Missing proof must not turn into a new pairing.
+    for marker in [
+        harness_pairing::ENV_VAR.as_bytes(),
+        b"MEZ",
+        b"MEZ_SESSION",
+        b"MEZ_WINDOW",
+        b"MEZ_PANE",
+    ] {
+        if read_path(marker)?.is_some() {
+            return Err(MezError::forbidden(
+                "Copilot launch association unavailable",
+            ));
+        }
     }
     let home = PathBuf::from(read_path(b"HOME")?.ok_or_else(unavailable)?);
     if !home.is_absolute() {
