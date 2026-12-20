@@ -74,7 +74,8 @@ pub(crate) fn launch_route(
         })
     };
     if let Some(envelope) = observed {
-        let route = PairingRoute::from_envelope(envelope);
+        let mut route = PairingRoute::from_envelope(envelope);
+        route.require_native_server = true;
         if !matches_root(&route.root) {
             return Err(MezError::forbidden("Copilot launch root mismatch"));
         }

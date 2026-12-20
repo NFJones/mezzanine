@@ -808,6 +808,7 @@ async fn probe_server_body(
     body: &str,
     expected_uid: u32,
     expected_root_digest: Option<&str>,
+    require_native_server: bool,
 ) -> ProbeOutcome {
     let frame = crate::control::encode_control_body(body);
     tokio::time::timeout(Duration::from_millis(500), async {
@@ -824,9 +825,18 @@ async fn probe_server_body(
             Err(_) => return ProbeOutcome::Transient,
         };
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        if crate::runtime::authenticated_unix_peer_uid(stream.as_raw_fd(), expected_uid).is_err() {
+        let origin = if require_native_server {
+            match crate::runtime::capture_unix_origin(stream.as_raw_fd(), expected_uid) {
+                Ok(origin) => Some(origin),
+                Err(_) => return ProbeOutcome::Rejected,
+            }
+        } else if crate::runtime::authenticated_unix_peer_uid(stream.as_raw_fd(), expected_uid)
+            .is_err()
+        {
             return ProbeOutcome::Rejected;
-        }
+        } else {
+            None
+        };
         if stream.write_all(&frame).await.is_err() {
             return ProbeOutcome::Transient;
         }
@@ -882,6 +892,23 @@ async fn probe_server_body(
             {
                 return ProbeOutcome::Rejected;
             }
+            // A claimed ID cannot turn a response from a different socket
+            // owner into evidence that the original server was replaced.
+            if let Some(origin) = &origin {
+                let Ok(identity) = origin.reobserve() else {
+                    return ProbeOutcome::Transient;
+                };
+                if reply.server_instance
+                    != server_instance_id(
+                        identity.process_id,
+                        identity.start_token,
+                        &reply.session_id,
+                        reply.created_at_unix_seconds,
+                    )
+                {
+                    return ProbeOutcome::Rejected;
+                }
+            }
             return ProbeOutcome::Reachable(reply);
         }
     })
@@ -893,7 +920,7 @@ pub(crate) async fn probe_server(socket: &Path, token: &str, expected_uid: u32) 
     let Ok(body) = probe_body(token) else {
         return ProbeOutcome::Rejected;
     };
-    probe_server_body(socket, &body, expected_uid, None).await
+    probe_server_body(socket, &body, expected_uid, None, false).await
 }
 
 /// Probes an original receipt-bearing server while requiring the exact
@@ -910,7 +937,7 @@ pub(crate) async fn probe_server_with_root(
     let Ok(body) = probe_body(token) else {
         return ProbeOutcome::Rejected;
     };
-    probe_server_body(socket, &body, expected_uid, expected_root_digest).await
+    probe_server_body(socket, &body, expected_uid, expected_root_digest, false).await
 }
 
 /// Probes one candidate server for a preexisting persistent daemon without a
@@ -927,7 +954,14 @@ pub(crate) async fn probe_server_no_original(
     let Ok(body) = no_original_probe_body() else {
         return ProbeOutcome::Rejected;
     };
-    probe_server_body(socket, &body, expected_uid, Some(expected_root_digest)).await
+    probe_server_body(
+        socket,
+        &body,
+        expected_uid,
+        Some(expected_root_digest),
+        false,
+    )
+    .await
 }
 
 #[derive(Debug, Clone)]
@@ -938,6 +972,8 @@ pub(crate) struct PairingRoute {
     pub(crate) original_server: Option<String>,
     pub(crate) original_socket: Option<String>,
     pub(crate) root_digest: Option<String>,
+    /// Require the Linux socket-origin lifetime for every probe in this route.
+    pub(crate) require_native_server: bool,
 }
 
 impl PairingRoute {
@@ -951,6 +987,7 @@ impl PairingRoute {
             original_server: Some(envelope.original_server.clone()),
             original_socket: Some(envelope.original_socket.clone()),
             root_digest: Some(root_digest),
+            require_native_server: false,
         }
     }
 
@@ -968,9 +1005,12 @@ impl PairingRoute {
         runtime_root: PathBuf,
         daemon: &ProcessParentIdentity,
     ) -> Self {
-        Self::no_original_in_domain(root, runtime_root, daemon, |root, uid, daemon| {
-            no_original_token("copilot-no-original-pairing/1", root, uid, daemon)
-        })
+        let mut route =
+            Self::no_original_in_domain(root, runtime_root, daemon, |root, uid, daemon| {
+                no_original_token("copilot-no-original-pairing/1", root, uid, daemon)
+            });
+        route.require_native_server = true;
+        route
     }
 
     fn no_original_in_domain(
@@ -992,6 +1032,7 @@ impl PairingRoute {
             original_server: None,
             original_socket: None,
             root_digest: Some(root_digest),
+            require_native_server: false,
         }
     }
 
@@ -1070,6 +1111,24 @@ pub(crate) enum PairedSelection {
 }
 
 async fn probe_route_candidate(socket: &Path, route: &PairingRoute, uid: u32) -> ProbeOutcome {
+    if route.require_native_server {
+        let Some(root_digest) = route
+            .root_digest
+            .as_deref()
+            .filter(|digest| valid_root_digest(digest))
+        else {
+            return ProbeOutcome::Rejected;
+        };
+        let body = if route.is_no_original() {
+            no_original_probe_body()
+        } else {
+            probe_body(&route.token)
+        };
+        let Ok(body) = body else {
+            return ProbeOutcome::Rejected;
+        };
+        return probe_server_body(socket, &body, uid, Some(root_digest), true).await;
+    }
     if route.is_no_original() {
         probe_server_no_original(
             socket,

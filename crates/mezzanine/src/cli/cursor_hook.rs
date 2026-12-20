@@ -783,6 +783,7 @@ mod tests {
             original_server: None,
             original_socket: None,
             root_digest: None,
+            require_native_server: false,
         };
         let observation =
             serde_json::json!({"external_session_id": "s", "generation_id": "turn-b"});

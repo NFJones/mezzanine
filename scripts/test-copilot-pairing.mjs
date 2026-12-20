@@ -119,7 +119,10 @@ test("native Copilot relinker retains a classic callback until its exact durable
 test("native Copilot route refuses pane launch markers without a receipt", nativeOnly,
   () => qualifyStickyRoute(false, false, true));
 
-async function qualifyStickyRoute(withReceipt, hook = false, missingReceipt = false) {
+test("native Copilot route refuses a probe with the wrong native birth", nativeOnly,
+  () => qualifyStickyRoute(true, false, false, true));
+
+async function qualifyStickyRoute(withReceipt, hook = false, missingReceipt = false, wrongBirth = false) {
   const root = await mkdtemp("/tmp/mez-cpr-");
   const servers = [], connections = new Set(), requests = [];
   const callbacks = [];
@@ -188,9 +191,11 @@ async function qualifyStickyRoute(withReceipt, hook = false, missingReceipt = fa
           if (endpoint.stalled) return;
           const body = JSON.stringify({ jsonrpc: "2.0", id: "pairing-probe", result: {
             protocol: "mezzanine-harness-pairing/1",
-            server_instance: original && id === original.session ? original.original_server : instanceFor(id, started),
+            server_instance: endpoint.wrongBirth ? `${process.pid}:${start + 1}:${id}:${started}`
+              : original && id === original.session ? original.original_server : instanceFor(id, started),
             original_server: original?.original_server ?? id, original_socket: original?.original_socket ?? socket,
-            started_at_unix_seconds: started, created_at_unix_seconds: started,
+            started_at_unix_seconds: started,
+            created_at_unix_seconds: original && id === original.session && !endpoint.wrongBirth ? created : started,
             session_id: id, config_root_digest: digest,
           } });
           peer.end(`Content-Length: ${Buffer.byteLength(body)}\r\nContent-Type: application/vnd.mezzanine.control+json; version=1\r\n\r\n${body}`);
@@ -209,6 +214,9 @@ async function qualifyStickyRoute(withReceipt, hook = false, missingReceipt = fa
     if (original) {
       first = await addServer("initial", 10);
       second = await addServer("successor", 20);
+      // Same UID, valid metadata, wrong native birth: it is not evidence
+      // that the original has disappeared, and must not select the successor.
+      first.wrongBirth = wrongBirth;
     }
     child = spawn(daemon, ["--server", "--port", "0", "--managed-server", process.env.MEZ_TEST_PEER_HELPER, home], {
       env: { HOME: home, MEZ_TMPDIR: root, MEZ_TEST_REPEAT_ROUTE: "1",
@@ -231,6 +239,13 @@ async function qualifyStickyRoute(withReceipt, hook = false, missingReceipt = fa
       const { value } = await lines.next();
       assert(value, "native route helper did not return a reply");
       return decodeCopilotPairingRoute(`${value}\n`);
+    }
+    if (wrongBirth) {
+      child.stdin.end("r");
+      assert.equal((await lines.next()).done, true);
+      assert.deepEqual(await exited, [1, null]);
+      assert.equal(requests.length, 1, "wrong native identity must not trigger failover");
+      return;
     }
     if (hook) {
       child.stdin.write("h");
