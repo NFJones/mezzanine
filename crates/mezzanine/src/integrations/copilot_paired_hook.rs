@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) const METHOD: &str = "agent/external/copilot-paired-hook";
 pub(crate) const RECEIPT_PROTOCOL: &str = "copilot-paired-hook/1";
+/// The fixed native writer mode, shared by dispatch, spawn, and qualification.
+pub(crate) const RELINKER_COMMAND: &std::ffi::CStr = c"copilot-pairing-worker";
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]

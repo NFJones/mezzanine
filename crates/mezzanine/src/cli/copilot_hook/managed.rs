@@ -3,7 +3,7 @@
 //! enrollment authority. Only a matching durable ACK retires an entry.
 
 use super::{MezError, Observation, Result, pairing, project, read_input_from};
-use crate::integrations::copilot_paired_hook::{HookEvent, HookReceipt, METHOD};
+use crate::integrations::copilot_paired_hook::{HookEvent, HookReceipt, METHOD, RELINKER_COMMAND};
 use crate::integrations::harness_pairing::{self, PairingRoute, PairingState, SpoolAppendError};
 use crate::runtime::current_effective_uid;
 use mez_mux::process::ProcessParentIdentity;
@@ -13,7 +13,6 @@ use std::path::Path;
 use std::time::Duration;
 
 const RPC_ID: &str = "copilot-paired-hook";
-const WORKER: &std::ffi::CStr = c"copilot-pairing-worker";
 const PROBE_BUDGET: Duration = Duration::from_secs(2);
 
 impl From<Observation> for HookEvent {
@@ -100,7 +99,7 @@ pub(super) fn observe(event: &str, daemon: &ProcessParentIdentity) {
             },
         );
     }
-    harness_pairing::spawn_pairing_worker(&route.root, uid, daemon, WORKER);
+    harness_pairing::spawn_pairing_worker(&route.root, uid, daemon, RELINKER_COMMAND);
 }
 
 pub(super) fn run_worker() -> u8 {

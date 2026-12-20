@@ -7,6 +7,8 @@
 //! and output never modifies approval, context, continuation or vendor behavior.
 
 use super::{Args, MezError, Result, SocketSelection, Write};
+use crate::integrations::copilot_paired_hook::RELINKER_COMMAND;
+use std::os::unix::ffi::OsStrExt;
 use std::time::{Duration, Instant};
 
 mod managed;
@@ -37,7 +39,7 @@ pub(crate) fn run_internal_process(arguments: &[std::ffi::OsString]) -> Option<u
     if arguments.len() == 2 && arguments[1] == "copilot-pairing-route" {
         return Some(u8::from(pairing::print_extension_route().is_err()));
     }
-    if arguments.len() == 2 && arguments[1] == "copilot-pairing-worker" {
+    if arguments.len() == 2 && arguments[1].as_bytes() == RELINKER_COMMAND.to_bytes() {
         return Some(managed::run_worker());
     }
     if arguments.len() != 3
