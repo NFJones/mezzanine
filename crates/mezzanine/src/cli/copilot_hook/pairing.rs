@@ -2,16 +2,10 @@
 //! the extension remains the writer and the receiving server owns admission.
 
 use super::{MezError, Result, Write};
-use crate::config::ConfigPaths;
 use crate::integrations::copilot_topology;
 use crate::integrations::harness_pairing::{self, PairedSelection, PairingRoute, PairingState};
-use crate::runtime::{RuntimeEnv, current_effective_uid, default_socket_directory};
-use mez_mux::process::{
-    ProcessParentIdentity, process_environment_for_pid, process_parent_identity_for_pid,
-};
-use std::ffi::OsString;
-use std::os::unix::ffi::OsStringExt;
-use std::path::PathBuf;
+use crate::runtime::current_effective_uid;
+use mez_mux::process::{ProcessParentIdentity, process_parent_identity_for_pid};
 use std::time::Duration;
 
 /// This helper is spawned directly by the extension, which is itself a daemon
@@ -72,56 +66,7 @@ pub(super) fn route_context(daemon: &ProcessParentIdentity) -> Result<PairingRou
     if inherited != observed {
         return Err(MezError::forbidden("Copilot launch association mismatch"));
     }
-    if let Some(envelope) = observed {
-        let route = PairingRoute::from_envelope(&envelope);
-        let receipt = harness_pairing::read_receipt(&route.root, &envelope.token)?;
-        if receipt.uid != current_effective_uid()
-            || receipt.original_server != envelope.original_server
-            || receipt.original_socket != envelope.original_socket
-            || receipt.session != envelope.session
-            || receipt.window != envelope.window
-            || receipt.pane != envelope.pane
-        {
-            return Err(MezError::forbidden("Copilot launch receipt mismatch"));
-        }
-        return Ok(route);
-    }
-    no_original_route(daemon)
-}
-
-/// A preexisting daemon selects its own roots. The extension and resolver may
-/// run with a different environment and cannot choose the daemon's namespace.
-fn no_original_route(daemon: &ProcessParentIdentity) -> Result<PairingRoute> {
-    let unavailable = || MezError::forbidden("Copilot daemon startup paths unavailable");
-    let environment = process_environment_for_pid(daemon.process_id).ok_or_else(unavailable)?;
-    let read_path = |key: &[u8]| -> Result<Option<OsString>> {
-        let mut matches = environment.iter().filter(|entry| entry.key == key);
-        let first = matches.next();
-        if matches.next().is_some() {
-            return Err(unavailable());
-        }
-        Ok(first.map(|entry| OsString::from_vec(entry.value.to_vec())))
-    };
-    // Recheck absence in the same observation as the path selectors.
-    if read_path(harness_pairing::ENV_VAR.as_bytes())?.is_some() {
-        return Err(unavailable());
-    }
-    let home = PathBuf::from(read_path(b"HOME")?.ok_or_else(unavailable)?);
-    if !home.is_absolute() {
-        return Err(unavailable());
-    }
-    let paths = ConfigPaths::from_home(home);
-    let runtime = default_socket_directory(&RuntimeEnv {
-        mez_tmpdir: read_path(b"MEZ_TMPDIR")?,
-        xdg_runtime_dir: read_path(b"XDG_RUNTIME_DIR")?,
-        tmpdir: read_path(b"TMPDIR")?,
-        uid: current_effective_uid(),
-    })?;
-    Ok(PairingRoute::copilot_no_original(
-        paths.root().to_path_buf(),
-        runtime.path,
-        daemon,
-    ))
+    copilot_topology::launch_route(daemon, observed.as_ref(), None)
 }
 
 /// Only the fixed helper dispositions and routing data cross stdout. The

@@ -4,7 +4,86 @@
 //! ancestry, a connected writer, or control/accounting authority. Raw argv is
 //! never retained or emitted.
 
-use mez_mux::process::ProcessParentIdentity;
+use super::harness_pairing::{self, LaunchEnvelope, PairingRoute};
+use crate::config::ConfigPaths;
+use crate::error::{MezError, Result};
+use crate::runtime::{RuntimeEnv, current_effective_uid, default_socket_directory};
+use mez_mux::process::{ProcessParentIdentity, process_environment_for_pid};
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
+
+/// Resolve observed launch evidence, optionally constrained to the receiving
+/// server's config root. This is route verification, not writer admission.
+pub(crate) fn launch_route(
+    daemon: &ProcessParentIdentity,
+    observed: Option<&LaunchEnvelope>,
+    expected_root: Option<&Path>,
+) -> Result<PairingRoute> {
+    let matches_root = |root: &Path| {
+        expected_root.is_none_or(|expected| {
+            root.to_str()
+                .is_some_and(|root| harness_pairing::same_root(root, expected))
+        })
+    };
+    if let Some(envelope) = observed {
+        let route = PairingRoute::from_envelope(envelope);
+        if !matches_root(&route.root) {
+            return Err(MezError::forbidden("Copilot launch root mismatch"));
+        }
+        let receipt =
+            harness_pairing::read_receipt(expected_root.unwrap_or(&route.root), &envelope.token)?;
+        if receipt.uid != current_effective_uid()
+            || receipt.original_server != envelope.original_server
+            || receipt.original_socket != envelope.original_socket
+            || receipt.session != envelope.session
+            || receipt.window != envelope.window
+            || receipt.pane != envelope.pane
+        {
+            return Err(MezError::forbidden("Copilot launch receipt mismatch"));
+        }
+        return Ok(route);
+    }
+    let route = no_original_route(daemon)?;
+    if !matches_root(&route.root) {
+        return Err(MezError::forbidden("Copilot launch root mismatch"));
+    }
+    Ok(route)
+}
+
+/// A preexisting daemon selects its roots from its own startup environment,
+/// not the helper's or the receiving server's environment.
+fn no_original_route(daemon: &ProcessParentIdentity) -> Result<PairingRoute> {
+    let unavailable = || MezError::forbidden("Copilot daemon startup paths unavailable");
+    let environment = process_environment_for_pid(daemon.process_id).ok_or_else(unavailable)?;
+    let read_path = |key: &[u8]| -> Result<Option<OsString>> {
+        let mut matches = environment.iter().filter(|entry| entry.key == key);
+        let first = matches.next();
+        if matches.next().is_some() {
+            return Err(unavailable());
+        }
+        Ok(first.map(|entry| OsString::from_vec(entry.value.to_vec())))
+    };
+    if read_path(harness_pairing::ENV_VAR.as_bytes())?.is_some() {
+        return Err(unavailable());
+    }
+    let home = PathBuf::from(read_path(b"HOME")?.ok_or_else(unavailable)?);
+    if !home.is_absolute() {
+        return Err(unavailable());
+    }
+    let paths = ConfigPaths::from_home(home);
+    let runtime = default_socket_directory(&RuntimeEnv {
+        mez_tmpdir: read_path(b"MEZ_TMPDIR")?,
+        xdg_runtime_dir: read_path(b"XDG_RUNTIME_DIR")?,
+        tmpdir: read_path(b"TMPDIR")?,
+        uid: current_effective_uid(),
+    })?;
+    Ok(PairingRoute::copilot_no_original(
+        paths.root().to_path_buf(),
+        runtime.path,
+        daemon,
+    ))
+}
 
 /// Positive classification requires the observed process incarnation, local
 /// ownership, and the native executable, not just a matching argument prefix.
@@ -75,6 +154,46 @@ fn observed_managed_server(pid: u32) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copilot_launch_route_requires_matching_root_and_receipt() {
+        use std::os::unix::fs::DirBuilderExt;
+
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let path =
+            std::env::temp_dir().join(format!("mez-copilot-root-{:032x}", rand::random::<u128>()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .unwrap();
+        let fixture = Fixture(path);
+        let root = fixture.0.as_path();
+        let socket = root.join("control.sock");
+        let server_pid = std::process::id();
+        let start = harness_pairing::current_process_start_token(server_pid);
+        let raw = harness_pairing::create_launch_envelope(
+            root, root, &socket, "fixture", "@1", "%1", "server", server_pid, start, 1,
+        )
+        .unwrap();
+        let envelope = harness_pairing::parse_envelope(&raw).unwrap();
+        let daemon = ProcessParentIdentity {
+            process_id: server_pid,
+            parent_process_id: 0,
+            start_token: start,
+        };
+        let route = launch_route(&daemon, Some(&envelope), Some(root)).unwrap();
+        assert_eq!(route.original_server.as_deref(), Some("server"));
+        assert!(!route.is_no_original());
+        assert!(launch_route(&daemon, Some(&envelope), Some(&root.join("other"))).is_err());
+        let mut mismatched = envelope;
+        mismatched.pane = "%2".into();
+        assert!(launch_route(&daemon, Some(&mismatched), Some(root)).is_err());
+    }
 
     #[test]
     fn copilot_topology_distinguishes_managed_launch_from_user_arguments() {
