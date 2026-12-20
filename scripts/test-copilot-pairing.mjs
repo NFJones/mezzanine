@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import test from "node:test";
 import { decodeCopilotPairingRoute, resolveCopilotPairingRoute } from "../crates/mez-harness-adapters/src/copilot_pairing.mjs";
+import { selectCopilotStartup } from "../crates/mez-harness-adapters/src/copilot_startup.mjs";
 
 test("Copilot route replies are exact immutable routing hints", () => {
   for (const status of ["waiting", "not-managed"]) {
@@ -40,6 +41,29 @@ test("Copilot route replies reject malformed, private, and ambiguous fields", ()
 test("Copilot resolver does not launch a cancelled or unqualified helper", async () => {
   assert.equal(await resolveCopilotPairingRoute("relative"), undefined);
   assert.equal(await resolveCopilotPairingRoute(process.execPath, AbortSignal.abort()), undefined);
+});
+
+test("only a successful not-managed reply allows checking ordinary hints", async () => {
+  const root = await mkdtemp("/tmp/mez-cpr-start-");
+  try {
+    for (const [name, output, exit, expected] of [
+      ["ordinary", '{"status":"not-managed"}', 0, "not-managed"],
+      ["waiting", '{"status":"waiting"}', 0, "waiting"],
+      ["paired", '{"generation":2,"socket":"/fixture/control.sock","status":"paired"}', 0, "paired"],
+      ["refused", '{"status":"not-managed"}', 1, undefined],
+      ["malformed", '{"status":"not-managed","extra":true}', 0, undefined],
+      ["empty", "", 0, undefined],
+    ]) {
+      const peerHelper = join(root, name);
+      await writeFile(peerHelper, `#!/bin/sh\n[ "$#" -eq 1 ] && [ "$1" = copilot-pairing-route ] || exit 2\nprintf '%s\\n' '${output}'\nexit ${exit}\n`, { mode: 0o700 });
+      let checks = 0;
+      const route = await selectCopilotStartup({ peerHelper, ordinaryConfigured: () => { checks++; return true; } });
+      assert.equal(route?.status, expected, name);
+      assert.equal(checks, Number(expected === "not-managed"), name);
+    }
+    assert.equal(await selectCopilotStartup({ peerHelper: join(root, "ordinary"), ordinaryConfigured: () => false }), undefined);
+    assert.equal(await selectCopilotStartup({ peerHelper: join(root, "missing"), ordinaryConfigured: () => assert.fail("unavailable helper consulted pane hints") }), undefined);
+  } finally { await rm(root, { recursive: true, force: true }); }
 });
 
 test("fixed native resolver remains neutral outside managed ancestry", {
