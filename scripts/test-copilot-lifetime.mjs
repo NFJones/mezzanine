@@ -4,7 +4,7 @@
  */
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createCopilotPulseLifetime, createCopilotStartupAttachment } from "../crates/mezzanine/src/integrations/bootstrap/copilot_lifetime.mjs";
+import { createCopilotPulseLifetime, createCopilotStartupAttachment } from "../crates/mez-harness-adapters/src/copilot_lifetime.mjs";
 
 /** One owned fake timer records actual setup/teardown, without changing clocks. */
 function clock() {

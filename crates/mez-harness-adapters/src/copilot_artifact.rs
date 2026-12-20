@@ -29,7 +29,9 @@ pub fn activation_manifest(owned: bool) -> Option<Manifest> {
         include_bytes!("copilot_entry.mjs"),
         include_bytes!("copilot_extension.mjs"),
         Some(include_bytes!("copilot_lifetime.mjs")),
-        Some(include_bytes!("copilot_usage.mjs")),
+        // Revisions 6 and 7 shipped identical usage reporter bytes. Do not
+        // deploy the managed handoff reporter under the same revision.
+        Some(include_bytes!("history/copilot_usage_v6.mjs")),
     )?;
     if owned {
         manifest.entries.push(Entry {

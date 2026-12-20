@@ -56,21 +56,26 @@ export function projectCopilotUsage(event) {
  */
 export function createCopilotUsageReporter({ send, gap, setTimeout, clearTimeout } = {}) {
   const queue = [], reasons = new Map();
-  let stopped = false, qualified = false, busy = false, timer;
+  let stopped = false, qualified = false, busy = false, retry, generation = 1;
   const note = reason => {
     if (gaps.includes(reason) && !reasons.has(reason)) reasons.set(reason, { attempts: 0, done: false });
+  };
+  const clearRetry = () => {
+    const pending = retry;
+    retry = undefined;
+    try { if (pending) clearTimeout(pending.timer); } catch { /* private teardown */ }
   };
   const stop = () => {
     stopped = true;
     queue.length = 0;
-    try { if (timer !== undefined) clearTimeout(timer); } catch { /* private teardown */ }
-    timer = undefined;
+    clearRetry();
   };
   const pump = async () => {
-    if (stopped || !qualified || busy || timer !== undefined) return;
+    if (stopped || !qualified || busy || retry !== undefined) return;
     const reason = [...reasons].find(([, state]) => !state.done && state.attempts < 3);
     const item = reason ? undefined : queue[0];
     if (!reason && !item) return;
+    const issuedGeneration = generation;
     busy = true;
     let reply;
     try {
@@ -79,21 +84,39 @@ export function createCopilotUsageReporter({ send, gap, setTimeout, clearTimeout
     } catch { /* unavailable delivery never affects provider behavior */ }
     finally { busy = false; }
     if (stopped) return;
+    if (issuedGeneration !== generation) {
+      // Do not adopt a stale reply or reset the exact report's attempt cap.
+      if (item?.attempts === 3) {
+        queue.shift();
+        note("delivery-unavailable");
+      }
+      void pump();
+      return;
+    }
     if (reply?.terminal === true) { note("observer-lost"); stop(); return; }
-    let retry;
+    let retryNeeded;
     if (reason) {
       reason[1].done = reply?.observed === true && reply.reason === reason[0];
-      retry = !reason[1].done && reason[1].attempts < 3;
+      retryNeeded = !reason[1].done && reason[1].attempts < 3;
     } else {
       const accepted = reply?.accepted === true && reply.durable === true;
-      retry = !accepted && item.attempts < 3;
-      if (!retry) {
+      retryNeeded = !accepted && item.attempts < 3;
+      if (!retryNeeded) {
         queue.shift();
         if (!accepted) note("delivery-unavailable");
       }
     }
-    if (retry) {
-      try { timer = setTimeout(() => { timer = undefined; void pump(); }, 500); timer?.unref?.(); }
+    if (retryNeeded) {
+      const pending = {};
+      retry = pending;
+      try {
+        pending.timer = setTimeout(() => {
+          if (retry !== pending) return;
+          retry = undefined;
+          void pump();
+        }, 500);
+        pending.timer?.unref?.();
+      }
       catch { stop(); }
     } else void pump();
   };
@@ -109,9 +132,17 @@ export function createCopilotUsageReporter({ send, gap, setTimeout, clearTimeout
       else queue.push({ report, attempts: 0 });
       void pump();
     },
-    /** First actual positive ACK of any pulse tick enables delivery once. */
-    acknowledgePulse(reply, sequence) {
-      if (stopped || qualified || reply?.observed !== true || reply.sequence !== sequence
+    /** Fence the previous observer without discarding or reprojecting reports. */
+    suspendForHandoff(next) {
+      if (stopped || !Number.isSafeInteger(next) || next <= generation) return;
+      generation = next;
+      qualified = false;
+      clearRetry();
+    },
+    /** A positive pulse qualifies only the observer generation that sent it. */
+    acknowledgePulse(reply, sequence, observedGeneration = 1) {
+      if (stopped || qualified || observedGeneration !== generation
+          || reply?.observed !== true || reply.sequence !== sequence
           || !Number.isSafeInteger(sequence) || sequence <= 0 || typeof reply.changed !== "boolean") return;
       qualified = true;
       void pump();

@@ -8,7 +8,7 @@ import { createServer } from "node:net";
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
-import { attachCopilotObserver, pulseCopilotObserver, reportCopilotTerminal, reportCopilotUsageGap, copilotRoutingConfigured } from "../crates/mezzanine/src/integrations/bootstrap/copilot_extension.mjs";
+import { attachCopilotObserver, pulseCopilotObserver, reportCopilotTerminal, reportCopilotUsageGap, copilotRoutingConfigured } from "../crates/mez-harness-adapters/src/copilot_extension.mjs";
 
 const type = "application/vnd.mezzanine.control+json; version=1";
 const peerHelper = process.env.MEZ_TEST_PEER_HELPER;

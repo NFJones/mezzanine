@@ -455,6 +455,22 @@ fn standalone_codex_hook_is_neutral_without_home_or_configuration() {
     }
 }
 
+/// A launch hint alone cannot start managed Copilot discovery from an ordinary
+/// caller. This checks the real early helper entry without HOME or a vendor.
+#[test]
+fn standalone_copilot_pairing_route_requires_managed_ancestry() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_mez"))
+        .arg("copilot-pairing-route")
+        .env_clear()
+        .env("MEZ_PAIRING", "invalid fixture association")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"{\"status\":\"not-managed\"}\n");
+    assert!(output.stderr.is_empty());
+}
+
 /// The real binary's fixed harness-event mode must not resolve global runtime
 /// CPU config before reading bounded stdin and emitting neutral output. Empty
 /// environment/no route is unavailable telemetry, not a vendor failure.

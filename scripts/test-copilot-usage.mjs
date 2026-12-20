@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { setImmediate as settle } from "node:timers/promises";
-import { projectCopilotUsage, createCopilotUsageReporter } from "../crates/mezzanine/src/integrations/bootstrap/copilot_usage.mjs";
+import { projectCopilotUsage, createCopilotUsageReporter } from "../crates/mez-harness-adapters/src/copilot_usage.mjs";
 
 const event = (extra = {}) => ({ type: "assistant.usage", agentId: "child", data: {
   accounting: { sourceSessionId: "source-a", sequence: 1, usageId: "usage-a" },
@@ -92,6 +92,52 @@ test("Copilot waits for a real positive pulse ACK on any tick", async () => {
   f.reporter.stop();
 });
 
+/** A route change must retain the original report and require fresh pulse proof.
+ * A terminal refusal from the old route must not stop the new observer.
+ */
+test("Copilot parks immutable reports during observer handoff", async () => {
+  let finish;
+  let sends = 0;
+  const f = fixture(() => ++sends === 1 ? new Promise(resolve => { finish = resolve; }) : durable);
+  f.reporter.observe(event());
+  f.reporter.acknowledgePulse(ack, 1, 1);
+  await settle();
+  assert.equal(f.reports.length, 1);
+  f.reporter.suspendForHandoff(2);
+  f.reporter.acknowledgePulse(ack, 1, 1);
+  finish({ terminal: true });
+  await settle();
+  assert.equal(f.reports.length, 1);
+  assert.equal(f.timers.size, 0);
+  f.reporter.acknowledgePulse(ack, 1, 2);
+  await settle();
+  assert.equal(f.reports.length, 2);
+  assert.equal(f.reports[0], f.reports[1]);
+  assert.equal(f.timers.size, 0);
+  f.reporter.stop();
+});
+
+test("a stale Copilot retry callback cannot release the current handoff timer", async () => {
+  const f = fixture(async () => undefined);
+  f.reporter.observe(event());
+  f.reporter.acknowledgePulse(ack, 1);
+  await settle();
+  const [stale] = f.timers.values();
+  assert.equal(f.reports.length, 1);
+  f.reporter.suspendForHandoff(2);
+  f.reporter.acknowledgePulse(ack, 1, 2);
+  await settle();
+  assert.equal(f.reports.length, 2);
+  assert.equal(f.timers.size, 1);
+  stale();
+  await settle();
+  assert.equal(f.reports.length, 2);
+  await f.retry();
+  assert.equal(f.reports.length, 3);
+  assert.deepEqual(f.gaps, ["delivery-unavailable"]);
+  f.reporter.stop();
+});
+
 /** Ambiguous delivery retries the same frozen object at most3 times, then emits
  * one fixed sticky gap without any provider retry or arbitrary diagnostic text.
  */
@@ -168,7 +214,7 @@ test("Copilot global entry neither imports nor joins SDK outside Mez", async () 
     await mkdir(sdk, { recursive: true });
     await writeFile(join(sdk, "package.json"), JSON.stringify({ type: "module", exports: { "./extension": "./extension.mjs" } }));
     await writeFile(join(sdk, "extension.mjs"), 'process.stdout.write("UNEXPECTED_SDK_IMPORT"); export async function joinSession(){process.stdout.write("UNEXPECTED_SDK_JOIN");}');
-    const source = new URL("../crates/mezzanine/src/integrations/bootstrap/", import.meta.url);
+    const source = new URL("../crates/mez-harness-adapters/src/", import.meta.url);
     for (const name of ["copilot_entry.mjs", "copilot_extension.mjs", "copilot_lifetime.mjs", "copilot_usage.mjs"]) {
       await copyFile(new URL(name, source), join(root, name));
     }

@@ -9,6 +9,8 @@
 use super::{Args, MezError, Result, SocketSelection, Write};
 use std::time::{Duration, Instant};
 
+mod pairing;
+
 /// Literal supported classic event names, not SDK or permissionRequest aliases.
 const EVENTS: &[&str] = &[
     "sessionStart",
@@ -29,8 +31,11 @@ pub(super) struct CopilotHookArgs {
     pub(super) event: String,
 }
 
-/// Recognizes exact argv before HOME/config/CPU startup; no discovery fallback.
+/// Recognizes fixed internal commands before the normal CLI startup.
 pub(crate) fn run_internal_process(arguments: &[std::ffi::OsString]) -> Option<u8> {
+    if arguments.len() == 2 && arguments[1] == "copilot-pairing-route" {
+        return Some(u8::from(pairing::print_extension_route().is_err()));
+    }
     if arguments.len() != 3
         || arguments[1] != "copilot-hook"
         || !arguments[2]
