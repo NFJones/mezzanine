@@ -3,8 +3,8 @@
 //! Product crates consume these constants instead of embedding private copies,
 //! so one owner controls every installed byte string.
 
-pub const COPILOT_ENTRY: &[u8] = include_bytes!("copilot_entry.mjs");
-pub const COPILOT_EXTENSION: &[u8] = include_bytes!("copilot_extension.mjs");
+pub const COPILOT_ENTRY: &[u8] = include_bytes!("history/copilot_entry_v7.mjs");
+pub const COPILOT_EXTENSION: &[u8] = include_bytes!("history/copilot_extension_v7.mjs");
 pub const COPILOT_LIFETIME: &[u8] = include_bytes!("copilot_lifetime.mjs");
 pub const COPILOT_USAGE: &[u8] = include_bytes!("copilot_usage.mjs");
 pub const OPENCODE_ENTRY: &[u8] = include_bytes!("opencode_entry.mjs");

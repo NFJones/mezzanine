@@ -1,8 +1,12 @@
 /** Offline tests for the fixed managed-server route helper protocol. */
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
+import { execFile, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { once } from "node:events";
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import test from "node:test";
@@ -75,6 +79,94 @@ test("native managed server waits in its own startup namespace", {
     assert.equal((await readdir(join(config, "harness-pairing", "state"))).length, 1);
     assert.deepEqual(await readdir(other), []);
   } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("native Copilot route stays sticky through a timeout and rehomes after loss", {
+  skip: process.platform !== "linux" || !process.env.MEZ_TEST_PEER_HELPER,
+}, async () => {
+  const root = await mkdtemp("/tmp/mez-cpr-");
+  const servers = [], connections = new Set(), requests = [];
+  let child, exited;
+  try {
+    const daemon = join(root, "copilot");
+    const fixture = fileURLToPath(new URL("./fixtures/copilot-managed-route.c", import.meta.url));
+    await promisify(execFile)("cc", ["-Wall", "-Wextra", "-Werror", "-o", daemon, fixture], { timeout: 10000 });
+    const home = join(root, "home"), config = join(home, ".config", "mezzanine");
+    const runtime = join(root, `mez-${process.geteuid()}`);
+    await mkdir(config, { recursive: true, mode: 0o700 });
+    await mkdir(runtime, { mode: 0o700 });
+    const length = Buffer.alloc(8);
+    length.writeBigUInt64BE(BigInt(Buffer.byteLength(config)));
+    const digest = createHash("sha256").update("harness-pairing-root/1").update(length).update(config).digest("hex");
+    const rows = [];
+    async function addServer(id, started) {
+      const socket = join(runtime, `${id}.sock`);
+      const endpoint = { socket, stalled: false };
+      const server = createServer(peer => {
+        connections.add(peer);
+        peer.on("close", () => connections.delete(peer));
+        peer.on("error", () => {});
+        let frame = Buffer.alloc(0);
+        const receive = chunk => {
+          frame = Buffer.concat([frame, chunk]);
+          const end = frame.indexOf("\r\n\r\n");
+          if (end < 0) return;
+          const length = Number(/^Content-Length: (\d+)/i.exec(frame.toString())?.[1]);
+          if (!length || frame.length < end + 4 + length) return;
+          peer.off("data", receive);
+          requests.push(JSON.parse(frame.subarray(end + 4, end + 4 + length)));
+          if (endpoint.stalled) return;
+          const body = JSON.stringify({ jsonrpc: "2.0", id: "pairing-probe", result: {
+            protocol: "mezzanine-harness-pairing/1", server_instance: id, original_server: id,
+            original_socket: socket, started_at_unix_seconds: started, created_at_unix_seconds: started,
+            session_id: id, config_root_digest: digest,
+          } });
+          peer.end(`Content-Length: ${Buffer.byteLength(body)}\r\nContent-Type: application/vnd.mezzanine.control+json; version=1\r\n\r\n${body}`);
+        };
+        peer.on("data", receive);
+      });
+      servers.push(server);
+      server.listen(socket);
+      await once(server, "listening");
+      rows.push([2, 2, id, id, "running", socket, started, "", 1, 0, 0, 16, false, "", 80, 24].join("\t"));
+      await writeFile(join(runtime, "sessions.tsv"), `${rows.join("\n")}\n`, { mode: 0o600 });
+      endpoint.close = () => new Promise(resolve => server.close(resolve));
+      return endpoint;
+    }
+    child = spawn(daemon, ["--server", "--port", "0", "--managed-server", process.env.MEZ_TEST_PEER_HELPER, home], {
+      env: { HOME: home, MEZ_TMPDIR: root, MEZ_TEST_REPEAT_ROUTE: "1" },
+      stdio: ["pipe", "pipe", "inherit"],
+    });
+    exited = once(child, "close");
+    const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+    async function probe() {
+      child.stdin.write("r");
+      const { value } = await lines.next();
+      assert(value, "native route helper did not return a reply");
+      return decodeCopilotPairingRoute(`${value}\n`);
+    }
+    assert.deepEqual(await probe(), { status: "waiting" });
+    const first = await addServer("initial", 10);
+    assert.deepEqual(await probe(), { status: "paired", socket: first.socket, generation: 1 });
+    const second = await addServer("successor", 20);
+    assert.deepEqual(await probe(), { status: "paired", socket: first.socket, generation: 1 });
+    first.stalled = true;
+    assert.deepEqual(await probe(), { status: "waiting" });
+    await first.close();
+    assert.deepEqual(await probe(), { status: "paired", socket: second.socket, generation: 2 });
+    assert.equal(requests.length, 4);
+    for (const request of requests) assert.deepEqual(request, {
+      jsonrpc: "2.0", id: "pairing-probe", method: "agent/external/pairing-probe", params: { no_original: true },
+    });
+    child.stdin.end();
+    assert.deepEqual(await exited, [0, null]);
+  } finally {
+    child?.stdin.end();
+    for (const peer of connections) peer.destroy();
+    await Promise.all(servers.filter(server => server.listening).map(server => new Promise(resolve => server.close(resolve))));
+    if (exited) await exited;
     await rm(root, { recursive: true, force: true });
   }
 });

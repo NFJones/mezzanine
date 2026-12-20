@@ -5,8 +5,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-int main(int argc, char **argv) {
-    if (argc != 7) return 2;
+static int resolve(char **argv) {
     pid_t writer = fork();
     if (writer < 0) return 3;
     if (writer == 0) {
@@ -28,4 +27,16 @@ int main(int argc, char **argv) {
     pid_t result;
     do { result = waitpid(writer, &status, 0); } while (result < 0 && errno == EINTR);
     return result == writer && WIFEXITED(status) ? WEXITSTATUS(status) : 8;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 7) return 2;
+    if (getenv("MEZ_TEST_REPEAT_ROUTE") == NULL) return resolve(argv);
+    char request;
+    while (read(STDIN_FILENO, &request, 1) == 1) {
+        if (request != 'r') return 2;
+        int status = resolve(argv);
+        if (status != 0) return status;
+    }
+    return 0;
 }

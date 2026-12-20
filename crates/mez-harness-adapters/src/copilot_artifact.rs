@@ -24,15 +24,23 @@ pub fn manifest() -> Option<Manifest> {
 /// Exact current graph with or without ownership of the missing user flag.
 /// Authored values are selected without a settings entry, never adopted.
 pub fn activation_manifest(owned: bool) -> Option<Manifest> {
-    let mut manifest = extension_manifest(
+    historical_activation_manifest(owned)
+}
+
+/// Both revision-7 variants predate managed route selection. Their lifetime
+/// and usage bytes are identical to revision 6; entry/client are distinct.
+pub fn historical_activation_manifest(owned: bool) -> Option<Manifest> {
+    let manifest = extension_manifest(
         7,
-        include_bytes!("copilot_entry.mjs"),
-        include_bytes!("copilot_extension.mjs"),
-        Some(include_bytes!("copilot_lifetime.mjs")),
-        // Revisions 6 and 7 shipped identical usage reporter bytes. Do not
-        // deploy the managed handoff reporter under the same revision.
+        include_bytes!("history/copilot_entry_v7.mjs"),
+        include_bytes!("history/copilot_extension_v7.mjs"),
+        Some(include_bytes!("history/copilot_lifetime_v6.mjs")),
         Some(include_bytes!("history/copilot_usage_v6.mjs")),
     )?;
+    Some(activation_entry(manifest, owned))
+}
+
+fn activation_entry(mut manifest: Manifest, owned: bool) -> Manifest {
     if owned {
         manifest.entries.push(Entry {
             path: "settings.json".into(),
@@ -42,7 +50,7 @@ pub fn activation_manifest(owned: bool) -> Option<Manifest> {
             },
         });
     }
-    Some(manifest)
+    manifest
 }
 
 /// Frozen revision6 graph before exact missing-default activation ownership.
@@ -325,6 +333,44 @@ mod tests {
         ] {
             let Artifact::File { bytes } = &old.entries[index].artifact else {
                 panic!("frozen source");
+            };
+            let actual = sha2::Sha256::digest(bytes)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    /// Recognize both exact predecessor receipts without adopting authored settings.
+    #[test]
+    fn bootstrap_copilot_activation_history_uses_frozen_revision7_bytes() {
+        use sha2::Digest;
+        let authored = historical_activation_manifest(false).unwrap();
+        let owned = historical_activation_manifest(true).unwrap();
+        assert_eq!(authored.revision, 7);
+        assert_eq!(owned.revision, 7);
+        assert_eq!(authored.entries.len(), 6);
+        assert_eq!(owned.entries.len(), 7);
+        assert_eq!(authored.entries, owned.entries[..6]);
+        assert_eq!(
+            owned.entries[6],
+            Entry {
+                path: "settings.json".into(),
+                artifact: Artifact::JsoncBoolEntry {
+                    pointer: "/enabledFeatureFlags/EXTENSIONS".into(),
+                    value: true,
+                },
+            }
+        );
+        for (entry, expected) in authored.entries[1..5].iter().zip([
+            "0f407f2feaf23e826224607c3959adf08d95f3a52ee255cf528d3ccec40e0481",
+            "490b28b7776d5de358285f750bcb12bc9036bdc05259e467b7ff4f50d477be8e",
+            "8e9a3a42deb36100de3a7ecfbbc657a5c5032e44d13a7a30b11cea500128e408",
+            "2b1a061ea889a297d6ceb59dfb51cf01097cba9e5e84792a1b8dceb5c09dd04c",
+        ]) {
+            let Artifact::File { bytes } = &entry.artifact else {
+                panic!("frozen source file");
             };
             let actual = sha2::Sha256::digest(bytes)
                 .iter()

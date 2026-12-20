@@ -215,8 +215,8 @@ test("Copilot global entry neither imports nor joins SDK outside Mez", async () 
     await writeFile(join(sdk, "package.json"), JSON.stringify({ type: "module", exports: { "./extension": "./extension.mjs" } }));
     await writeFile(join(sdk, "extension.mjs"), 'process.stdout.write("UNEXPECTED_SDK_IMPORT"); export async function joinSession(){process.stdout.write("UNEXPECTED_SDK_JOIN");}');
     const source = new URL("../crates/mez-harness-adapters/src/", import.meta.url);
-    for (const name of ["copilot_entry.mjs", "copilot_extension.mjs", "copilot_lifetime.mjs", "copilot_usage.mjs"]) {
-      await copyFile(new URL(name, source), join(root, name));
+    for (const [name, revision] of [["entry", 7], ["extension", 7], ["lifetime", 6], ["usage", 6]]) {
+      await copyFile(new URL(`history/copilot_${name}_v${revision}.mjs`, source), join(root, `copilot_${name}.mjs`));
     }
     await writeFile(join(root, "peer_helper.mjs"), 'export const peerHelper = "/not-used";');
     for (const env of [{}, { MEZ: "relative", MEZ_PANE: "%1" }, { MEZ: "/tmp/control.sock", MEZ_PANE: "untrusted" }]) {
