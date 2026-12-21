@@ -203,6 +203,29 @@ async fn installed_cursor_paired_handoff(
             ))
             .unwrap();
     }
+    let receiver_fault = full_spool.then(|| {
+        use crate::runtime::control::cursor_paired::CursorIdentityReadFault;
+        let stage = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+        fixture
+            .service
+            .control
+            .cursor_paired_mut()
+            .identity_read_fault = Some(CursorIdentityReadFault {
+            daemon_pid: creator.process_id,
+            stage: stage.clone(),
+        });
+        stage
+    });
+    let read_queue = || {
+        crate::integrations::harness_pairing::read_spool_payloads(
+            &config,
+            uid,
+            creator.process_id,
+            creator.start_token,
+        )
+        .unwrap()
+    };
+    let original_queue = receiver_fault.as_ref().map(|_| read_queue());
     let service = std::mem::replace(&mut fixture.service, RuntimeServiceFixture::new().build());
     let (handle, actor) =
         AsyncRuntimeSessionActor::new(service, AsyncRuntimeActorConfig::default()).unwrap();
@@ -222,6 +245,17 @@ async fn installed_cursor_paired_handoff(
         let delivered = tokio::time::timeout(Duration::from_secs(8), async {
             if full_spool || project_scope {
                 send_start(&mut fixture.socket).await;
+            }
+            if let (Some(stage), Some(original_queue)) = (&receiver_fault, &original_queue) {
+                use std::sync::atomic::Ordering::SeqCst;
+                assert_eq!(original_queue.len(), 64);
+                for (blocked, resume) in [(2, 3), (5, 6)] {
+                    while stage.load(SeqCst) != blocked {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    assert_eq!(&read_queue(), original_queue);
+                    stage.store(resume, SeqCst);
+                }
             }
             loop {
                 let pending = std::fs::read_dir(&spool).unwrap().any(|entry| {

@@ -704,6 +704,31 @@ impl Drop for WorkerLock {
     }
 }
 
+enum RelinkDaemonState {
+    Current,
+    Unconfirmed,
+    Gone,
+}
+
+fn relink_daemon_state(
+    root: &Path,
+    uid: u32,
+    daemon: &ProcessParentIdentity,
+    observed: Option<ProcessParentIdentity>,
+) -> RelinkDaemonState {
+    let pid = daemon.process_id;
+    let start = daemon.start_token;
+    if observed.is_some_and(|identity| identity.process_id == pid && identity.start_token == start)
+    {
+        RelinkDaemonState::Current
+    } else if harness_pairing::incarnation_is_gone_with_identity(pid, start, observed) {
+        let _ = std::fs::remove_dir_all(harness_pairing::spool_directory(root, uid, pid, start));
+        RelinkDaemonState::Gone
+    } else {
+        RelinkDaemonState::Unconfirmed
+    }
+}
+
 async fn run_pairing_worker() -> Result<()> {
     let daemon =
         worker_daemon().ok_or_else(|| MezError::forbidden("pairing worker daemon unavailable"))?;
@@ -745,13 +770,19 @@ async fn run_pairing_worker() -> Result<()> {
         if tokio::time::Instant::now() >= deadline {
             break;
         }
-        if !harness_pairing::process_matches_identity(daemon.process_id, daemon.start_token) {
-            let spool =
-                harness_pairing::spool_directory(&root, uid, daemon.process_id, daemon.start_token);
-            if spool.exists() {
-                let _ = std::fs::remove_dir_all(spool);
+        let observed = mez_mux::process::process_parent_identity_for_pid(daemon.process_id);
+        match relink_daemon_state(&root, uid, &daemon, observed) {
+            RelinkDaemonState::Current => {}
+            RelinkDaemonState::Gone => break,
+            RelinkDaemonState::Unconfirmed => {
+                // Do not deliver or discard queued work without native proof.
+                idle_since = None;
+                tokio::time::sleep_until(
+                    deadline.min(tokio::time::Instant::now() + Duration::from_millis(100)),
+                )
+                .await;
+                continue;
             }
-            break;
         }
         let entries = harness_pairing::read_spool_payloads(
             &root,
@@ -787,6 +818,74 @@ async fn run_pairing_worker() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cursor_relink_preserves_queued_callbacks_until_daemon_loss_is_confirmed() {
+        struct SpoolRoot(PathBuf);
+        impl Drop for SpoolRoot {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        use std::os::unix::fs::DirBuilderExt;
+        let pid = std::process::id();
+        let daemon = mez_mux::process::process_parent_identity_for_pid(pid).unwrap();
+        let uid = crate::runtime::current_effective_uid();
+        let root = std::env::temp_dir().join(format!(
+            "mez-cursor-relink-{pid}-{:x}",
+            rand::random::<u64>()
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let root = SpoolRoot(root);
+        let replacement = ProcessParentIdentity {
+            start_token: daemon.start_token + 1,
+            ..daemon
+        };
+        let mut queued = Vec::new();
+        for event in ["sessionStart", "sessionEnd"] {
+            let observation = serde_json::json!({"external_session_id": "s", "event": event});
+            let path = harness_pairing::write_spool_payload(
+                &root.0,
+                uid,
+                pid,
+                daemon.start_token,
+                &observation,
+            )
+            .unwrap();
+            queued.push((path.clone(), std::fs::read(path).unwrap()));
+        }
+        let other = harness_pairing::write_spool_payload(
+            &root.0,
+            uid,
+            pid,
+            replacement.start_token,
+            &serde_json::json!({"external_session_id": "other", "event": "sessionStart"}),
+        )
+        .unwrap();
+
+        assert!(matches!(
+            relink_daemon_state(&root.0, uid, &daemon, None),
+            RelinkDaemonState::Unconfirmed
+        ));
+        assert!(matches!(
+            relink_daemon_state(&root.0, uid, &daemon, Some(daemon)),
+            RelinkDaemonState::Current
+        ));
+        for (path, bytes) in &queued {
+            assert_eq!(&std::fs::read(path).unwrap(), bytes);
+        }
+        assert!(matches!(
+            relink_daemon_state(&root.0, uid, &daemon, Some(replacement)),
+            RelinkDaemonState::Gone
+        ));
+        assert!(queued.iter().all(|(path, _)| !path.exists()));
+        assert!(other.is_file());
+    }
 
     #[test]
     fn cursor_hook_ack_requires_the_same_route_event_and_turn() {

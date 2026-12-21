@@ -52,14 +52,19 @@ fn classify(arguments: &[Vec<u8>]) -> Option<CursorTopology> {
 /// Returns only an inert topology from Linux's complete argument record.
 /// Darwin can conservatively refuse a topology, not positively select one.
 pub(crate) fn observed(pid: u32) -> Option<CursorTopology> {
+    observe(pid).flatten()
+}
+
+/// Distinguishes unavailable arguments from observed, unsupported arguments.
+pub(crate) fn observe(pid: u32) -> Option<Option<CursorTopology>> {
     #[cfg(target_os = "linux")]
     {
-        mez_mux::process::classify_linux_process_arguments(pid, classify).flatten()
+        mez_mux::process::classify_linux_process_arguments(pid, classify)
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = pid;
-        None
+        Some(None)
     }
 }
 

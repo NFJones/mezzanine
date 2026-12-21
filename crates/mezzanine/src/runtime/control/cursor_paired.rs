@@ -8,7 +8,7 @@
 //! expense is fabricated.
 
 use super::external_agents::text;
-use super::server_paired::{current_server_instance, verify_no_original_ingress, verify_receipt};
+use super::server_paired::{current_server_instance, peer_uid};
 use super::*;
 use crate::control::JsonRpcRequest;
 use crate::error::MezErrorKind;
@@ -101,6 +101,40 @@ pub(super) struct CursorPairedBinding {
 #[derive(Debug, Default)]
 pub(super) struct CursorPairedRegistry {
     pub(super) bindings: BTreeMap<String, CursorPairedBinding>,
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) identity_read_fault: Option<CursorIdentityReadFault>,
+}
+
+/// Fixture-only fault on the daemon stat read, never on the helper's read.
+#[cfg(all(test, target_os = "linux"))]
+#[derive(Debug, Clone)]
+pub(super) struct CursorIdentityReadFault {
+    pub(super) daemon_pid: u32,
+    pub(super) stage: std::sync::Arc<std::sync::atomic::AtomicU8>,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl CursorIdentityReadFault {
+    fn blocks(&self, pid: u32, precommit: bool) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        if pid != self.daemon_pid {
+            return false;
+        }
+        // Block two or more attempts at each stage so the fixture can observe
+        // retention after the relinker has already received a failed reply.
+        let (first, last) = if precommit { (3, 5) } else { (0, 2) };
+        let stage = self.stage.load(SeqCst);
+        if !(first..=last).contains(&stage) {
+            return false;
+        }
+        if stage < last {
+            let _ = self
+                .stage
+                .compare_exchange(stage, stage + 1, SeqCst, SeqCst);
+        }
+        true
+    }
 }
 
 impl CursorPairedBinding {
@@ -120,7 +154,9 @@ impl CursorPairedBinding {
 
 fn classify_cursor_daemon(daemon_pid: u32) -> Result<&'static str> {
     use cursor_topology::CursorTopology;
-    match cursor_topology::observed(daemon_pid) {
+    match cursor_topology::observe(daemon_pid)
+        .ok_or_else(|| MezError::invalid_state("Cursor daemon topology unreadable"))?
+    {
         Some(CursorTopology::Persist) => Ok("persist"),
         Some(CursorTopology::Worker) => Ok("worker"),
         Some(CursorTopology::Acp) => Ok("acp"),
@@ -132,25 +168,23 @@ fn classify_cursor_daemon(daemon_pid: u32) -> Result<&'static str> {
 
 fn verify_cursor_daemon(
     origin: &crate::runtime::UnixOriginProcess,
+    read_identity: impl Fn(u32) -> Option<ProcessParentIdentity>,
 ) -> Result<(ProcessParentIdentity, &'static str)> {
-    let helper = mez_mux::process::process_parent_identity_for_pid(origin.identity.process_id)
-        .ok_or_else(|| MezError::forbidden("Cursor helper process unavailable"))?;
-    if helper.process_id != origin.identity.process_id
-        || helper.start_token != origin.identity.start_token
-        || helper.parent_process_id == 0
-    {
+    let read = |pid| {
+        read_identity(pid)
+            .ok_or_else(|| MezError::invalid_state("Cursor process identity unreadable"))
+    };
+    let helper = read(origin.identity.process_id)?;
+    if helper != origin.identity || helper.parent_process_id == 0 {
         return Err(MezError::forbidden("Cursor helper process changed"));
     }
     let daemon_pid = helper.parent_process_id;
-    let daemon = mez_mux::process::process_parent_identity_for_pid(daemon_pid)
-        .ok_or_else(|| MezError::forbidden("Cursor persistent daemon unavailable"))?;
+    let daemon = read(daemon_pid)?;
     if daemon.process_id != daemon_pid {
         return Err(MezError::forbidden("Cursor persistent daemon changed"));
     }
     let topology = classify_cursor_daemon(daemon_pid)?;
-    if mez_mux::process::process_parent_identity_for_pid(origin.identity.process_id) != Some(helper)
-        || mez_mux::process::process_parent_identity_for_pid(daemon_pid) != Some(daemon)
-    {
+    if read(origin.identity.process_id)? != helper || read(daemon_pid)? != daemon {
         return Err(MezError::forbidden("Cursor persistent daemon changed"));
     }
     Ok((daemon, topology))
@@ -323,16 +357,9 @@ impl RuntimeSessionService {
         let has_token = params
             .get("launch_token")
             .is_some_and(|value| !value.is_null());
-        let (uid, receipt) = match (has_token, no_original) {
-            (true, false) => {
-                let token = text(&params, "launch_token", 64)?;
-                let (uid, receipt) = verify_receipt(self, connection, &token)?;
-                (uid, Some(receipt))
-            }
-            (false, true) => {
-                let uid = verify_no_original_ingress(self, connection)?;
-                (uid, None)
-            }
+        let token = match (has_token, no_original) {
+            (true, false) => Some(text(&params, "launch_token", 64)?),
+            (false, true) => None,
             _ => {
                 return Err(MezError::invalid_args(
                     "paired Cursor requires a launch token or no-original marker",
@@ -349,12 +376,44 @@ impl RuntimeSessionService {
         if claimed_server != server_instance {
             return Err(MezError::forbidden("paired server instance unavailable"));
         }
+        let uid = peer_uid(connection)?;
         let origin = connection
             .unix_origin()
             .filter(|origin| origin.uid() == uid && origin.writer_confirmed())
             .ok_or_else(|| MezError::forbidden("paired hook writer unavailable"))?
             .clone();
-        let (daemon, topology) = verify_cursor_daemon(&origin)?;
+        origin
+            .reobserve()
+            .map_err(|_| MezError::invalid_state("Cursor writer evidence unavailable"))?;
+        let config_root = self
+            .integration
+            .config_root()
+            .ok_or_else(|| MezError::invalid_state("paired Cursor config root unavailable"))?
+            .to_path_buf();
+        let receipt = token
+            .as_deref()
+            .map(|token| harness_pairing::read_receipt(&config_root, token))
+            .transpose()?;
+        if let Some(receipt) = &receipt
+            && (receipt.uid != uid || !harness_pairing::same_root(&receipt.root, &config_root))
+        {
+            return Err(MezError::forbidden("launch receipt owner unavailable"));
+        }
+        #[cfg(all(test, target_os = "linux"))]
+        let identity_read_fault = self.control.cursor_paired().identity_read_fault.clone();
+        #[cfg(not(all(test, target_os = "linux")))]
+        let read_identity = |_precommit| mez_mux::process::process_parent_identity_for_pid;
+        #[cfg(all(test, target_os = "linux"))]
+        let read_identity = |precommit| {
+            let fault = identity_read_fault.as_ref();
+            move |pid| {
+                if fault.is_some_and(|fault| fault.blocks(pid, precommit)) {
+                    return None;
+                }
+                mez_mux::process::process_parent_identity_for_pid(pid)
+            }
+        };
+        let (daemon, topology) = verify_cursor_daemon(&origin, read_identity(false))?;
         let session = text(&params, "external_session_id", 128)?;
         if session
             .bytes()
@@ -451,16 +510,6 @@ impl RuntimeSessionService {
             }
         }
 
-        let config_root = self
-            .integration
-            .config_root()
-            .ok_or_else(|| MezError::invalid_state("paired Cursor config root unavailable"))?
-            .to_path_buf();
-        if let Some(receipt) = &receipt
-            && !harness_pairing::same_root(&receipt.root, &config_root)
-        {
-            return Err(MezError::forbidden("launch receipt owner unavailable"));
-        }
         let _transaction = harness_pairing::try_route_lock(&config_root, uid, &daemon)?
             .ok_or_else(|| MezError::rate_limited("Cursor route transaction busy"))?;
         let root_digest = harness_pairing::root_digest(&config_root);
@@ -706,11 +755,12 @@ impl RuntimeSessionService {
         // Daemon reparenting is allowed; changing its incarnation or mode is not.
         origin
             .reobserve()
-            .map_err(|_| MezError::forbidden("Cursor paired helper changed during settlement"))?;
-        let (observed_daemon, observed_topology) = verify_cursor_daemon(&origin)?;
+            .map_err(|_| MezError::invalid_state("Cursor writer evidence unavailable"))?;
+        let (observed_daemon, observed_topology) =
+            verify_cursor_daemon(&origin, read_identity(true))?;
         let daemon_lifetime = origin
             .capture_parent()
-            .map_err(|_| MezError::forbidden("Cursor paired daemon lifetime unavailable"))?;
+            .map_err(|_| MezError::invalid_state("Cursor paired daemon lifetime unavailable"))?;
         if observed_daemon.process_id != daemon.process_id
             || observed_daemon.start_token != daemon.start_token
             || daemon_lifetime.identity.process_id != daemon.process_id
@@ -735,11 +785,19 @@ impl RuntimeSessionService {
             }
             _ => false,
         };
-        if !launch_matches || !daemon_lifetime.is_live() || origin.reobserve().is_err() {
+        if !launch_matches {
             return Err(MezError::forbidden(
                 "Cursor daemon launch association changed",
             ));
         }
+        if !daemon_lifetime.is_live() {
+            return Err(MezError::invalid_state(
+                "Cursor paired daemon lifetime unavailable",
+            ));
+        }
+        origin
+            .reobserve()
+            .map_err(|_| MezError::invalid_state("Cursor writer evidence unavailable"))?;
         harness_pairing::write_source_state(&state_path, &state)?;
 
         let mut response = if state.ended {

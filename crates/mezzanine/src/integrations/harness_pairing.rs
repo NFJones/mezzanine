@@ -338,7 +338,8 @@ pub(crate) fn parse_envelope(raw: &str) -> Result<LaunchEnvelope> {
 /// must independently retain and recheck the exact daemon lifetime.
 pub(crate) fn observed_launch_envelope(pid: u32) -> Result<Option<LaunchEnvelope>> {
     let unavailable = || MezError::forbidden("Cursor daemon launch association unavailable");
-    let entries = mez_mux::process::process_environment_for_pid(pid).ok_or_else(unavailable)?;
+    let entries = mez_mux::process::process_environment_for_pid(pid)
+        .ok_or_else(|| MezError::invalid_state("Cursor daemon launch evidence unreadable"))?;
     let mut associations = entries
         .iter()
         .filter(|entry| entry.key == ENV_VAR.as_bytes());
@@ -1447,7 +1448,7 @@ fn incarnation_is_gone(pid: u32, start: u64) -> bool {
     )
 }
 
-fn incarnation_is_gone_with_identity(
+pub(crate) fn incarnation_is_gone_with_identity(
     pid: u32,
     start: u64,
     identity: Option<ProcessParentIdentity>,

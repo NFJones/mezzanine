@@ -1077,7 +1077,8 @@ native incarnation and reply writer. Before sending a paired callback it MUST
 check that the connected peer matches the selected incarnation. Only that
 peer's qualified reply MAY settle the queued callback.
 The helper MAY retry normalized callbacks from an owner-private bounded spool;
-loss of coverage MUST NOT trigger transcript or provider replay. Session labels
+inconclusive daemon identity MUST pause delivery without discarding the spool.
+Loss of coverage MUST NOT trigger transcript or provider replay. Session labels
 scope lifecycle within a daemon and MUST NOT grant pane or project authority.
 If a session label is reused after retirement without distinct claim evidence,
 it MUST NOT revive the retired session. The direct interactive contract above
