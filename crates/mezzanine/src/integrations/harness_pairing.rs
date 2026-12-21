@@ -1426,8 +1426,8 @@ pub(crate) fn process_matches_identity(pid: u32, start: u64) -> bool {
         .is_some_and(|identity| identity.process_id == pid && identity.start_token == start)
 }
 
-pub(crate) fn groom_dead_pairing_records(root: &Path, uid: u32) {
-    for directory in [
+fn pairing_record_directories(root: &Path) -> [PathBuf; 8] {
+    [
         state_directory(root),
         root.join("harness-pairing").join("diagnostics"),
         root.join("harness-pairing").join("workers"),
@@ -1436,7 +1436,54 @@ pub(crate) fn groom_dead_pairing_records(root: &Path, uid: u32) {
         root.join("harness-pairing").join("cursor-relink"),
         root.join("harness-pairing").join("copilot-relink"),
         root.join("harness-pairing").join("copilot-wake"),
-    ] {
+    ]
+}
+
+fn incarnation_is_gone(pid: u32, start: u64) -> bool {
+    incarnation_is_gone_with_identity(
+        pid,
+        start,
+        mez_mux::process::process_parent_identity_for_pid(pid),
+    )
+}
+
+fn incarnation_is_gone_with_identity(
+    pid: u32,
+    start: u64,
+    identity: Option<ProcessParentIdentity>,
+) -> bool {
+    if let Some(identity) = identity {
+        return identity.start_token != start;
+    }
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // An unreadable native record isn't exit evidence. A zero-signal probe
+    // does not alter the process; only ESRCH confirms absence.
+    pid > 0
+        && unsafe { libc::kill(pid, 0) } == -1
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+pub(crate) fn groom_dead_pairing_records(root: &Path, uid: u32) {
+    groom_pairing_records(root, uid, incarnation_is_gone);
+}
+
+/// The caller has positive exit evidence for this exact incarnation.
+pub(crate) fn groom_exited_pairing_incarnation(root: &Path, uid: u32, pid: u32, start: u64) {
+    groom_pairing_records(root, uid, |candidate_pid, candidate_start| {
+        (candidate_pid, candidate_start) == (pid, start)
+    });
+    remove_pairing_incarnation_directories(root, uid, pid, start);
+}
+
+fn remove_pairing_incarnation_directories(root: &Path, uid: u32, pid: u32, start: u64) {
+    let _ = fs::remove_dir_all(spool_directory(root, uid, pid, start));
+    let _ = fs::remove_dir_all(cursor_source_directory(root, uid, pid, start));
+}
+
+fn groom_pairing_records(root: &Path, uid: u32, is_gone: impl Fn(u32, u64) -> bool) {
+    for directory in pairing_record_directories(root) {
         let Ok(entries) = fs::read_dir(&directory) else {
             continue;
         };
@@ -1465,18 +1512,11 @@ pub(crate) fn groom_dead_pairing_records(root: &Path, uid: u32) {
             ) else {
                 continue;
             };
-            if file_uid != uid || process_matches_identity(pid, start) {
+            if file_uid != uid || !is_gone(pid, start) {
                 continue;
             }
             let _ = fs::remove_file(&path);
-            let spool = spool_directory(root, uid, pid, start);
-            if spool.exists() {
-                let _ = fs::remove_dir_all(spool);
-            }
-            let sources = cursor_source_directory(root, uid, pid, start);
-            if sources.exists() {
-                let _ = fs::remove_dir_all(sources);
-            }
+            remove_pairing_incarnation_directories(root, uid, pid, start);
         }
     }
 }
@@ -2140,12 +2180,23 @@ mod tests {
         write_source_state(&stale_path, &fence).unwrap();
         let stale_lock = try_route_lock(&root, uid, &stale).unwrap().unwrap();
         drop(stale_lock);
-        groom_dead_pairing_records(&root, uid);
+        groom_pairing_records(&root, uid, |pid, start| {
+            if (pid, start) == (daemon.process_id, daemon.start_token) {
+                // Inject an unreadable stat record while the process still exists.
+                incarnation_is_gone_with_identity(pid, start, None)
+            } else {
+                incarnation_is_gone(pid, start)
+            }
+        });
         assert!(!stale_path.parent().unwrap().exists());
         assert_eq!(
             read_source_state::<serde_json::Value>(&path, source_state_limit()).unwrap(),
             Some(fence)
         );
+        write_source_state(&stale_path, &serde_json::json!({"ended": true})).unwrap();
+        groom_exited_pairing_incarnation(&root, uid, stale.process_id, stale.start_token);
+        assert!(!stale_path.parent().unwrap().exists());
+        assert!(path.exists());
         drop(_lock);
         fs::remove_dir_all(root).unwrap();
     }

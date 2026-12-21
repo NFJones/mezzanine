@@ -246,18 +246,20 @@ impl RuntimeSessionService {
         self.control.cursor_paired_mut().bindings.get_mut(owner)
     }
 
-    fn ensure_cursor_registration(&mut self, owner: &str) -> Result<AgentId> {
+    fn ensure_cursor_registration(&mut self, owner: &str, refresh: bool) -> Result<AgentId> {
         let (pane, session_id) = {
             let binding = self
                 .cursor_paired_binding_mut(owner)
                 .ok_or_else(|| MezError::invalid_state("Cursor paired binding unavailable"))?;
             if let Some(registration) = &binding.registration {
                 let agent_id = registration.agent_id.clone();
-                self.control.message_service_mut().update_presence(
-                    &agent_id,
-                    AgentPresenceStatus::Available,
-                    current_unix_seconds().saturating_mul(1000),
-                )?;
+                if refresh {
+                    self.control.message_service_mut().update_presence(
+                        &agent_id,
+                        AgentPresenceStatus::Available,
+                        current_unix_seconds().saturating_mul(1000),
+                    )?;
+                }
                 return Ok(agent_id);
             }
             (
@@ -541,12 +543,12 @@ impl RuntimeSessionService {
             return Err(MezError::forbidden("Cursor paired topology changed"));
         }
         let now = current_unix_seconds();
-        if event != "sessionEnd"
-            && !self.control.cursor_paired().bindings.contains_key(&owner)
-            && self.control.cursor_paired().bindings.len() >= MAX_PAIRED_SOURCES
-        {
-            return Err(MezError::new(
-                MezErrorKind::RateLimited,
+        let projection_full = !self.control.cursor_paired().bindings.contains_key(&owner)
+            && self.control.cursor_paired().bindings.len() >= MAX_PAIRED_SOURCES;
+        if projection_full && event == "sessionStart" && !state.started && !state.ended {
+            // Settle this callback as a gap, not a retryable FIFO head that
+            // prevents already-admitted sessions from reaching Stop or End.
+            return Err(MezError::conflict(
                 "paired Cursor source capacity unavailable",
             ));
         }
@@ -743,10 +745,34 @@ impl RuntimeSessionService {
         let mut response = if state.ended {
             self.retire_cursor_paired_source(&owner);
             serde_json::json!({"retired": true, "changed": changed, "sequence": state.sequence})
+        } else if projection_full {
+            // The shared session was already admitted. Settle its lifecycle
+            // without allocating a local row; a later callback can adopt it.
+            serde_json::json!({
+                "protocol": "external-agent/1",
+                "paired": true,
+                "observed": true,
+                "registered": false,
+                "changed": changed,
+                "sequence": state.sequence,
+            })
         } else {
             // A replay-inert callback may still adopt an active session on the
-            // successor, but only after the handoff is durable.
-            let expires = now.saturating_add(LEASE_SECONDS);
+            // successor after durable handoff. On the same route, replay and
+            // late post-Stop observations do not renew an existing lease.
+            // A newer committed sequence also repairs a lost local projection
+            // after an ambiguous durable write.
+            let previous = self.control.cursor_paired().bindings.get(&owner);
+            let refresh = previous.is_none_or(|binding| {
+                binding.route != route
+                    || binding.registration.is_none()
+                    || binding.state.sequence < state.sequence
+            });
+            let expires = if refresh {
+                now.saturating_add(LEASE_SECONDS)
+            } else {
+                previous.map_or(0, |binding| binding.expires_at_unix_seconds)
+            };
             let sequence = state.sequence;
             let epoch = state.observer_epoch;
             let registration = self
@@ -770,7 +796,7 @@ impl RuntimeSessionService {
                     state,
                 },
             );
-            let agent_id = self.ensure_cursor_registration(&owner)?;
+            let agent_id = self.ensure_cursor_registration(&owner, refresh)?;
             if event == "sessionStart" {
                 serde_json::json!({
                     "protocol": "external-agent/1",
@@ -884,18 +910,12 @@ impl RuntimeSessionService {
                 continue;
             }
             if dead && let Some(binding) = self.cursor_paired_binding_mut(&owner) {
-                let spool = harness_pairing::spool_directory(
+                harness_pairing::groom_exited_pairing_incarnation(
                     &binding.root,
                     binding.uid,
                     binding.daemon.process_id,
                     binding.daemon.start_token,
                 );
-                if spool.exists() {
-                    let _ = std::fs::remove_dir_all(spool);
-                }
-                // The route groomer removes the entire incarnation's session
-                // directory, including tombstones without a local binding.
-                harness_pairing::groom_dead_pairing_records(&binding.root, binding.uid);
             }
             self.retire_cursor_paired_source(&owner);
         }

@@ -317,9 +317,9 @@ The installed fixture repeats and replays responses, Stops and ends across
 generations while mixing absent, zero and unsupported IDE/SDK counter shapes.
 All retain one durable native source with no inserted expense events. Selected
 model/provider/request labels and payload content never enter the lifecycle RPC.
-Administrative rows retain usage_coverage `unavailable-source-continuity`: passive
-callbacks do not prove continuous usage coverage. The bootstrap report separately
-names the missing counter schema; neither value means measured zero. A real
+Direct interactive rows report `unavailable-source-continuity`: passive callbacks
+do not prove continuous usage coverage. Paired server-scoped rows and bootstrap
+report `unavailable-counter-schema`. Neither value means measured zero. A real
 pane-root replacement with a reused session ID admits a fresh durable namespace,
 rejects queued old prompt/end work and preserves the new source until its own end.
 These tests qualify conservative handling, not vendor emission of those shapes.

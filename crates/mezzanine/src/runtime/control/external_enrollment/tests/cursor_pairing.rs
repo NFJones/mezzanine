@@ -9,7 +9,7 @@ use crate::storage::token_usage::TokenUsageStore;
 use std::os::fd::AsRawFd;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-async fn paired_dispatch(
+pub(super) async fn paired_dispatch(
     service: &mut RuntimeSessionService,
     connection: &mut ControlConnectionState,
     method: &str,
@@ -26,7 +26,33 @@ async fn paired_dispatch(
     serde_json::from_str(&reply).unwrap()
 }
 
-async fn spawn_origin_helper(
+/// Capacity setup sends many callbacks on one route. Retry only a refusal
+/// that proves the transaction did not acquire its lock or change state.
+pub(super) async fn paired_dispatch_after_lock_contention(
+    service: &mut RuntimeSessionService,
+    connection: &mut ControlConnectionState,
+    params: serde_json::Value,
+) -> serde_json::Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let reply = paired_dispatch(
+            service,
+            connection,
+            "agent/external/cursor-paired",
+            params.clone(),
+        )
+        .await;
+        if reply["error"]["data"]["mezzanine_code"] != "rate_limited"
+            || reply["error"]["message"] != "Cursor route transaction busy"
+            || tokio::time::Instant::now() >= deadline
+        {
+            return reply;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+pub(super) async fn spawn_origin_helper(
     fixture: &mut Fixture,
 ) -> Option<(ControlConnectionState, tokio::net::UnixStream)> {
     fixture.socket.write_all(&[4]).await.unwrap();
@@ -102,7 +128,7 @@ fn launch_envelope(
 
 /// Publishes the resolver's route for an actual native creator. These admission
 /// tests exercise handoff independent of discovery; the installed test drives it.
-fn publish_route(
+pub(super) fn publish_route(
     fixture: &Fixture,
     target: &RuntimeSessionService,
     generation: u64,
@@ -251,13 +277,17 @@ async fn cursor_paired_worker_sessions_handoff_and_fence_stale_completions() {
         &mut fixture.service,
         &mut connection,
         "agent/external/cursor-paired",
-        start,
+        start.clone(),
     )
     .await;
     assert_eq!(duplicate_start["result"]["registered"], true);
     assert_eq!(
         duplicate_start["result"]["generation"],
         started["result"]["generation"]
+    );
+    assert_eq!(
+        duplicate_start["result"]["expires_at_unix_seconds"],
+        started["result"]["expires_at_unix_seconds"]
     );
     let mut prompt = base.clone();
     prompt["event"] = "beforeSubmitPrompt".into();
@@ -297,10 +327,31 @@ async fn cursor_paired_worker_sessions_handoff_and_fence_stale_completions() {
         &mut fixture.service,
         &mut connection,
         "agent/external/cursor-paired",
-        stop,
+        stop.clone(),
     )
     .await;
     assert_eq!(duplicate_stop["result"]["changed"], false);
+    assert_eq!(fixture.service.cleanup_cursor_paired_at(u64::MAX), 1);
+    assert!(fixture.service.external_agent_rows().is_empty());
+    let replay = paired_dispatch(
+        &mut fixture.service,
+        &mut connection,
+        "agent/external/cursor-paired",
+        stop,
+    )
+    .await;
+    assert_eq!(replay["result"]["changed"], false, "{replay}");
+    assert_eq!(replay["result"]["sequence"], 2);
+    let replay = paired_dispatch(
+        &mut fixture.service,
+        &mut connection,
+        "agent/external/cursor-paired",
+        start,
+    )
+    .await;
+    assert_eq!(replay["result"]["expires_at_unix_seconds"], 0, "{replay}");
+    assert!(fixture.service.external_agent_rows().is_empty());
+    assert_eq!(fixture.service.cleanup_cursor_paired_at(u64::MAX), 0);
     let mut session_b = base.clone();
     session_b["external_session_id"] = "session-b".into();
     let mut start_b = session_b.clone();
@@ -328,7 +379,7 @@ async fn cursor_paired_worker_sessions_handoff_and_fence_stale_completions() {
         .await["result"]["changed"],
         true
     );
-    assert_eq!(fixture.service.external_agent_rows().len(), 2);
+    assert_eq!(fixture.service.external_agent_rows().len(), 1);
     let mut end_a = base.clone();
     end_a["event"] = "sessionEnd".into();
     let ended = paired_dispatch(
@@ -404,6 +455,35 @@ async fn cursor_paired_worker_sessions_handoff_and_fence_stale_completions() {
     second.set_config_root(shared.clone());
     let successor = server_instance(&second);
     assert_ne!(successor, instance);
+    // Fill the successor with an unrelated daemon's sessions. Their idle
+    // leases hide the rows but do not release the local admission slots.
+    let Some(mut occupier) = super::fixture("cursor-worker").await else {
+        return;
+    };
+    publish_route(&occupier, &second, 1, None);
+    let Some((mut occupier_writer, _occupier_socket)) = spawn_origin_helper(&mut occupier).await
+    else {
+        return;
+    };
+    let mut occupied = serde_json::json!({
+        "no_original": true,
+        "pairing_generation": 1,
+        "server_instance": successor,
+        "event": "sessionStart",
+    });
+    let method = "agent/external/cursor-paired";
+    for index in 0..128 {
+        occupied["external_session_id"] = format!("occupied-{index}").into();
+        let reply = paired_dispatch_after_lock_contention(
+            &mut second,
+            &mut occupier_writer,
+            occupied.clone(),
+        )
+        .await;
+        assert_eq!(reply["result"]["registered"], true, "{reply}");
+    }
+    assert_eq!(second.cleanup_cursor_paired_at(u64::MAX), 128);
+    assert!(second.external_agent_rows().is_empty());
     publish_route(&fixture, &second, 2, Some(&token));
     assert!(fixture.service.external_agent_rows().is_empty());
     let mut stale_end = session_b.clone();
@@ -421,6 +501,29 @@ async fn cursor_paired_worker_sessions_handoff_and_fence_stale_completions() {
     moved["server_instance"] = successor.clone().into();
     moved["event"] = "postToolUse".into();
     moved["generation_id"] = "turn-b-1".into();
+    let mut moved_stop = moved.clone();
+    moved_stop["event"] = "stop".into();
+    moved_stop["status"] = "completed".into();
+    moved_stop["loop_count"] = 11.into();
+    let settled = paired_dispatch(&mut second, &mut connection, method, moved_stop).await;
+    assert_eq!(settled["result"]["observed"], true, "{settled}");
+    assert_eq!(settled["result"]["registered"], false);
+    assert_eq!(settled["result"]["changed"], true);
+    assert_eq!(settled["result"]["sequence"], 2);
+
+    let mut restart = moved.clone();
+    restart["event"] = "sessionStart".into();
+    restart.as_object_mut().unwrap().remove("generation_id");
+    let settled = paired_dispatch(&mut second, &mut connection, method, restart).await;
+    assert_eq!(settled["result"]["observed"], true, "{settled}");
+    assert_eq!(settled["result"]["registered"], false);
+    assert_eq!(settled["result"]["changed"], false);
+    assert!(second.external_agent_rows().is_empty());
+
+    occupied["event"] = "sessionEnd".into();
+    let ended = paired_dispatch(&mut second, &mut occupier_writer, method, occupied).await;
+    assert_eq!(ended["result"]["retired"], true, "{ended}");
+    assert_eq!(second.cleanup_cursor_paired_at(u64::MAX), 1);
     let rehomed = paired_dispatch(
         &mut second,
         &mut connection,
@@ -430,7 +533,7 @@ async fn cursor_paired_worker_sessions_handoff_and_fence_stale_completions() {
     .await;
     assert_eq!(rehomed["result"]["observed"], true, "{rehomed}");
     assert_eq!(rehomed["result"]["changed"], false, "{rehomed}");
-    assert_eq!(rehomed["result"]["sequence"], 1, "{rehomed}");
+    assert_eq!(rehomed["result"]["sequence"], 2, "{rehomed}");
     let rows = second.external_agent_rows();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["pairing_state"], "rehomed");
@@ -465,7 +568,9 @@ async fn cursor_paired_worker_sessions_handoff_and_fence_stale_completions() {
             );
         }
     }
-    assert_eq!(second.external_agent_rows()[0]["status"], "running");
+    let rows = second.external_agent_rows();
+    assert_eq!(rows[0]["status"], "ready");
+    assert_eq!(rows[0]["stop_loop_count"], 11);
     let mut end_b = session_b;
     end_b["pairing_generation"] = 2.into();
     end_b["server_instance"] = successor.into();
@@ -487,6 +592,77 @@ async fn cursor_paired_worker_sessions_handoff_and_fence_stale_completions() {
             .unwrap(),
         0
     );
+}
+
+/// Two live workers using the same session label must have independent sources
+/// and retirement fences even when they share a receiving server.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "current_thread")]
+async fn cursor_paired_workers_isolate_identical_session_labels() {
+    let Some(mut first) = fixture("cursor-worker").await else {
+        return;
+    };
+    let Some(mut second) = fixture("cursor-worker").await else {
+        return;
+    };
+    first.service.set_config_root(first.directory.clone());
+    let instance = server_instance(&first.service);
+    // Both workers select the same receiver; their real socket writers still
+    // supply distinct daemon ancestry. Discovery itself is tested separately.
+    publish_route(&first, &first.service, 1, None);
+    publish_route(&second, &first.service, 1, None);
+    let Some((mut first_writer, _first_socket)) = spawn_origin_helper(&mut first).await else {
+        return;
+    };
+    let Some((mut second_writer, _second_socket)) = spawn_origin_helper(&mut second).await else {
+        return;
+    };
+    let method = "agent/external/cursor-paired";
+    let start = serde_json::json!({
+        "no_original": true,
+        "pairing_generation": 1,
+        "server_instance": instance,
+        "external_session_id": "shared-claim",
+        "event": "sessionStart",
+    });
+    let a = paired_dispatch(&mut first.service, &mut first_writer, method, start.clone()).await;
+    let b = paired_dispatch(
+        &mut first.service,
+        &mut second_writer,
+        method,
+        start.clone(),
+    )
+    .await;
+    assert_eq!(a["result"]["registered"], true, "{a}");
+    assert_eq!(b["result"]["registered"], true, "{b}");
+    assert_ne!(a["result"]["agent_id"], b["result"]["agent_id"]);
+    let rows = first.service.external_agent_rows();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows.iter().all(|row| row["paired_source_id"].is_string()));
+    assert_ne!(rows[0]["paired_source_id"], rows[1]["paired_source_id"]);
+
+    let mut prompt = start.clone();
+    prompt["event"] = "beforeSubmitPrompt".into();
+    prompt["generation_id"] = "shared-turn".into();
+    let running = paired_dispatch(&mut first.service, &mut second_writer, method, prompt).await;
+    assert_eq!(running["result"]["changed"], true, "{running}");
+    let mut end = start.clone();
+    end["event"] = "sessionEnd".into();
+    let retired = paired_dispatch(&mut first.service, &mut first_writer, method, end.clone()).await;
+    assert_eq!(retired["result"]["retired"], true, "{retired}");
+    let late = paired_dispatch(&mut first.service, &mut first_writer, method, start).await;
+    assert_eq!(
+        late["error"]["message"],
+        "Cursor paired session unavailable"
+    );
+    let rows = first.service.external_agent_rows();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["agent_id"], b["result"]["agent_id"]);
+    assert_eq!(rows[0]["status"], "running");
+    assert_eq!(rows[0]["usage_coverage"], "unavailable-counter-schema");
+    let retired = paired_dispatch(&mut first.service, &mut second_writer, method, end).await;
+    assert_eq!(retired["result"]["retired"], true, "{retired}");
+    assert!(first.service.external_agent_rows().is_empty());
 }
 
 /// Preexisting persistent daemons without a launch receipt use the explicit

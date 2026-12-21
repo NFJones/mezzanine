@@ -161,6 +161,24 @@ async fn installed_cursor_paired_handoff(
         let stop = serde_json::json!({"external_session_id":"worker-claim","event":"stop","generation_id":"queued-61","status":"completed","loop_count":17});
         append(stop.clone()).unwrap();
         assert!(matches!(append(stop), Err(SpoolAppendError::Full)));
+    } else if project_scope {
+        seed_idle_cursor_capacity(&mut fixture).await;
+        // An excess Start at the FIFO head must not prevent the Stop and
+        // End for already-admitted sessions from reaching the receiver.
+        for observation in [
+            serde_json::json!({"external_session_id":"capacity-overflow","event":"sessionStart"}),
+            serde_json::json!({"external_session_id":"worker-claim","event":"stop","generation_id":"capacity-turn","status":"completed","loop_count":19}),
+            serde_json::json!({"external_session_id":"capacity-0","event":"sessionEnd"}),
+        ] {
+            crate::integrations::harness_pairing::write_spool_payload(
+                &config,
+                uid,
+                creator.process_id,
+                creator.start_token,
+                &observation,
+            )
+            .unwrap();
+        }
     } else {
         send_start(&mut fixture.socket).await;
         let queued = crate::integrations::harness_pairing::read_spool_payloads(
@@ -202,7 +220,7 @@ async fn installed_cursor_paired_handoff(
     );
     let delivery = async {
         let delivered = tokio::time::timeout(Duration::from_secs(8), async {
-            if full_spool {
+            if full_spool || project_scope {
                 send_start(&mut fixture.socket).await;
             }
             loop {
@@ -270,10 +288,42 @@ async fn installed_cursor_paired_handoff(
     }
 
     if project_scope {
-        // Model prior retired claims without replaying 254 hook processes.
+        assert_eq!(rows[0]["status"], "ready");
+        assert_eq!(rows[0]["stop_loop_count"], 19);
+        let records: Vec<serde_json::Value> = std::fs::read_dir(&fences)
+            .unwrap()
+            .map(|entry| {
+                serde_json::from_slice(&std::fs::read(entry.unwrap().path()).unwrap()).unwrap()
+            })
+            .collect();
+        assert_eq!(
+            records.len(),
+            128,
+            "the overflow Start must not create a fence"
+        );
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| record["ended"] == true)
+                .count(),
+            1
+        );
+        let diagnostic = crate::integrations::harness_pairing::diagnostic_path(
+            &config,
+            uid,
+            creator.process_id,
+            creator.start_token,
+        );
+        assert!(
+            std::fs::read_to_string(diagnostic)
+                .unwrap()
+                .lines()
+                .any(|code| code == "spool-gap")
+        );
+
+        // Model additional retired claims without replaying hook processes.
         // Keep one free slot for other-claim; the next Start must be rejected.
-        assert_eq!(std::fs::read_dir(&fences).unwrap().count(), 1);
-        for index in 0..254 {
+        for index in 0..255 - records.len() {
             std::fs::File::create(fences.join(format!("{index:064x}.json"))).unwrap();
         }
         // Leave room for the first real prompt on the successor, but not a
@@ -524,6 +574,47 @@ async fn cursor_successor_process_fixture() {
     service.cleanup_cursor_paired();
     assert!(service.external_agent_rows().is_empty());
     assert!(!service.cursor_paired_cleanup_needed());
+}
+
+#[cfg(target_os = "linux")]
+async fn seed_idle_cursor_capacity(fixture: &mut Fixture) {
+    use super::cursor_pairing::{
+        paired_dispatch_after_lock_contention, publish_route, spawn_origin_helper,
+    };
+    use crate::integrations::harness_pairing;
+
+    let creator = fixture.connection.unix_origin().unwrap().identity;
+    let launch = harness_pairing::observed_launch_envelope(creator.process_id)
+        .unwrap()
+        .unwrap();
+    publish_route(fixture, &fixture.service, 1, Some(&launch.token));
+    let (mut writer, _socket) = spawn_origin_helper(fixture).await.unwrap();
+    let mut params = serde_json::json!({
+        "launch_token": launch.token,
+        "server_instance": launch.original_server,
+        "pairing_generation": 1,
+        "event": "sessionStart",
+    });
+    for session in (0..127)
+        .map(|index| format!("capacity-{index}"))
+        .chain(["worker-claim".into()])
+    {
+        params["external_session_id"] = session.into();
+        let reply = paired_dispatch_after_lock_contention(
+            &mut fixture.service,
+            &mut writer,
+            params.clone(),
+        )
+        .await;
+        assert_eq!(reply["result"]["registered"], true, "{reply}");
+    }
+    params["event"] = "beforeSubmitPrompt".into();
+    params["generation_id"] = "capacity-turn".into();
+    let reply =
+        paired_dispatch_after_lock_contention(&mut fixture.service, &mut writer, params).await;
+    assert_eq!(reply["result"]["changed"], true, "{reply}");
+    assert_eq!(fixture.service.cleanup_cursor_paired_at(u64::MAX), 128);
+    assert!(fixture.service.external_agent_rows().is_empty());
 }
 
 /// Bare bootstrap twice in an isolated HOME then ordinary creator execution of

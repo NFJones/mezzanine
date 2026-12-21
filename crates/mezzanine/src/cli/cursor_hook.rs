@@ -484,8 +484,9 @@ fn paired_delivery_complete(
     match event {
         "sessionStart" => {
             reply["protocol"] == "external-agent/1"
-                && reply["registered"] == true
                 && reply["paired"] == true
+                && (reply["registered"] == true
+                    || (reply["registered"] == false && reply["observed"] == true))
         }
         "sessionEnd" => reply["retired"] == true,
         _ => reply["observed"] == true,
@@ -821,6 +822,35 @@ mod tests {
             reply[key] = wrong;
             assert!(!accepts(&reply), "accepted a mismatched {key}");
         }
+    }
+
+    #[test]
+    fn cursor_hook_start_ack_can_settle_without_a_local_registration() {
+        let route = PairingRoute {
+            root: PathBuf::from("/config"),
+            runtime_root: PathBuf::from("/runtime"),
+            token: String::new(),
+            original_server: None,
+            original_socket: None,
+            root_digest: None,
+            require_native_server: false,
+        };
+        let observation = serde_json::json!({"external_session_id": "s"});
+        let mut reply = serde_json::json!({
+            "server_instance": "server-b", "pairing_generation": 2,
+            "external_session_id": "s", "event": "sessionStart",
+            "original_server": "no-original", "no_original": true,
+            "protocol": "external-agent/1", "paired": true,
+            "registered": false, "observed": true,
+        });
+        let accepts = |reply: &serde_json::Value| {
+            paired_delivery_complete("sessionStart", &route, 2, "server-b", &observation, reply)
+        };
+        assert!(accepts(&reply));
+        reply["observed"] = false.into();
+        assert!(!accepts(&reply));
+        reply["registered"] = true.into();
+        assert!(accepts(&reply));
     }
 
     #[test]
