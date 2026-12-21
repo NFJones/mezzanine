@@ -26,6 +26,8 @@ use mez_agent::{ModelTokenUsage, ModelTokenUsageKey};
 
 /// Typed terminal ACKs share reservations, never another owner's projection.
 mod copilot_terminal;
+#[cfg(target_os = "linux")]
+pub(super) use copilot_terminal::copilot_terminal_report;
 /// Ordinary enrolled OpenCode finalized-message observations.
 mod opencode;
 
@@ -57,6 +59,9 @@ pub(super) struct ExternalUsageProjection {
     next_admission: u64,
     /// Current absolute projections, never provider-reported completion deltas.
     pub(super) streams: BTreeMap<String, ProjectedStream>,
+    /// Detached checkpoints have no pane identity or pane reset baseline.
+    #[cfg(target_os = "linux")]
+    detached_copilot: BTreeMap<String, (ModelTokenUsageKey, u64, ExternalCounters)>,
     /// Bounded routing evidence for members already consolidated into groups.
     pub(super) member_groups: BTreeMap<String, String>,
     /// Test-only small boundary for exercising production admission logic.
@@ -1007,6 +1012,23 @@ impl RuntimeSessionService {
         }
     }
 
+    /// Adopts an absolute checkpoint from a verified managed Copilot settlement.
+    /// This cache is bounded independently of the durable ledger.
+    #[cfg(target_os = "linux")]
+    pub(super) fn adopt_managed_copilot_checkpoint(
+        &mut self,
+        model: ModelTokenUsageKey,
+        commit: ExternalUsageCommit,
+    ) {
+        let checkpoints = &mut self.control.external_usage_mut().detached_copilot;
+        if checkpoints.get(&commit.stream_id).map_or(
+            checkpoints.len() < MAX_PROJECTED_STREAMS,
+            |(prior_model, revision, _)| *prior_model == model && *revision < commit.revision,
+        ) {
+            checkpoints.insert(commit.stream_id, (model, commit.revision, commit.totals));
+        }
+    }
+
     /// Returns harness-separated external pane or instance totals without I/O.
     /// Pane views exclude replaced roots and subtract only their reset baseline.
     pub(crate) fn external_token_usage(
@@ -1033,6 +1055,15 @@ impl RuntimeSessionService {
                 .or_default()
                 .add_assign(usage);
         }
+        #[cfg(target_os = "linux")]
+        if pane_id.is_none() {
+            for (model, _, counters) in self.control.external_usage().detached_copilot.values() {
+                totals
+                    .entry(("copilot".into(), model.clone()))
+                    .or_default()
+                    .add_assign(counters.normalized());
+            }
+        }
         totals
     }
 
@@ -1045,7 +1076,8 @@ impl RuntimeSessionService {
         crate::storage::token_usage::TokenHistoryKey,
         crate::storage::token_usage::TokenHistoryUsage,
     )> {
-        self.control
+        let rows = self
+            .control
             .external_usage()
             .streams
             .values()
@@ -1072,7 +1104,30 @@ impl RuntimeSessionService {
                     },
                 ))
             })
-            .collect()
+            .collect::<Vec<_>>();
+        #[cfg(target_os = "linux")]
+        let rows = if pane_id.is_none() {
+            let mut rows = rows;
+            rows.extend(self.control.external_usage().detached_copilot.values().map(
+                |(model, _, counters)| {
+                    (
+                        crate::storage::token_usage::TokenHistoryKey {
+                            project: None,
+                            harness: "copilot".into(),
+                            model: model.clone(),
+                        },
+                        crate::storage::token_usage::TokenHistoryUsage {
+                            usage: counters.normalized(),
+                            reasoning_known: counters.reasoning_tokens.is_some(),
+                        },
+                    )
+                },
+            ));
+            rows
+        } else {
+            rows
+        };
+        rows
     }
 
     /// Adopts absolute source checkpoints before a cold private reply. Preflight

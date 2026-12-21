@@ -15,7 +15,7 @@ const paired = route => route?.status === "paired" && typeof route.socket === "s
 export function startManagedCopilotObserver({ session, initial, resolveRoute, attach, pulse, send, gap,
   setTimeout = globalThis.setTimeout, clearTimeout = globalThis.clearTimeout } = {}) {
   const shutdown = new AbortController();
-  let epoch = 1, binding, active, timer;
+  let epoch = 1, binding, active, timer, run;
 
   const retire = (observerLost = false) => {
     const previous = active;
@@ -40,12 +40,8 @@ export function startManagedCopilotObserver({ session, initial, resolveRoute, at
     try { reply = await transport(route, receipt, nonce, payload, issued.controller.signal); }
     catch { /* unavailable transport requires another route check */ }
     if (active !== issued) return;
-    if (!reply || reply.terminal === true) {
-      const terminal = reply?.terminal === true;
-      if (terminal) issued.binding.terminal = true;
-      recheck(terminal);
-      return;
-    }
+    if (reply?.terminal === true) { stop(); return; }
+    if (!reply) { recheck(); return; }
     return reply;
   };
   const usage = createCopilotUsageReporter({
@@ -57,21 +53,30 @@ export function startManagedCopilotObserver({ session, initial, resolveRoute, at
     issued.busy = true;
     const owner = issued.binding, { signal } = issued.controller;
     try {
-      if (!owner.receipt) {
+      if (!owner.receipt || owner.refreshReceipt) {
         const receipt = await attach(owner.route, signal);
         if (active !== issued || !receipt) return;
+        if (receipt.terminal === true) { stop(); return; }
+        if (!Number.isSafeInteger(receipt.run_id) || receipt.run_id <= 0) return;
+        if (run !== undefined && receipt.run_id !== run) { stop(); return; }
+        run ??= receipt.run_id;
+        if (owner.receipt && owner.receipt.observer_witness !== receipt.observer_witness) {
+          owner.nonce = randomBytes(32).toString("hex");
+          owner.sequence = 1;
+        }
         owner.receipt = receipt;
+        owner.refreshReceipt = false;
       }
       const sequence = owner.sequence;
       const reply = await pulse(owner.route, owner.receipt, owner.nonce, sequence, signal);
       if (active !== issued) return;
-      const terminal = reply?.observed === false && reply.terminal === true;
-      if (terminal) owner.terminal = true;
+      if (reply?.observed === false && reply.terminal === true) { stop(); return; }
       if (reply?.observed !== true || reply.sequence !== sequence || typeof reply.changed !== "boolean") {
-        recheck(terminal);
+        owner.refreshReceipt = true;
+        recheck();
         return;
       }
-      if (!Number.isSafeInteger(sequence + 1)) { owner.terminal = true; retire(); return; }
+      if (!Number.isSafeInteger(sequence + 1)) { stop(); return; }
       owner.sequence++;
       issued.proven = true;
       owner.wasProven = true;
@@ -95,14 +100,14 @@ export function startManagedCopilotObserver({ session, initial, resolveRoute, at
       binding = { route: Object.freeze({ socket: route.socket, generation: route.generation }),
         nonce: randomBytes(32).toString("hex"), sequence: 1 };
     }
-    if (!binding.terminal && !shutdown.signal.aborted) {
+    if (!shutdown.signal.aborted) {
       active ??= { binding, epoch, controller: new AbortController() };
       void prove(active);
     }
   }
 
-  function recheck(observerLost = false) {
-    retire(observerLost);
+  function recheck() {
+    retire();
     // If there is no timer, a serialized resolver probe is already underway.
     if (timer === undefined) return;
     clearTimeout(timer);

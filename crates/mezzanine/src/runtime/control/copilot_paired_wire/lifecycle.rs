@@ -7,12 +7,56 @@ use crate::error::{MezError, Result};
 use crate::integrations::harness_pairing;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const VERSION: u8 = 1;
 const MAX_SESSIONS: usize = 256;
 const MAX_RECEIPTS: usize = 64;
 const MAX_BYTES: usize = 128 * 1024;
+
+pub(super) fn path(root: &Path, uid: u32, pid: u32, birth: u64, boot: &str) -> PathBuf {
+    harness_pairing::state_directory(root).join(format!("{uid}-{pid}-{birth}-copilot-{boot}.json"))
+}
+
+/// The same observational identity survives a receiving-server handoff.
+/// It does not identify a requesting client and is never admission evidence.
+pub(super) fn source_id(
+    boot: &str,
+    uid: u32,
+    pid: u32,
+    birth: u64,
+    association: &str,
+    session: &str,
+) -> String {
+    harness_pairing::digest(&[
+        "copilot-managed-source/1",
+        boot,
+        &uid.to_string(),
+        &pid.to_string(),
+        &birth.to_string(),
+        association,
+        session,
+    ])
+}
+
+/// Read the shared run fence under the same route lock as classic publication.
+pub(super) fn read_session(
+    path: &Path,
+    association: &str,
+    pairing_generation: u64,
+    session: &str,
+) -> Result<Option<Session>> {
+    let Some(state) = harness_pairing::read_source_state::<Lifecycle>(path, MAX_BYTES)? else {
+        return Ok(None);
+    };
+    state.validate()?;
+    if state.association != association || state.pairing_generation > pairing_generation {
+        return Err(MezError::conflict(
+            "Copilot lifecycle route or association changed",
+        ));
+    }
+    Ok(state.sessions.get(session).copied())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -32,6 +76,16 @@ pub(super) struct Session {
     pub(super) timestamp: u64,
     /// Only a newer classic SessionStart can establish another run.
     pub(super) run: u64,
+    /// Retained across a reopen, including an End observed before any Start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) end_fence: Option<EndFence>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum EndFence {
+    Unknown,
+    Tick(u64),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -104,7 +158,11 @@ impl Lifecycle {
         Disposition::Gap
     }
 
-    fn settle(&mut self, event: HookEvent) -> Result<Disposition> {
+    fn settle(
+        &mut self,
+        event: HookEvent,
+        end_tick: impl FnOnce() -> Option<u64>,
+    ) -> Result<Disposition> {
         if !event.valid() {
             return Err(super::invalid());
         }
@@ -165,6 +223,15 @@ impl Lifecycle {
             phase,
             timestamp: event.timestamp,
             run,
+            end_fence: if phase == Phase::Ended {
+                Some(end_tick().map_or(EndFence::Unknown, EndFence::Tick))
+            } else {
+                prior.and_then(|session| {
+                    session
+                        .end_fence
+                        .or_else(|| (session.phase == Phase::Ended).then_some(EndFence::Unknown))
+                })
+            },
         };
         self.sessions
             .insert(event.external_session_id.clone(), session);
@@ -184,6 +251,7 @@ pub(super) fn publish(
     association: &str,
     pairing_generation: u64,
     event: HookEvent,
+    end_tick: impl FnOnce() -> Option<u64>,
     before_write: impl FnOnce() -> Result<()>,
 ) -> Result<Disposition> {
     let mut state = harness_pairing::read_source_state::<Lifecycle>(path, MAX_BYTES)?
@@ -197,7 +265,7 @@ pub(super) fn publish(
         ));
     }
     state.pairing_generation = pairing_generation;
-    let session = state.settle(event)?;
+    let session = state.settle(event, end_tick)?;
     before_write()?;
     harness_pairing::write_source_state(path, &state)?;
     Ok(session)
@@ -210,7 +278,7 @@ mod tests {
     const ASSOCIATION: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
     fn settle(path: &Path, event: HookEvent) -> Result<Disposition> {
-        publish(path, ASSOCIATION, 1, event, || Ok(()))
+        publish(path, ASSOCIATION, 1, event, || Some(123), || Ok(()))
     }
 
     fn applied(disposition: Disposition) -> Session {
@@ -254,6 +322,7 @@ mod tests {
         );
         let ended = applied(settle(&path, event(3, "first", "sessionEnd", 6)).unwrap());
         assert_eq!(ended.phase, Phase::Ended);
+        assert_eq!(ended.end_fence, Some(EndFence::Tick(123)));
         assert_eq!(
             settle(&path, event(1, "first", "sessionStart", 5)).unwrap(),
             Disposition::Applied(ended)
@@ -265,10 +334,9 @@ mod tests {
             settle(&path, event(4, "first", "preToolUse", 9)).unwrap(),
             Disposition::Gap
         );
-        assert_eq!(
-            applied(settle(&path, event(5, "first", "sessionStart", 8)).unwrap()).run,
-            2
-        );
+        let reopened = applied(settle(&path, event(5, "first", "sessionStart", 8)).unwrap());
+        assert_eq!(reopened.run, 2);
+        assert_eq!(reopened.end_fence, Some(EndFence::Tick(123)));
         let opened = std::fs::read(&path).unwrap();
         // The replay still reports the recorded gap now that a run exists.
         assert_eq!(
@@ -292,6 +360,7 @@ mod tests {
             ASSOCIATION,
             2,
             event(5, "first", "sessionStart", 8),
+            || panic!("replay must not sample a new end boundary"),
             || Ok(()),
         )
         .unwrap();
@@ -323,18 +392,20 @@ mod tests {
         let mut state = Lifecycle::new(ASSOCIATION, 1);
         for n in 1..=MAX_SESSIONS as u64 {
             state
-                .settle(event(n, &format!("s{n}"), "sessionStart", 1))
+                .settle(event(n, &format!("s{n}"), "sessionStart", 1), || None)
                 .unwrap();
         }
         assert_eq!(state.receipts.len(), MAX_RECEIPTS);
         assert_eq!(
-            state.settle(event(1, "s1", "sessionStart", 1)).unwrap(),
+            state
+                .settle(event(1, "s1", "sessionStart", 1), || None)
+                .unwrap(),
             Disposition::Gap
         );
         for n in 300..400 {
             assert_eq!(
                 state
-                    .settle(event(n, "overflow", "sessionStart", 2))
+                    .settle(event(n, "overflow", "sessionStart", 2), || None)
                     .unwrap(),
                 Disposition::Gap
             );
@@ -342,7 +413,12 @@ mod tests {
         assert_eq!(state.gaps.len(), MAX_RECEIPTS);
         assert_eq!(state.receipts.len(), MAX_RECEIPTS);
         assert_eq!(
-            applied(state.settle(event(401, "s1", "sessionEnd", 2)).unwrap()).phase,
+            applied(
+                state
+                    .settle(event(401, "s1", "sessionEnd", 2), || Some(123))
+                    .unwrap()
+            )
+            .phase,
             Phase::Ended
         );
         state.validate().unwrap();

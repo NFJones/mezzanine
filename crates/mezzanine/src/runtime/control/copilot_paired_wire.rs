@@ -14,6 +14,14 @@ mod classic;
 pub(crate) use classic::{ClassicCommit, ClassicObservation, ClassicObservationWork};
 #[cfg(target_os = "linux")]
 mod lifecycle;
+#[cfg(target_os = "linux")]
+mod managed;
+#[cfg(target_os = "linux")]
+mod observer;
+#[cfg(target_os = "linux")]
+mod status;
+#[cfg(target_os = "linux")]
+pub(super) use status::ManagedStatus;
 
 const MAX_PARAMS_BYTES: usize = 4096;
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
@@ -80,7 +88,7 @@ struct Observer {
     witness: String,
 }
 
-#[derive(PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
 enum GapReason {
     MissingIdentity,

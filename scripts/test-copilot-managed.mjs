@@ -23,7 +23,7 @@ function fixture({ initial = paired(1), attach, pulse, send } = {}) {
     resolveRoute: signal => { probes.push(signal); return route; },
     attach: async (target, signal) => {
       attaches.push({ target, signal });
-      return attach ? attach(target, signal) : Object.freeze({ generation: target.generation });
+      return attach ? attach(target, signal) : Object.freeze({ generation: target.generation, run_id: 1 });
     },
     pulse: async (target, receipt, nonce, sequence, signal) => {
       const call = { target, receipt, nonce, sequence, signal };
@@ -68,13 +68,33 @@ test("waiting is silent until attached and positively pulsed", async () => {
   await f.refresh(paired(4));
   assert.equal(f.reports.length, 0);
   await f.refresh(paired(4));
-  assert.equal(f.attaches.length, 1);
+  assert.equal(f.attaches.length, 2);
   assert.deepEqual(f.pulses.map(call => call.sequence), [1, 1]);
   assert.equal(f.pulses[0].nonce, f.pulses[1].nonce);
   assert.equal(f.reports[0].report.counters.input_tokens, 10);
   f.listeners.get("session.shutdown")();
   assert.equal(f.timers.size, 0);
   assert(f.probes.every(signal => signal.aborted));
+});
+
+test("same-route replacement restarts proof and retains the pending report", async () => {
+  let receipts = 0;
+  const f = fixture({
+    attach: () => ({ run_id: 1, observer_witness: `witness-${++receipts}` }),
+    pulse: call => f.pulses.length === 2 ? undefined : positive(call.sequence),
+    send: () => f.reports.length === 1 ? undefined : durable,
+  });
+  f.observe();
+  await settle();
+  assert.equal(f.reports.length, 1);
+  await f.refresh(paired(1));
+  assert.equal(f.reports.length, 1);
+  await f.refresh(paired(1));
+  assert.equal(f.attaches.length, 2);
+  assert.deepEqual(f.pulses.map(call => call.sequence), [1, 2, 1]);
+  assert.notEqual(f.pulses[2].nonce, f.pulses[0].nonce);
+  assert.equal(f.reports[1].report, f.reports[0].report);
+  f.stop();
 });
 
 test("a stale attach cannot start a pulse after a newer route or shutdown", async () => {
@@ -189,25 +209,44 @@ test("unconfirmed startup starts no SDK listeners, probes or timers", () => {
   }
 });
 
-test("a terminal observer refusal records one gap only after a successor qualifies", async () => {
-  for (const refusal of ["pulse", "report"]) {
-    const successor = deferred();
+test("exact observer retirement stops the lifetime without sending queued data", async () => {
+  for (const refusal of ["attach", "pulse", "report"]) {
     const f = fixture({
-      pulse: call => call.target.generation === 2 ? successor.promise
-        : refusal === "pulse" ? { observed: false, terminal: true } : positive(call.sequence),
-      send: call => call.target.generation === 1 ? { terminal: true } : durable,
+      attach: () => refusal === "attach" ? { terminal: true } : { run_id: 1 },
+      pulse: call => refusal === "pulse" ? { observed: false, terminal: true } : positive(call.sequence),
+      send: () => ({ terminal: true }),
     });
     f.observe();
     await settle();
-    await f.refresh(paired(1));
-    assert.equal(f.attaches.length, 1, "terminal refusal must fence the current route");
-    await f.refresh(paired(2));
-    assert.deepEqual(f.gaps, [], "attachment alone cannot qualify a gap");
-    successor.resolve(positive(1));
+    assert(f.attaches[0].signal.aborted);
+    assert.equal(f.timers.size, 0);
+    assert.equal(f.pulses.length, refusal === "attach" ? 0 : 1);
+    assert.equal(f.reports.length, refusal === "report" ? 1 : 0);
+    f.observe();
     await settle();
-    assert.deepEqual(f.gaps, [{ target: { socket: "/fixture/2.sock", generation: 2 }, reason: "observer-lost" }]);
-    assert.equal(f.reports.filter(call => call.target.generation === 2).length, 1);
-    if (refusal === "report") assert.equal(f.reports[0].report, f.reports[1].report);
-    f.stop();
+    assert.equal(f.reports.length, refusal === "report" ? 1 : 0);
+    assert.deepEqual(f.gaps, []);
+  }
+});
+
+test("a pending report cannot leave its run on same-route refresh or handoff", async () => {
+  for (const generation of [1, 2]) {
+    let runs = 0;
+    const f = fixture({
+      attach: () => ({ run_id: ++runs, observer_witness: `witness-${runs}` }),
+      pulse: call => call.sequence === 1 ? positive(1) : undefined,
+      send: () => undefined,
+    });
+    f.observe();
+    await settle();
+    assert.equal(f.reports.length, 1);
+    if (generation === 1) await f.refresh(paired(1));
+    await f.refresh(paired(generation));
+    assert.equal(f.attaches.length, 2);
+    assert(f.attaches[1].signal.aborted);
+    assert.equal(f.timers.size, 0);
+    assert(f.pulses.every(call => call.receipt.run_id === 1));
+    assert.equal(f.reports.length, 1);
+    assert.deepEqual(f.gaps, []);
   }
 });

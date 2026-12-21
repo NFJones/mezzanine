@@ -24,11 +24,10 @@ pub fn manifest() -> Option<Manifest> {
 /// Exact current graph with or without ownership of the missing user flag.
 /// Authored values are selected without a settings entry, never adopted.
 pub fn activation_manifest(owned: bool) -> Option<Manifest> {
-    historical_activation_manifest(owned)
+    managed_activation_manifest(owned)
 }
 
-/// Compiled managed graph for installer qualification. Bootstrap continues to
-/// select revision 7 until the receiving server admits managed callbacks.
+/// Current compiled graph with managed routing and ordinary direct fallback.
 pub fn managed_activation_manifest(owned: bool) -> Option<Manifest> {
     let mut manifest = extension_manifest(
         8,
@@ -427,8 +426,8 @@ mod tests {
     fn bootstrap_copilot_manifest_pins_only_metadata_user_hooks() {
         let manifest =
             super::super::compiled_manifest("copilot", None).expect("compiled Copilot hooks");
-        assert_eq!(manifest.entries.len(), 7);
-        assert_eq!(manifest.revision, 7);
+        assert_eq!(manifest.entries.len(), 10);
+        assert_eq!(manifest.revision, 8);
         assert_eq!(manifest.entries[0].path, "hooks/mezzanine.json");
         let Artifact::File { bytes } = &manifest.entries[0].artifact else {
             panic!("owned private hook document");
@@ -463,7 +462,10 @@ mod tests {
                 hook["exec"],
                 std::env::current_exe().unwrap().to_str().unwrap()
             );
-            assert_eq!(hook["args"], serde_json::json!(["copilot-hook", event]));
+            assert_eq!(
+                hook["args"],
+                serde_json::json!(["copilot-route-hook", event])
+            );
             assert!(hook.get("bash").is_none());
             assert!(hook.get("env").is_none());
         }

@@ -15,7 +15,9 @@ impl AsyncRuntimeSessionActor {
     ) -> Option<(String, usize, PreparedClassic)> {
         let (body, consumed) = decode_control_frame(input, max_content_length).ok()?;
         let request = crate::control::parse_json_rpc_request(&body).ok()?;
-        if request.method != crate::integrations::copilot_paired_hook::METHOD {
+        if !crate::runtime::RuntimeSessionService::handles_copilot_paired_observation(
+            &request.method,
+        ) {
             return None;
         }
         let prepared = if consumed != input.len() || body.len() > 8192 {

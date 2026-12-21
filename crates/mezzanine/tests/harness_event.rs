@@ -120,8 +120,8 @@ fn standalone_cursor_bootstrap_shared_members_and_commands_remain_neutral() {
 /// shell metacharacters is inert; every
 /// helper outcome stays neutral without HOME/PATH/routing or session guessing.
 /// Installation remains explicitly distinct from runtime/usage availability.
-/// Revision6 must publish the exact lifetime/projector graph as well as entry
-/// and transport, while explicit authored disabled policy remains unchanged.
+/// Revision 8 must publish the exact direct and managed module graph while
+/// explicit authored disabled policy remains unchanged.
 #[test]
 fn standalone_copilot_bootstrap_and_direct_exec_are_neutral_and_preserving() {
     use std::io::Write;
@@ -162,31 +162,37 @@ fn standalone_copilot_bootstrap_and_direct_exec_are_neutral_and_preserving() {
     assert_eq!(installed["lifecycle"], "unverified");
     assert_eq!(installed["usage"], "unavailable-vendor-policy");
     assert_eq!(installed["activation"], "vendor-policy-disabled");
-    assert_eq!(installed["manifest_revision"], 7);
+    assert_eq!(installed["manifest_revision"], 8);
     assert_eq!(bootstrap(&[])["result"], "unchanged");
     let extension = vendor.join("extensions/mezzanine");
-    // Bootstrap still ships revision 7, independent of the dormant managed
-    // candidate. Compare on-disk bytes to the frozen predecessor inputs.
     for (name, source) in [
         (
             "extension.mjs",
-            include_bytes!("../../mez-harness-adapters/src/history/copilot_entry_v7.mjs")
-                .as_slice(),
+            include_bytes!("../../mez-harness-adapters/src/copilot_entry.mjs").as_slice(),
         ),
         (
             "copilot_extension.mjs",
-            include_bytes!("../../mez-harness-adapters/src/history/copilot_extension_v7.mjs")
-                .as_slice(),
+            include_bytes!("../../mez-harness-adapters/src/copilot_extension.mjs").as_slice(),
         ),
         (
             "copilot_lifetime.mjs",
-            include_bytes!("../../mez-harness-adapters/src/history/copilot_lifetime_v6.mjs")
-                .as_slice(),
+            include_bytes!("../../mez-harness-adapters/src/copilot_lifetime.mjs").as_slice(),
         ),
         (
             "copilot_usage.mjs",
-            include_bytes!("../../mez-harness-adapters/src/history/copilot_usage_v6.mjs")
-                .as_slice(),
+            include_bytes!("../../mez-harness-adapters/src/copilot_usage.mjs").as_slice(),
+        ),
+        (
+            "copilot_managed.mjs",
+            include_bytes!("../../mez-harness-adapters/src/copilot_managed.mjs").as_slice(),
+        ),
+        (
+            "copilot_pairing.mjs",
+            include_bytes!("../../mez-harness-adapters/src/copilot_pairing.mjs").as_slice(),
+        ),
+        (
+            "copilot_startup.mjs",
+            include_bytes!("../../mez-harness-adapters/src/copilot_startup.mjs").as_slice(),
         ),
     ] {
         assert_eq!(
@@ -249,6 +255,10 @@ fn standalone_copilot_bootstrap_and_direct_exec_are_neutral_and_preserving() {
         "extension.mjs",
         "copilot_extension.mjs",
         "copilot_lifetime.mjs",
+        "copilot_usage.mjs",
+        "copilot_managed.mjs",
+        "copilot_pairing.mjs",
+        "copilot_startup.mjs",
         "peer_helper.mjs",
     ] {
         assert!(!extension.join(name).exists());
@@ -591,7 +601,7 @@ fn standalone_copilot_bootstrap_owns_only_missing_jsonc_activation_default() {
             authored
         );
         let installed = bootstrap(&[]);
-        assert_eq!(installed["manifest_revision"], 7);
+        assert_eq!(installed["manifest_revision"], 8);
         assert_eq!(installed["activation"], "owned-default-enabled");
         assert_eq!(installed["usage"], "unverified");
         let bytes = std::fs::read(vendor.join("settings.json")).unwrap();

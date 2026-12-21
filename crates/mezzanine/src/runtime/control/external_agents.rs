@@ -668,6 +668,9 @@ impl RuntimeSessionService {
         let paired_retired =
             paired_before.saturating_sub(self.control.server_paired().bindings.len());
         let cursor_paired_changes = self.cleanup_cursor_paired();
+        #[cfg(target_os = "linux")]
+        let cursor_paired_changes =
+            cursor_paired_changes.saturating_add(self.control.copilot_managed_status.prune(now));
         retired
             .len()
             .saturating_add(visibility_changes)
@@ -678,6 +681,10 @@ impl RuntimeSessionService {
     /// Keeps bounded lease and non-authorizing creator-fence cleanup active;
     /// tombstone GC cannot strand a retired creator FD after its actual exit.
     pub(crate) fn external_agent_cleanup_needed(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if !self.control.copilot_managed_status.is_empty() {
+            return true;
+        }
         !self.control.external_agents().bindings.is_empty()
             || !self.control.external_sources().is_empty()
             || self.server_paired_cleanup_needed()
@@ -696,6 +703,10 @@ impl RuntimeSessionService {
         self.retire_all_external_source_anchors();
         self.retire_all_server_paired_sources();
         self.retire_all_cursor_paired_sources();
+        #[cfg(target_os = "linux")]
+        {
+            self.control.copilot_managed_status = Default::default();
+        }
         self.invalidate_external_enrollment_admissions();
         let identities = self
             .control
@@ -773,6 +784,8 @@ impl RuntimeSessionService {
         }).collect::<Vec<_>>();
         rows.extend(self.server_paired_rows());
         rows.extend(self.cursor_paired_rows());
+        #[cfg(target_os = "linux")]
+        rows.extend(self.control.copilot_managed_status.rows(now));
         rows
     }
 

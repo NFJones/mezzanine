@@ -8,6 +8,7 @@ import { createConnection } from 'node:net';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createInterface } from 'node:readline';
+import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 
 function launchCopilot(binary) {
@@ -64,9 +65,9 @@ function own(child) {
   children.push(owned);
   return owned;
 }
-async function route(pid, socket, generation, noOriginal) {
+async function route(pid, socket, generation, noOriginal, timeout = 8000) {
   const prefix = `${uid}-${pid}-`;
-  const deadline = performance.now() + 8000;
+  const deadline = performance.now() + timeout;
   while (performance.now() < deadline) {
     const files = await readdir(state).catch(error => {
       if (error.code === 'ENOENT') return [];
@@ -105,15 +106,17 @@ const initialize = ['control/initialize', {
   client_name: 'mez-test', requested_version: 2, requested_role: 'primary',
   client: { name: 'mez-test', interactive: true, terminal: { columns: 80, rows: 24, term: 'xterm-256color' } },
 }];
-async function control(socket, requests) {
+async function control(socket, requests, pollList) {
   const peer = createConnection(socket);
-  const deadline = setTimeout(() => peer.destroy(new Error('fixture control deadline')), 5000);
+  const deadline = setTimeout(() => peer.destroy(new Error('fixture control deadline')), pollList ? 19000 : 5000);
   try {
-    for (const [index, [method, params]] of requests.entries()) {
-      const body = JSON.stringify({ jsonrpc: '2.0', id: index + 1, method, params });
+    const write = (index, [method, params]) => {
+      const body = JSON.stringify({ jsonrpc: '2.0', id: `fixture-${index}`, method, params });
       peer.write(`Content-Length: ${Buffer.byteLength(body)}\r\nContent-Type: application/vnd.mezzanine.control+json; version=1\r\n\r\n${body}`);
-    }
+    };
+    for (const [index, request] of requests.entries()) write(index, request);
     const replies = [];
+    let next = 0;
     let buffer = Buffer.alloc(0);
     for await (const chunk of peer) {
       buffer = Buffer.concat([buffer, chunk]);
@@ -126,7 +129,19 @@ async function control(socket, requests) {
         if (buffer.length < end + 4 + length) break;
         const reply = JSON.parse(buffer.subarray(end + 4, end + 4 + length));
         buffer = buffer.subarray(end + 4 + length);
-        assert.equal(reply.id, replies.length + 1);
+        assert.equal(reply.id, `fixture-${next++}`);
+        if (pollList) {
+          if (next === 1) {
+            assert.equal(reply.result?.granted_role, 'primary', JSON.stringify(reply.error));
+          } else {
+            assert(reply.result, JSON.stringify(reply.error));
+            const match = pollList(reply.result);
+            if (match) return match;
+            await delay(100);
+          }
+          write(next, ['agent/list', {}]);
+          continue;
+        }
         replies.push(reply);
         if (replies.length === requests.length) return replies;
       }
@@ -137,9 +152,32 @@ async function control(socket, requests) {
     peer.destroy();
   }
 }
-async function createSession(client) {
-  const session = await client.createSession({ requestExtensions: true });
+async function createSession(client, usage = false) {
+  const approval = process.env.MEZ_FIXTURE_EXTENSION_APPROVAL;
+  const session = await client.createSession({
+    ...(usage ? { extensions: { enabled: true, sdkPath: '/usage-sdk' } } : { requestExtensions: true }),
+    enableConfigDiscovery: true,
+    hookDirectories: [join(process.env.HOME, '.copilot/hooks')],
+    ...(approval === 'once' ? { permissions: { onRequest(request, invocation) {
+      if (request.kind !== 'extension-launch' || request.extensionName !== 'user:mezzanine'
+          || request.capabilities?.length || request.managedApprovalRequired === true
+          || invocation.hostAutoApprovalAllowed !== true || invocation.requiresHumanApproval === true) {
+        if (request.kind === 'extension-launch') console.log('fixture declined an extension launch request');
+        return { kind: 'reject' };
+      }
+      console.log('fixture granted one-time approval to the installed Mezzanine extension');
+      return { kind: 'approve-once' };
+    } } } : {}),
+  });
   assert(session.sessionId, 'no isolated session');
+  if (process.env.MEZ_FIXTURE_FIRST_TURN === '1') {
+    // Diagnostic only: a synthetic first turn in the offline namespace.
+    // Do not print vendor errors or inspect the conversation.
+    void session.send({ prompt: 'Offline lifecycle probe' }).then(
+      () => console.log('fixture first turn submitted'),
+      () => console.log('fixture first turn rejected'),
+    );
+  }
   return session;
 }
 
@@ -174,51 +212,147 @@ async function waitForSessionHosts(daemonPid, sessions) {
   assert.fail('not all SDK sessions launched the installed extension under their daemon');
 }
 
-async function startSession(port, { CopilotClient, RuntimeConnection }) {
-  const client = new CopilotClient({ connection: RuntimeConnection.forUri(`127.0.0.1:${port}`) });
+async function startSession(port, { CopilotClient, RuntimeConnection }, usage = false) {
+  const client = new CopilotClient(typeof RuntimeConnection.forTcp === 'function'
+    ? { mode: 'coding-agent', runtime: RuntimeConnection.forTcp('127.0.0.1', port) }
+    : { connection: RuntimeConnection.forUri(`127.0.0.1:${port}`) });
   try {
     await client.start();
-    return { client, session: await createSession(client) };
+    return { client, session: await createSession(client, usage) };
   } catch (error) {
     await client.stop();
     throw error;
   }
 }
-// This independent control request checks the shipped refusal, not the
-// extension's socket traffic. Route state witnesses resolver activity only.
+// This process has no native extension-host ancestry. A real SDK session ID
+// and its current pairing generation cannot stand in for the Unix writer.
 async function assertDirectAttachRefused(socket, session, generation) {
   const [reply] = await control(socket, [['agent/external/copilot-paired-attach', {
     pairing_generation: generation, external_session_id: session.sessionId,
   }]]);
-  assert.equal(reply.error?.code, -32601);
-  assert.equal(reply.error?.message, 'paired Copilot callback requires bounded async native admission');
+  const refusal = reply.error;
+  assert(
+    (refusal?.code === -32002 && refusal.data?.mezzanine_code === 'forbidden')
+      || (refusal?.code === -32004 && refusal.message === 'Copilot extension native evidence unavailable'),
+    JSON.stringify(refusal),
+  );
   assert.equal(reply.result, undefined);
-  const [init, list] = await control(socket, [initialize, ['agent/list', {}]]);
-  assert.equal(init.result?.granted_role, 'primary');
-  assert(list.result.agents.every(agent => agent.harness === undefined));
-  assert.deepEqual(list.result.external_token_usage, []);
+}
+
+async function waitForObserver(socket, session, generation, noOriginal, usage = false) {
+  return control(socket, [initialize], list => {
+    const row = list.agents.find(agent => agent.harness === 'copilot'
+      && agent.external_session_id === session.sessionId);
+    if (row?.pairing_generation === generation) {
+      assert.equal(row.source_scope, 'server');
+      assert.equal(row.pane_id, null);
+      assert.equal(row.window_id, null);
+      assert.equal(row.no_original, noOriginal);
+      assert.equal(row.telemetry_health, 'paired');
+      assert.deepEqual(row.controls, []);
+      if (usage && list.external_token_usage.length === 0) return;
+      assert.deepEqual(list.external_token_usage.map(({ model, input_tokens, output_tokens, cached_input_tokens }) =>
+        ({ model, input_tokens, output_tokens, cached_input_tokens })), usage
+        ? [{ model: 'installed-fixture', input_tokens: 10, output_tokens: 4, cached_input_tokens: 3 }]
+        : []);
+      return row;
+    }
+  });
+}
+
+// Route publication proves the resolver ran, not that the vendor invoked a
+// classic hook. Diagnose the missing boundary before polling observer status.
+async function waitForClassic(pid, session, ended = false) {
+  const deadline = performance.now() + 8000;
+  do {
+    const record = (await readdir(state)).find(name => name.startsWith(`${uid}-${pid}-`)
+      && /-copilot-[0-9a-f-]+\.json$/.test(name));
+    if (record) {
+      const lifecycle = JSON.parse(await readFile(join(state, record), 'utf8'));
+      const run = lifecycle.sessions[session.sessionId];
+      if (run?.run > 0 && (run.phase === 'ended') === ended) return;
+    }
+    await delay(100);
+  } while (performance.now() < deadline);
+  assert.fail(`no durable classic ${ended ? 'SessionEnd' : 'SessionStart'} for the SDK session`);
+}
+
+async function waitForMarker(path) {
+  for (let attempt = 0; attempt < 200; attempt++) {
+    const result = await readFile(path, 'utf8').catch(error => {
+      if (error.code === 'ENOENT') return undefined;
+      throw error;
+    });
+    if (result !== undefined) return;
+    await delay(25);
+  }
+  assert.fail('no committed terminal reply to discard');
+}
+
+function assertCanonicalExpense() {
+  const db = new DatabaseSync(join(process.env.HOME, '.config/mezzanine/token-usage.sqlite'), { readOnly: true });
+  try {
+    assert.equal(db.prepare('SELECT count(*) AS count FROM external_copilot_calls').get().count, 1);
+    assert.deepEqual(db.prepare('SELECT input_tokens, output_tokens, cached_input_tokens, project_id FROM token_usage_events')
+      .all().map(row => ({ ...row })), [{ input_tokens: 10, output_tokens: 4, cached_input_tokens: 3, project_id: null }]);
+  } finally { db.close(); }
 }
 let client;
 let paneClient;
 try {
-  const install = own(spawn(installer, ['install', process.env.HOME], { stdio: 'ignore' }));
+  await mkdir(process.env.HOME, { mode: 0o700 });
+  const install = own(spawn(installer ?? mez, installer ? ['install', process.env.HOME] : ['bootstrap', 'copilot'],
+    { stdio: ['ignore', 'ignore', 'inherit'] }));
   assert.deepEqual(await install.exited, [0, null], 'candidate installation failed');
+  const hooks = JSON.parse(await readFile(join(process.env.HOME, '.copilot/hooks/mezzanine.json'), 'utf8'));
+  assert.deepEqual(hooks.hooks.sessionStart[0].args, ['copilot-route-hook', 'sessionStart'],
+    'fixture requires the revision-8 candidate install');
   await mkdir(runtime, { recursive: true, mode: 0o700 });
   const sdkApi = await import(pathToFileURL(sdk).href);
   const { process: daemon } = own(launchCopilot(copilot));
-  const outside = await startSession(await listeningPort(daemon), sdkApi);
+  const testUsage = process.env.MEZ_FIXTURE_EXTENSION_APPROVAL === 'once';
+  const outside = await startSession(await listeningPort(daemon), sdkApi, testUsage);
   client = outside.client;
   await route(daemon.pid, null, 1, true);
-  console.log('extension resolver reached waiting');
+  console.log('Copilot pairing reached waiting');
   const first = serve('first');
   await route(daemon.pid, first.socket, 1, true);
-  console.log('extension resolver selected first real Mez server');
+  await waitForClassic(daemon.pid, outside.session);
+  const discovered = await outside.session.rpc?.extensions?.list?.().catch(() => undefined);
+  const installed = discovered?.extensions?.find(row => row.id === 'user:mezzanine');
+  if (process.env.MEZ_FIXTURE_EXTENSION_APPROVAL === 'control') {
+    assert.equal(installed?.status, 'failed', 'no-approval control must observe a failed launch');
+    const [, list] = await control(first.socket, [initialize, ['agent/list', {}]]);
+    assert(Array.isArray(list.result?.agents), 'expected agent list from the control receiver');
+    assert(!list.result.agents.some(row => row.external_session_id === outside.session.sessionId));
+    await outside.session.disconnect();
+    await waitForClassic(daemon.pid, outside.session, true);
+    console.log('no-approval control: classic Start settled, extension launch failed, no observer row');
+  } else {
+  assert(installed?.status !== 'failed' && installed?.status !== 'disabled',
+    'Copilot did not launch the installed Mezzanine extension; check the fixture’s Copilot approval and extension policy');
+  const firstRow = await waitForObserver(first.socket, outside.session, 1, true);
+  console.log('installed extension proved its observer on the first Mez server');
   const second = serve('second');
+  await ready(second.socket);
   await delay(1800);
   await route(daemon.pid, first.socket, 1, true);
+  if (testUsage) {
+    await writeFile('/fixture/submit-usage', '', { flag: 'wx', mode: 0o600 });
+    await waitForMarker('/fixture/terminal-reply-dropped');
+    assertCanonicalExpense();
+  }
   first.process.kill();
   await first.exited;
-  await route(daemon.pid, second.socket, 2, true);
+  // The healthy observer checks its route every 10s, then retries when unavailable.
+  await route(daemon.pid, second.socket, 2, true, 18000);
+  const rehomed = await waitForObserver(second.socket, outside.session, 2, true, testUsage);
+  assert.equal(rehomed.agent_id, firstRow.agent_id);
+  assert(rehomed.observer_epoch > firstRow.observer_epoch);
+  if (testUsage) {
+    assertCanonicalExpense();
+    console.log('one durable unattributed expense and one successor projection after a lost terminal reply');
+  }
   await assertDirectAttachRefused(second.socket, outside.session, 2);
   console.log('extension resolver stayed sticky and rehomed after confirmed loss');
 
@@ -257,12 +391,34 @@ try {
   await waitForSessionHosts(panePid, [inside.session, sibling]);
   await route(panePid, original.socket, 1, false);
   await route(daemon.pid, second.socket, 2, true);
+  await waitForClassic(panePid, inside.session);
+  await waitForClassic(panePid, sibling);
+  const originalRow = await waitForObserver(original.socket, inside.session, 1, false);
+  const siblingRow = await waitForObserver(original.socket, sibling, 1, false);
+  assert.notEqual(originalRow.agent_id, siblingRow.agent_id);
+  assert.notEqual(originalRow.agent_id, firstRow.agent_id);
   await assertDirectAttachRefused(original.socket, inside.session, 1);
   await sibling.disconnect();
   await inside.session.disconnect();
   await outside.session.disconnect();
+  await waitForClassic(panePid, sibling, true);
+  await waitForClassic(panePid, inside.session, true);
+  await waitForClassic(daemon.pid, outside.session, true);
+  for (const [receiver, retired] of [[original, [inside.session, sibling]], [second, [outside.session]]]) {
+    await control(receiver.socket, [initialize], list =>
+      retired.every(session => !list.agents.some(row => row.external_session_id === session.sessionId)));
+  }
   console.log('two live daemons kept separate routes; two installed session hosts shared the receipt-backed daemon');
   console.log('direct managed attach RPC refused');
+  }
+} catch (error) {
+  const files = await readdir(state).catch(() => []);
+  console.error('fixture state categories:', {
+    routes: files.filter(file => /^\d+-\d+-\d+\.json$/.test(file)).length,
+    lifecycle: files.filter(file => /-copilot-[0-9a-f-]+\.json$/.test(file)).length,
+    observer: files.filter(file => /-copilot-observers-/.test(file)).length,
+  });
+  throw error;
 } finally {
   try { await Promise.all([client?.stop(), paneClient?.stop()]); }
   finally {

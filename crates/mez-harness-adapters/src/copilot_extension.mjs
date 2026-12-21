@@ -180,11 +180,12 @@ async function exchange(target, operation, extra, project) {
 }
 
 function attachment(target) {
-  return exchange(target, "attach", {}, value => {
+  return exchange(target, "attach", {}, (value, terminal) => {
+    const managed = target.generation !== undefined;
+    if (managed && terminal) return Object.freeze({ terminal: true });
     const fields = ["protocol", "registered", "controls", "agent_id", "generation",
       "observer_witness", "run_id", "observer_epoch", "observer_instance",
       "external_session_id", "usage", "observer_transport", "expires_at_unix_seconds", "lease_seconds"];
-    const managed = target.generation !== undefined;
     if (!exact(value, fields) || value.protocol !== "external-agent/1" || value.registered !== true
         || !Array.isArray(value.controls) || value.controls.length !== 0 || !identifier(value.agent_id)
         || !positive(value.generation) || !positive(value.run_id)

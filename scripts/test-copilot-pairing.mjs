@@ -7,6 +7,7 @@ import { mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from "
 import { createConnection, createServer } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -280,7 +281,10 @@ test("real Mez receivers durably settle and replay a classic callback across han
     assert.equal((await lines.next()).value, "{}");
     await waitForReceipt();
     const settled = JSON.parse(await readFile(lifecyclePath, "utf8"));
-    assert.deepEqual(settled.sessions, { fixture: { phase: "ended", timestamp: 43, run: 1 } });
+    assert.deepEqual(Object.keys(settled.sessions), ["fixture"]);
+    const { end_fence: fence, ...lifecycle } = settled.sessions.fixture;
+    assert.deepEqual(lifecycle, { phase: "ended", timestamp: 43, run: 1 });
+    assert(Number.isSafeInteger(fence?.tick) && fence.tick > 0);
     assert.equal(settled.gaps.length, 1);
     assert.equal(settled.gaps[0].event, "sessionStart");
     assert.equal(settled.gaps[0].timestamp, 42);
@@ -315,6 +319,195 @@ test("real Mez receivers durably settle and replay a classic callback across han
     child?.stdin.end();
     server?.kill();
     await Promise.all([childExit, serverExit]);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("native managed Copilot writer settles a single unattributed call across handoff", nativeOnly, async () => {
+  const root = await mkdtemp("/tmp/mez-cpr-");
+  const helper = process.env.MEZ_TEST_PEER_HELPER;
+  const uid = process.geteuid();
+  const home = join(root, "home"), runtime = join(root, `mez-${uid}`);
+  const config = join(home, ".config", "mezzanine");
+  const stateDirectory = join(config, "harness-pairing", "state");
+  const daemon = join(root, "copilot");
+  const fixture = fileURLToPath(new URL("./fixtures/copilot-managed-route.c", import.meta.url));
+  const env = { HOME: home, MEZ_TMPDIR: root, XDG_RUNTIME_DIR: root, SHELL: "/bin/sh", TERM: "xterm-256color" };
+  const receivers = [];
+  let child, childExit;
+  function serve(name) {
+    const socket = join(runtime, `${name}.sock`);
+    const process = spawn(helper, ["-S", socket, "serve", "--no-aux-sockets"], {
+      env, stdio: ["ignore", "ignore", "inherit"],
+    });
+    const receiver = { socket, process, exit: once(process, "close") };
+    receivers.push(receiver);
+    return receiver;
+  }
+  async function awaitClassicEndOrStart(pid, phase) {
+    for (let attempt = 0; attempt < 200; attempt++) {
+      const files = await readdir(stateDirectory).catch(error => {
+        if (error.code === "ENOENT") return [];
+        throw error;
+      });
+      const record = files.find(name => name.startsWith(`${uid}-${pid}-`)
+        && /-copilot-[0-9a-f-]+\.json$/.test(name));
+      if (record) {
+        const value = JSON.parse(await readFile(join(stateDirectory, record), "utf8"));
+        if (value.sessions.fixture?.phase === phase) return;
+      }
+      await delay(25);
+    }
+    assert.fail(`managed classic session did not reach ${phase}`);
+  }
+  try {
+    await mkdir(config, { recursive: true, mode: 0o700 });
+    await mkdir(runtime, { mode: 0o700 });
+    await promisify(execFile)("cc", ["-Wall", "-Wextra", "-Werror", "-o", daemon, fixture], { timeout: 10000 });
+    const original = serve("original");
+    child = spawn(daemon, ["--server", "--port", "0", "--managed-server", helper, home], {
+      env: { ...env, MEZ_TEST_REPEAT_ROUTE: "1" }, stdio: ["pipe", "pipe", "inherit"],
+    });
+    childExit = once(child, "close");
+    const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+    const line = async () => {
+      const result = await lines.next();
+      assert(!result.done, "native managed fixture exited prematurely");
+      return result.value;
+    };
+    let next = 0;
+    async function send(receiver, generation, action, fields = {}, discardReply = false) {
+      const id = `fixture-${next++}`;
+      const body = JSON.stringify({ jsonrpc: "2.0", id, method: `agent/external/copilot-paired-${action}`,
+        params: { pairing_generation: generation, external_session_id: "fixture", ...fields } });
+      child.stdin.write(`${discardReply ? "!" : ""}${receiver.socket}\n${body}\n`);
+      if (discardReply) {
+        assert.equal(await line(), "reply-discarded");
+        return;
+      }
+      const reply = JSON.parse(await line());
+      assert.equal(reply.id, id);
+      if (reply.result) assert.equal(reply.result.pairing_generation, generation);
+      return reply;
+    }
+    async function attach(receiver, generation) {
+      const reply = await send(receiver, generation, "attach");
+      assert.equal(reply.result?.observer_instance, "copilot-managed-hooks-1", JSON.stringify(reply.error));
+      return reply.result;
+    }
+    const selectors = receipt => ({ generation: receipt.generation,
+      observer_epoch: receipt.observer_epoch, observer_witness: receipt.observer_witness,
+      observer_id: "a".repeat(64) });
+    const terminal = { call_id: "b".repeat(64), model: "fixture", counters: { input_tokens: 10, output_tokens: 4 } };
+    child.stdin.write("h");
+    assert.equal(await line(), "{}");
+    await awaitClassicEndOrStart(child.pid, "ready");
+    child.stdin.write("y");
+    assert.equal((await send(original, 1, "attach")).error?.code, -32002);
+    child.stdin.write("-\n");
+    assert.equal(await line(), "writer-exited");
+    child.stdin.write("x");
+    assert((await send(original, 1, "attach", { external_session_id: "another-session" })).error);
+    const first = await attach(original, 1);
+    assert((await send(original, 1, "terminal", { ...selectors(first), ...terminal })).error);
+    assert(!(await listAgentsAndUsage(original.socket)).agents.some(agent => agent.harness === "copilot"));
+    const firstPulse = await send(original, 1, "pulse", { ...selectors(first), sequence: 1 });
+    assert.equal(firstPulse.result?.observed, true, JSON.stringify(firstPulse.error));
+    const row = (await listAgentsAndUsage(original.socket)).agents.find(agent => agent.agent_id === first.agent_id);
+    assert.equal(row?.source_scope, "server");
+    assert.equal(row.pane_id, null);
+    assert.deepEqual(row.controls, []);
+    await send(original, 1, "terminal", { ...selectors(first), ...terminal }, true);
+    // Observe the transaction from an independent reader. The writer never
+    // received an ACK and must carry the same payload into the next route.
+    const db = new DatabaseSync(join(config, "token-usage.sqlite"), { readOnly: true });
+    let checkpoint;
+    try {
+      const query = db.prepare(`SELECT s.revision FROM external_copilot_calls c
+        JOIN external_usage_streams s ON s.id = c.stream_id`);
+      for (let attempt = 0; attempt < 200; attempt++) {
+        checkpoint = query.get();
+        if (checkpoint) break;
+        await delay(25);
+      }
+    } finally { db.close(); }
+    assert(checkpoint, "terminal transaction must commit even when its reply is lost");
+
+    child.stdin.write("-\n");
+    assert.equal(await line(), "writer-exited");
+    original.process.kill();
+    await original.exit;
+    const successor = serve("successor");
+    child.stdin.write("r");
+    const route = decodeCopilotPairingRoute(`${await line()}\n`);
+    // Starting a receiver is asynchronous; the first probe may still wait.
+    if (route?.status !== "paired") {
+      for (let attempt = 0; attempt < 100; attempt++) {
+        await delay(25);
+        child.stdin.write("r");
+        const selected = decodeCopilotPairingRoute(`${await line()}\n`);
+        if (selected?.socket === successor.socket && selected.generation === 2) break;
+      }
+    } else assert.deepEqual(route, { status: "paired", socket: successor.socket, generation: 2 });
+    child.stdin.write("x");
+    assert((await send(successor, 1, "attach")).error);
+    const rehomed = await attach(successor, 2);
+    assert.equal(rehomed.agent_id, first.agent_id);
+    assert(rehomed.observer_epoch > first.observer_epoch);
+    assert((await send(successor, 2, "pulse", { ...selectors(first), sequence: 1 })).error);
+    assert.equal((await send(successor, 2, "pulse", { ...selectors(rehomed), sequence: 1 })).result?.observed, true);
+    const replay = await send(successor, 2, "terminal", { ...selectors(rehomed), ...terminal });
+    assert.deepEqual(replay.result, { accepted: true, durable: true, pairing_generation: 2, applied: false,
+      revision: checkpoint.revision, coverage: { source: "terminal-observation-external-reported",
+        origin: "unattributed", reasoning_known: false } });
+    const gap = await send(successor, 2, "usage-gap", { ...selectors(rehomed), reason: "observer-lost" });
+    assert.equal(gap.result?.observed, true);
+    const projected = await listAgentsAndUsage(successor.socket);
+    const successorRow = projected.agents.find(agent => agent.agent_id === first.agent_id);
+    assert.equal(successorRow?.pairing_state, "rehomed");
+    assert.equal(successorRow.usage_gap, "observer-lost");
+    assert.deepEqual(projected.usage.map(({ harness, model, input_tokens, output_tokens }) =>
+      ({ harness, model, input_tokens, output_tokens })), [
+      { harness: "copilot", model: "fixture", input_tokens: 10, output_tokens: 4 },
+    ]);
+
+    const database = new DatabaseSync(join(config, "token-usage.sqlite"), { readOnly: true });
+    try {
+      assert.equal(database.prepare("SELECT count(*) AS n FROM external_copilot_calls").get().n, 1);
+      assert.deepEqual(database.prepare("SELECT input_tokens, output_tokens, project_id FROM token_usage_events").all()
+        .map(row => ({ ...row })), [{ input_tokens: 10, output_tokens: 4, project_id: null }]);
+    } finally { database.close(); }
+
+    child.stdin.write("@end\n");
+    assert.equal(await line(), "{}");
+    await awaitClassicEndOrStart(child.pid, "ended");
+    const retired = { observer_retired: true, pairing_generation: 2 };
+    assert.deepEqual((await send(successor, 2, "attach")).result, retired);
+    assert(!(await listAgentsAndUsage(successor.socket)).agents.some(agent => agent.agent_id === first.agent_id));
+    child.stdin.write("@reopen\n");
+    assert.equal(await line(), "{}");
+    await awaitClassicEndOrStart(child.pid, "ready");
+    assert.deepEqual((await send(successor, 2, "attach")).result, retired);
+    assert.deepEqual((await send(successor, 2, "pulse", { ...selectors(rehomed), sequence: 2 })).result, retired);
+    assert(!(await listAgentsAndUsage(successor.socket)).agents.some(agent => agent.agent_id === first.agent_id));
+    child.stdin.write("-\n");
+    assert.equal(await line(), "writer-exited");
+    child.stdin.write("x");
+    const reopened = await attach(successor, 2);
+    assert.equal(reopened.agent_id, first.agent_id);
+    assert.equal(reopened.run_id, rehomed.run_id + 1);
+    assert.equal((await send(successor, 2, "pulse", { ...selectors(reopened), sequence: 1 })).result?.observed, true);
+    const reopenedRow = (await listAgentsAndUsage(successor.socket)).agents.find(agent => agent.agent_id === first.agent_id);
+    assert.equal(reopenedRow?.generation, reopened.run_id);
+    assert.equal(reopenedRow?.usage_gap, null);
+    child.stdin.write("-\n");
+    assert.equal(await line(), "writer-exited");
+    child.stdin.end();
+    assert.deepEqual(await childExit, [0, null]);
+  } finally {
+    child?.stdin.end();
+    for (const receiver of receivers) receiver.process.kill();
+    await Promise.all([childExit, ...receivers.map(receiver => receiver.exit)]);
     await rm(root, { recursive: true, force: true });
   }
 });

@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "linux")]
 pub(crate) mod classic_writer;
+#[cfg(target_os = "linux")]
+pub(crate) mod extension_writer;
 
 /// Fences a native-qualified daemon's route against concurrent publication.
 /// The root and destination come from the receiving service, not the callback.

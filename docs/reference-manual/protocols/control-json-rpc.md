@@ -1888,7 +1888,18 @@ If the bounded relinker exits with pending entries, it records
 resume delivery. This path does not enroll a pane or renew an observer, and
 supplies no usage counters or accounting authority.
 
-The revision7 installed entry retains the read-only startup retry introduced in
+The Linux managed extension uses the separate internal `copilot-paired-attach`,
+`copilot-paired-pulse`, `copilot-paired-terminal` and `copilot-paired-usage-gap`
+methods under `agent/external/`. These use `pairing_generation` in place of
+`pane_id` and bind the observer to the classic run, epoch and native writer.
+Successful replies echo the selected generation. A durable terminal reply
+acknowledges the shared canonical ledger; a same-owner checkpoint is visible in
+receiver totals only. `agent/list` rows use `source_scope: "server"`, null pane
+and window, and an empty `controls` array. The row reports pairing generation,
+observer epoch and original/current receiver identities; it does not identify
+which client requested the work.
+
+The direct installed entry retains the read-only startup retry introduced in
 revision5. It validates inert ordinary routing before importing/joining the SDK;
 missing/invalid routing starts no SDK work or timers. Configured hints still grant
 no native authority. Attachment retries occur only during a
@@ -2621,7 +2632,7 @@ event stream. Transport endpoint authentication alone never authorizes events.
 - [Normative control contract](../../../SPEC.md#13-control-endpoint)
 
 
-The owned Copilot revision7 client uses these fixed terminal/gap methods for
+The owned Copilot client uses the fixed direct or managed terminal/gap methods for
 live per-call SDK metadata only. Its bounded64-record queue waits for an actual
 positive concrete pulse ACK (including a later ACK after loss), then serializes
 at most3 attempts per immutable record with500ms retry spacing. Full accounting

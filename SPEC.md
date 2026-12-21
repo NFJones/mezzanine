@@ -855,15 +855,19 @@ cross-process source handoff, restart continuity, macOS execution or full billin
 
 #### Classic hook installation and source limits
 
-Copilot revision7 MAY install the compiled `hooks/mezzanine.json` user file
+Copilot revision 8 MAY install the compiled `hooks/mezzanine.json` user file
 under the documented COPILOT_HOME/default root, version1 direct-exec/args hook
 syntax for sessionStart/userPromptSubmitted/preToolUse/postToolUse/notification/
 agentStop/errorOccurred/sessionEnd and a fixed installing binary, plus the owned
 `extensions/mezzanine/extension.mjs`, `copilot_extension.mjs`,
 `copilot_lifetime.mjs`, `copilot_usage.mjs` and fixed installing-
 binary `peer_helper.mjs` files. Exact
-revision1/2/3/4/5/6 bytes MUST remain independently recognized for receipt-qualified
-upgrade/repair. The extension MAY join the existing session using the bundled
+revision 1–7 bytes, including both revision-7 activation ownership variants,
+MUST remain independently recognized for receipt-qualified upgrade/repair.
+Revision 8 adds the fixed managed routing entry points and modules; it MUST
+preserve the ordinary pane-scoped path and MUST NOT grant Copilot extension
+launch approval or override vendor trust, disablement, or sandbox policy.
+The extension MAY join the existing session using the bundled
 SDK without contributing tools, hooks or permission handlers. It MAY request
 `agent/external/copilot-attach` with only pane/session selectors. Attachment MUST
 require the original live first-epoch source and actual socket-writer direct-
@@ -878,7 +882,7 @@ MUST fence pending/late attachment before any pulse lifetime starts; successful
 attachment MUST end startup retries permanently. These retries MUST NOT create
 an enrollment, claim early provider admission or supply observer freshness.
 
-Revision 8 is a compiled installer candidate, not the default selection.
+Revision 8 is the default installer selection.
 On supported Linux managed launches it resolves the daemon incarnation's
 launch server without pane hints. With no original association and no inherited
 Mez launch markers, it instead waits or selects the newest eligible local
@@ -887,12 +891,14 @@ transient failure; confirmed loss allows a compatible successor. Route selection
 alone MUST NOT enroll an observer. Neither selection nor attachment qualifies
 delivery: a positive pulse from the current observer is required. A transient
 failure parks queued reports without marking observer loss or replacing the
-selected binding. Exact generation-bound retirement or a confirmed generation
-change away from a previously proven observer records a bounded `observer-lost`
-gap; the gap is eligible for delivery only after a successor's positive pulse.
-Managed extension ingress remains disabled.
-The candidate's bounded live queue survives route changes only within the same
-extension lifetime. Shutdown or process loss can discard undelivered reports;
+selected binding. A confirmed pairing change away from a previously proven
+observer records a bounded `observer-lost` gap, deliverable after a successor's
+positive pulse in the same classic run. Exact retirement or a change of classic
+run ends that observer lifetime; it MUST NOT send queued usage or gaps into the
+new run. A reopened run requires a native host born after the preceding End
+boundary; missing clock evidence cannot qualify that host.
+The bounded live queue survives route changes only within the same classic run
+and extension lifetime. Shutdown or process loss can discard undelivered reports;
 neither a reload nor a later successful pulse proves continuous coverage, and
 the extension MUST NOT import history to fill that gap.
 
@@ -931,7 +937,7 @@ ordering. The daemon alone MAY renew leases from this proof. The installed loop
 MUST serialize10second pulses, retry the same counter after ACK loss and stop on
 shutdown/terminal refusal without reenrolling. It MUST NOT alter vendor state,
 claim expense, or enable extensions/experiments.
-The globally installed entry MUST validate inert ordinary MEZ/pane routing hints
+For ordinary direct launches, the entry MUST validate inert MEZ/pane routing hints
 before importing or joining the bundled SDK. Missing/invalid hints MUST remain
 neutral without SDK work or attachment/pulse retry timers. Syntactically configured
 hints MUST NOT grant authority; actual native peer/source checks remain mandatory,
@@ -1020,10 +1026,33 @@ of the gap, without changing a session fence. Only one of those two exact result
 may remove the entry. If the 15-second retry window ends with entries still
 pending, record the content-free `spool-delivery-window-exhausted` diagnostic
 and retain the entries for a later qualified hook wake; server startup alone
-does not wake an idle relinker. This path does not activate the revision-8 extension.
+does not wake an idle relinker.
 
-Bootstrap MUST report lifecycle unverified and accounting unavailable-safe-
-activation. Documented OTel activation is environment/VS Code/enterprise policy,
+Managed Copilot pairing is server-scoped. A verified launch association selects
+the original Mez server while it is eligible. A positively identified outside-Mez
+daemon may select the newest eligible local server. After confirmed endpoint
+loss or instance replacement, select the newest eligible same-UID server with
+compatible roots, or wait if none is available. An unverified launch MUST NOT
+be treated as an outside-Mez launch. The pairing generation fences each handoff.
+The actual Unix writer for managed observer requests MUST be the native
+extension host of the paired daemon, with matching startup session and observer
+entry evidence. A durable classic run is required; attachment alone MUST NOT
+publish a healthy row. A concrete, acknowledged pulse is required for status,
+terminal usage and coverage gaps. A stale route, run, observer epoch, or writer
+MUST NOT publish into a successor run. Expiry, writer loss and exact SessionEnd
+retire or hide the corresponding observer without undoing durable accounting.
+
+Managed rows MUST have no pane or window authority. They describe a session on
+the paired server, not the client that requested the work. Terminal metadata
+uses the shared canonical call ledger; a compatible retry after a lost reply
+MUST NOT charge again. An exact same-owner checkpoint may project into receiver
+totals, never pane totals. Cross-owner replay is acknowledgement only. Original
+request project remains unknown; neither route nor usage metadata supplies it.
+
+Bootstrap MUST report lifecycle `unverified`. An enabled extension flag leaves
+usage `unverified`; a vendor-policy refusal reports `unavailable-vendor-policy`.
+An installation report MUST NOT claim runtime readiness or billing coverage.
+Documented OTel activation is environment/VS Code/enterprise policy,
 not an owned ordinary user-hook setting; bootstrap MUST NOT fabricate settings,
 create enterprise policy, mutate parent environment, redirect an existing exporter
 or enable content capture. No unqualified loopback/session-label span MAY bill a

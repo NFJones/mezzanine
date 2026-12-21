@@ -46,6 +46,8 @@ pub(crate) struct RuntimeControlComponent {
     server_paired: super::server_paired::ServerPairedRegistry,
     /// Server-scoped Cursor persistent-process pairings.
     cursor_paired: super::cursor_paired::CursorPairedRegistry,
+    #[cfg(target_os = "linux")]
+    pub(super) copilot_managed_status: super::copilot_paired_wire::ManagedStatus,
 }
 
 /// Exact-client authority retained for one short-lived Unix event handshake.
@@ -106,6 +108,8 @@ impl RuntimeControlComponent {
             external_usage_begins: Default::default(),
             server_paired: Default::default(),
             cursor_paired: Default::default(),
+            #[cfg(target_os = "linux")]
+            copilot_managed_status: Default::default(),
         }
     }
 

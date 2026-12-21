@@ -98,7 +98,7 @@ The dedicated installed-source acceptance fixture runs the actual CLI in cleared
 environments with temporary HOME/default roots: absent-root dry-run, install,
 repeat, recognized missing-file repair, and read-only installed preview/check.
 Authored settings/statusline/exporter content and sibling callbacks survive repair;
-Copilot revision7 adds only its missing receipt-owned activation leaf.
+Copilot owns only a missing supported activation leaf; revision 8 adds managed routing.
 Shared Codex/Cursor authored members survive repeat and preview. Whole-file
 absence repair cannot preserve callbacks already deleted with that file, so that
 case is qualified before adding shared authored members.
@@ -107,7 +107,7 @@ case is qualified before adding shared authored members.
 | --- | --- | --- |
 | Claude / `claude` | Child discovers installed skill/plugin/hooks metadata; SDK-shaped loader shim executes the installed module, real native helper ingress and local timer cancellation | Synthetic current-request final outcomes commit once on replay; missing usage stays unknown and reports a fixed current-epoch coverage gap after prior expense. Not an actual Claude vendor-loader or paid-request check. Native retirement after creator exit is separate from local SessionEnd. |
 | Codex / `codex` | Child reads installed hooks.json and executes exact commands; native enrollment, lifecycle and exact SessionEnd retirement | Revision7 synchronous model hooks report checked per-request usage with original native readiness/project origin, separate parent/child custody and durable replay. Native producer replacement under a retained pane root is qualified separately. All known app-server modes require unavailable requesting-client association; this is not default-daemon support. |
-| Copilot / `copilot` | Classic exec/args discovery, native lifecycle and exact SessionEnd retirement in this matrix; separate installed SDK-shaped native fixtures cover original pulses, early subagent usage and replay. | Revision7 defaults only a missing `EXTENSIONS` flag and preserves authored exporters/policy. Classic callbacks carry no counters; separate terminal observations commit once with explicit unattributed origin. Genuine pre-dispatch origin and actual vendor loading remain unqualified. |
+| Copilot / `copilot` | Classic exec/args discovery and native lifecycle; a separate offline Linux probe with installed Copilot exercises managed attachment, pulse, handoff and retirement. | Revision 8 preserves authored policy. Classic callbacks carry no counters; an installed probe with synthetic SDK usage verifies one unattributed expense and a successor projection after reply loss. This does not qualify live provider coverage or pre-dispatch origin. |
 | Cursor / `agent` | Child reads installed hooks.json and executes exact ordinary CLI hook commands; native lifecycle, duplicate/stale-generation fences and exact SessionEnd retirement | `unavailable-counter-schema`: missing, zero and IDE/SDK-shaped counters remain unavailable. Exact CLI expense semantics/native origin are not inferred; no forced print mode or status-line replacement. |
 | OpenCode / `opencode` | Separate installer, TUI route/cache and explicit Bun-native fixture; excluded from this four-creator run | The installed client-local TUI observer selects only its own cached root session and delivers finalized assistant-message usage through the shared durable-ACK client. The legacy server entry remains descriptor-gated and inert under ordinary launch. |
 | Pi / `pi` | Separate bare-bootstrap/ordinary-source fixtures cover native lifecycle, finite production-worker idle renewal, EOF/exit and exact retirement. | Separate installed finalized-message accounting, durable ACK-loss/recovery and bounded-stream fixtures; not part of the four-harness matrix or a full-spend claim. |
@@ -120,7 +120,7 @@ extension surfaces; they do not attest that a vendor loaded Mezzanine's bytes.
 | --- | --- | --- |
 | Claude | [Mods and policy](https://code.claude.com/docs/en/plugins/mods/overview) | Installed module/native matrix and separate request/child controls; actual SDK loading remains unverified. |
 | Codex | [Inspected hook source](https://github.com/openai/codex/tree/1cc3cf8060c5f1dbd4e3a4d75e1a77b523e0c1ad/codex-rs/hooks) | `codex_` native/projector/installed controls cover the supported direct-source subset; positive shared-daemon requesting-client association is unavailable. The source revision is evidence, not a required runtime version. |
-| Copilot | [Hook locations and events](https://docs.github.com/en/copilot/reference/hooks-reference) and [bundled-SDK extensions](https://docs.github.com/en/copilot/tutorials/create-an-extension) | Classic/native matrix plus separate SDK-shaped per-call projector, durable canonical replay, bounded gaps and exact missing-default activation controls. Original request/project provenance and actual vendor loading remain unqualified. |
+| Copilot | [Hook locations and events](https://docs.github.com/en/copilot/reference/hooks-reference) and [bundled-SDK extensions](https://docs.github.com/en/copilot/tutorials/create-an-extension) | Offline Linux qualification covers installed managed loading with scoped Copilot approval and canonical replay with synthetic SDK metadata. Original request/project provenance remains unavailable. |
 | Cursor | [Hook schema](https://cursor.com/docs/hooks) | Installed interactive callback matrix and Linux persistent, ACP, and local worker pairing fixtures. Vendor loading and exact usage remain unverified; IDE samples do not qualify CLI billing. |
 | OpenCode | [Plugin discovery](https://opencode.ai/docs/plugins/) and [ordinary TUI](https://opencode.ai/docs/tui/) | `scripts/test-opencode-tui.mjs` checks client-local selection, waits, disposal and durable-ACK finalized-message delivery. `external_enrollment_installed_opencode_tui_uses_client_local_association` is a separate explicit offline native fixture requiring an existing host runtime and built helper; the Rust unit path independently qualifies native admission and durable accounting. Actual vendor loading remains unverified. |
 | Pi | [Extension source](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/extensions.md) | Separate lifecycle/accounting and assembled acceptance scope; this matrix does not certify it. |
@@ -165,11 +165,11 @@ The old `--apply` and `--plan` flags are rejected, not aliases: scripts should
 remove `--apply` for installation and replace `--plan` with `--dry-run` for preview.
 The command is daemon-free and does not perform socket
 cleanup, vendor executable discovery, credential installation or hook-trust bypass.
-Copilot revision7 installs `hooks/mezzanine.json` under `COPILOT_HOME` or
+Copilot revision 8 installs `hooks/mezzanine.json` under `COPILOT_HOME` or
 `~/.copilot`, using the documented version1 CLI hook format and direct `exec`/`args`
 for sessionStart/userPromptSubmitted/preToolUse/postToolUse/notification/agentStop/
 errorOccurred/sessionEnd. It also installs a bundled-SDK observer extension in
-`extensions/mezzanine/`. It upgrades exact receipt-owned revision1/2/3/4/5/6 artifacts,
+`extensions/mezzanine/`. It upgrades exact receipt-owned revision 1–7 artifacts,
 pins the installing Mez executable and
 preserves authored sibling hooks and settings values, disableAllHooks, sandbox
 grants, policy hooks, credentials or exporters. Receipt-proven edits to that owned
@@ -192,9 +192,10 @@ classic enrollment: at most32 serialized attempts start within15seconds,500ms
 apart after failure, with a3second bound per exchange. Shutdown fences late
 attachment; first success ends retries. This tolerates initial enrollment or
 transport unavailability without creating a run or asserting health from retries.
-Outside Mez, missing/invalid ordinary routing leaves the globally installed entry
+On the ordinary direct path, missing or invalid routing leaves the entry
 neutral: it imports no SDK, joins no session and starts no retry timer. Configured
-routing still requires actual native peer/source verification; it is no authority.
+routing still requires native peer and source verification. Independently verified
+managed servers can pair without pane hints.
 The owned entry now observes live `assistant.usage` before awaiting attachment,
 including subagent metadata, and hashes the full accounting identity. It retains
 at most64 immutable model/counter records and sends only after an actual positive
@@ -202,7 +203,8 @@ pulse ACK, with at most3 attempts per record. Missing metadata, queue pressure
 and unavailable delivery use fixed bounded coverage-gap reasons. Unknown subsets
 stay unknown; cache counters are included in input, and billing multipliers are
 never currency. The canonical ledger deduplicates compatible terminal replays.
-Actual vendor early delivery and loading remain unqualified. Original
+The offline Linux probe verifies installed managed loading, not live provider
+event delivery. Original
 request time/project remains unknown; terminal observation is not a provider
 dispatch barrier. Activation reports describe the captured default/policy plan,
 not proof that Copilot loaded the observer.
@@ -239,8 +241,18 @@ status sequences. Duplicate pulses are time-inert; a new connection must prove
 the same native writer. Writer death invalidates extension proof even while the
 CLI survives. Pulses carry no expense or state, and daemon maintenance owns lease
 renewal. Terminal receipts use the separate accounting path; genuine original
-pre-request attribution and preexisting shared-daemon association remain
-unqualified.
+pre-request attribution remains unknown.
+
+On Linux, a qualified Copilot managed server pairs with its original Mez
+receiver, or with the newest compatible local receiver after confirmed loss.
+A verified outside-Mez daemon starts without an original receiver and waits if
+none is eligible. Once selected, the receiver stays paired while available.
+Several SDK sessions and foreground clients can share the daemon; Mez reports
+detached session rows on the paired server, not on the requesting pane. Those
+rows carry no controls, and terminal usage is unattributed. Copilot can require
+its own launch approval for the observer; bootstrap neither grants approval nor
+changes vendor policy. If Copilot declines to launch it, classic lifecycle can
+still settle, but there is no healthy observer or extension accounting.
 Sources: [classic hooks](https://docs.github.com/en/copilot/reference/hooks-reference),
 [bundled-SDK extensions](https://docs.github.com/en/copilot/tutorials/create-an-extension)
 and [monitoring](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference#opentelemetry-monitoring).
