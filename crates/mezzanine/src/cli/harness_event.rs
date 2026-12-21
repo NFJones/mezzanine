@@ -267,7 +267,29 @@ pub(super) async fn exchange_event_result(
     body: &str,
     expected_id: &str,
 ) -> Result<EventExchangeResult> {
-    match exchange_result_mode(socket, body, expected_id, false, true, None).await? {
+    exchange_event_result_from(socket, body, expected_id, None).await
+}
+
+/// Classifies an acknowledgement or permanent refusal only after checking the
+/// actual connected peer and reply writer against the selected native server.
+pub(super) async fn exchange_paired_event_result(
+    socket: &std::path::Path,
+    body: &str,
+    expected_id: &str,
+    server_instance: &str,
+) -> Result<EventExchangeResult> {
+    let identity = paired_peer_identity(server_instance)
+        .ok_or_else(|| MezError::invalid_state("paired event server identity unavailable"))?;
+    exchange_event_result_from(socket, body, expected_id, Some(identity)).await
+}
+
+async fn exchange_event_result_from(
+    socket: &std::path::Path,
+    body: &str,
+    expected_id: &str,
+    peer: Option<(u32, u64)>,
+) -> Result<EventExchangeResult> {
+    match exchange_result_mode(socket, body, expected_id, false, true, peer).await? {
         HeartbeatExchange::Observed(value) => Ok(EventExchangeResult::Observed(value)),
         HeartbeatExchange::Rejected => Ok(EventExchangeResult::Rejected),
         HeartbeatExchange::Forbidden => Err(MezError::invalid_state("event rejected")),
@@ -473,10 +495,11 @@ mod tests {
         let pid = std::process::id();
         let birth = current_process_start_token(pid);
         assert_ne!(birth, 0);
-        for (expected_pid, expected_birth, matches) in [
-            (pid + 1, birth, false),
-            (pid, birth + 1, false),
-            (pid, birth, true),
+        for (expected_pid, expected_birth, matches, reject) in [
+            (pid + 1, birth, false, false),
+            (pid, birth + 1, false, false),
+            (pid, birth, true, false),
+            (pid, birth, true, true),
         ] {
             let selected = server_instance_id(expected_pid, expected_birth, "test:session", 1);
             let server = async {
@@ -490,28 +513,36 @@ mod tests {
                     let mut rest = vec![0; frame.len() - 1];
                     stream.read_exact(&mut rest).await.unwrap();
                     assert_eq!(rest, frame[1..]);
+                    let reply = if reject {
+                        r#"{"jsonrpc":"2.0","id":"paired-test","error":{"code":-32006,"message":"fixture conflict","data":{"mezzanine_code":"conflict"}}}"#
+                    } else {
+                        r#"{"jsonrpc":"2.0","id":"paired-test","result":{"durable":true}}"#
+                    };
                     stream
-                        .write_all(&crate::control::encode_control_body(
-                            r#"{"jsonrpc":"2.0","id":"paired-test","result":{"durable":true}}"#,
-                        ))
+                        .write_all(&crate::control::encode_control_body(reply))
                         .await
                         .unwrap();
                 }
             };
             let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
                 tokio::join!(
-                    exchange_paired_result(&socket, "{}", "paired-test", &selected),
+                    exchange_paired_event_result(&socket, "{}", "paired-test", &selected),
                     server
                 )
             })
             .await
             .unwrap();
             if matches {
-                assert_eq!(result.unwrap(), serde_json::json!({"durable": true}));
+                match (result.unwrap(), reject) {
+                    (EventExchangeResult::Observed(value), false) => {
+                        assert_eq!(value, serde_json::json!({"durable": true}));
+                    }
+                    (EventExchangeResult::Rejected, true) => {}
+                    _ => panic!("unexpected settlement from the selected peer"),
+                }
             } else {
-                assert_eq!(
-                    result.unwrap_err().kind(),
-                    crate::error::MezErrorKind::Forbidden
+                assert!(
+                    matches!(result, Err(error) if error.kind() == crate::error::MezErrorKind::Forbidden)
                 );
             }
         }

@@ -283,7 +283,8 @@ server stays selected while live. After confirmed loss, the helper selects the
 newest compatible local server; a daemon started outside Mez starts with this
 fallback. When no eligible server is available, the helper queues bounded,
 content-free observations. The on-demand relinker retries for up to 15 seconds;
-after that, another callback can retry the remaining queue. A silent session's
+after that, another valid callback can retry the remaining queue, even if the
+queue is full and cannot accept that callback. A silent session's
 telemetry lease expires, but a new valid observation can resume the same session
 on that server without a duplicate registration. Pairing tracks the daemon, not
 its requesting client or a project inferred from the callback. It grants no

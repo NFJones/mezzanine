@@ -2022,7 +2022,10 @@ either the original `launch_token` or `no_original: true`. The observation uses
 Stop carry `generation_id`; Stop also carries `status` and `loop_count`. Start
 can include bounded `is_background_agent` and `composer_mode` metadata. A
 successful reply echoes the route generation, session, event, and, when supplied,
-`generation_id`. The helper retains a queued observation on an ambiguous reply.
+`generation_id`. On Linux, the helper binds probe results to the native server
+and reply writer. It checks that delivery connects to the selected process
+incarnation before sending and accepts settlement only from that reply writer.
+The helper retains a queued observation on an ambiguous reply or peer mismatch.
 No session label or metadata proves pane authority, project trust, or usage. A
 retired session label cannot be reused within the same daemon incarnation without
 distinct claim evidence. The daemon retains at most 256 session labels, including

@@ -11,28 +11,36 @@ use super::*;
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires freshly built sibling mez binary; installed Cursor relink qualification"]
 async fn external_cursor_installed_project_worker_delivers_queued_start() {
-    installed_cursor_paired_handoff("cursor-worker", "worker", true, false).await;
+    installed_cursor_paired_handoff("cursor-worker", "worker", true, false, false).await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires freshly built sibling mez binary; installed Cursor relink qualification"]
 async fn external_cursor_installed_persist_delivers_queued_start() {
-    installed_cursor_paired_handoff("cursor-persist", "persist", false, false).await;
+    installed_cursor_paired_handoff("cursor-persist", "persist", false, false, false).await;
+}
+
+/// Models the queue left by an expired relinker without waiting for its timer.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires freshly built sibling mez binary; installed Cursor spool qualification"]
+async fn external_cursor_installed_persist_recovers_full_spool() {
+    installed_cursor_paired_handoff("cursor-persist", "persist", false, false, true).await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires freshly built sibling mez binary; installed Cursor relink qualification"]
 async fn external_cursor_installed_acp_delivers_queued_start() {
-    installed_cursor_paired_handoff("cursor-acp", "acp", false, false).await;
+    installed_cursor_paired_handoff("cursor-acp", "acp", false, false, false).await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires freshly built sibling mez binary; installed Cursor relink qualification"]
 async fn external_cursor_installed_no_original_waits_then_rehomes() {
-    installed_cursor_paired_handoff("cursor-persist", "persist", false, true).await;
+    installed_cursor_paired_handoff("cursor-persist", "persist", false, true, false).await;
 }
 
 #[cfg(target_os = "linux")]
@@ -41,6 +49,7 @@ async fn installed_cursor_paired_handoff(
     topology: &str,
     project_scope: bool,
     no_original: bool,
+    full_spool: bool,
 ) {
     use crate::host::async_runtime::{
         AsyncRuntimeActorConfig, AsyncRuntimeControlConnectionConfig, AsyncRuntimeSessionActor,
@@ -116,31 +125,54 @@ async fn installed_cursor_paired_handoff(
     })
     .to_string();
 
-    fixture.socket.write_all(&[9]).await.unwrap();
-    fixture
-        .socket
-        .write_u32(launch.len().try_into().unwrap())
-        .await
-        .unwrap();
-    fixture.socket.write_all(launch.as_bytes()).await.unwrap();
     let mut neutral = [0];
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        fixture.socket.read_exact(&mut neutral),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(neutral, [1]);
-    let queued = crate::integrations::harness_pairing::read_spool_payloads(
-        &config,
-        uid,
-        creator.process_id,
-        creator.start_token,
-    )
-    .unwrap();
-    assert_eq!(queued.len(), 1);
-    assert!(!queued[0].1.to_string().contains("PRIVATE-CURSOR-FIXTURE"));
+    let send_start = async |socket: &mut tokio::net::UnixStream| {
+        socket.write_all(&[9]).await.unwrap();
+        socket
+            .write_u32(launch.len().try_into().unwrap())
+            .await
+            .unwrap();
+        socket.write_all(launch.as_bytes()).await.unwrap();
+        let mut neutral = [0];
+        tokio::time::timeout(Duration::from_secs(5), socket.read_exact(&mut neutral))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(neutral, [1]);
+    };
+    if full_spool {
+        use crate::integrations::harness_pairing::{SpoolAppendError, write_spool_payload};
+        let append = |value: serde_json::Value| {
+            write_spool_payload(
+                &config,
+                uid,
+                creator.process_id,
+                creator.start_token,
+                &value,
+            )
+        };
+        // Real append ordering: Start, distinct generations, then Stop for
+        // the last generation. No hook has run to create a relink worker.
+        append(serde_json::json!({"external_session_id":"worker-claim","event":"sessionStart"}))
+            .unwrap();
+        for generation in 0..62 {
+            append(serde_json::json!({"external_session_id":"worker-claim","event":"beforeSubmitPrompt","generation_id":format!("queued-{generation}")})).unwrap();
+        }
+        let stop = serde_json::json!({"external_session_id":"worker-claim","event":"stop","generation_id":"queued-61","status":"completed","loop_count":17});
+        append(stop.clone()).unwrap();
+        assert!(matches!(append(stop), Err(SpoolAppendError::Full)));
+    } else {
+        send_start(&mut fixture.socket).await;
+        let queued = crate::integrations::harness_pairing::read_spool_payloads(
+            &config,
+            uid,
+            creator.process_id,
+            creator.start_token,
+        )
+        .unwrap();
+        assert_eq!(queued.len(), 1);
+        assert!(!queued[0].1.to_string().contains("PRIVATE-CURSOR-FIXTURE"));
+    }
 
     if no_original {
         let session = fixture.service.session();
@@ -170,6 +202,9 @@ async fn installed_cursor_paired_handoff(
     );
     let delivery = async {
         let delivered = tokio::time::timeout(Duration::from_secs(8), async {
+            if full_spool {
+                send_start(&mut fixture.socket).await;
+            }
             loop {
                 let pending = std::fs::read_dir(&spool).unwrap().any(|entry| {
                     entry
@@ -208,17 +243,35 @@ async fn installed_cursor_paired_handoff(
     assert_eq!(rows[0]["usage_coverage"], "unavailable-counter-schema");
     assert_eq!(rows[0]["controls"], serde_json::json!([]));
     let source_id = rows[0]["paired_source_id"].as_str().unwrap().to_owned();
+    let fences = config
+        .join("harness-pairing")
+        .join("cursor-sources")
+        .join(format!(
+            "{uid}-{}-{}",
+            creator.process_id, creator.start_token
+        ));
+    if full_spool {
+        use crate::integrations::harness_pairing::diagnostic_path;
+        assert_eq!(rows[0]["status"], "ready");
+        assert_eq!(rows[0]["stop_loop_count"], 17);
+        let state_path = fences.join(format!("{source_id}.json"));
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(state_path).unwrap()).unwrap();
+        assert_eq!(saved["sequence"], 63);
+        let codes = std::fs::read_to_string(diagnostic_path(
+            &config,
+            uid,
+            creator.process_id,
+            creator.start_token,
+        ))
+        .unwrap();
+        assert!(codes.lines().any(|code| code == "spool-overflow"));
+        assert!(!codes.lines().any(|code| code == "spool-gap"));
+    }
 
     if project_scope {
         // Model prior retired claims without replaying 254 hook processes.
         // Keep one free slot for other-claim; the next Start must be rejected.
-        let fences = config
-            .join("harness-pairing")
-            .join("cursor-sources")
-            .join(format!(
-                "{uid}-{}-{}",
-                creator.process_id, creator.start_token
-            ));
         assert_eq!(std::fs::read_dir(&fences).unwrap().count(), 1);
         for index in 0..254 {
             std::fs::File::create(fences.join(format!("{index:064x}.json"))).unwrap();

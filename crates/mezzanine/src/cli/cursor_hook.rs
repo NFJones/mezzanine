@@ -380,13 +380,17 @@ fn persistent_route(
     association: Option<&std::ffi::OsStr>,
     daemon: &ProcessParentIdentity,
 ) -> Result<PairingRoute> {
-    let Some(raw) = association else {
-        return no_original_route(daemon);
+    let mut route = match association {
+        Some(raw) => {
+            let text = raw
+                .to_str()
+                .ok_or_else(|| MezError::invalid_args("launch association unavailable"))?;
+            PairingRoute::from_envelope(&harness_pairing::parse_envelope(text)?)
+        }
+        None => no_original_route(daemon)?,
     };
-    let text = raw
-        .to_str()
-        .ok_or_else(|| MezError::invalid_args("launch association unavailable"))?;
-    harness_pairing::parse_envelope(text).map(|envelope| PairingRoute::from_envelope(&envelope))
+    route.require_native_server = true;
+    Ok(route)
 }
 
 fn no_original_route(daemon: &ProcessParentIdentity) -> Result<PairingRoute> {
@@ -404,14 +408,16 @@ fn record_diagnostic(root: &Path, uid: u32, daemon: &ProcessParentIdentity, code
         harness_pairing::write_diagnostic(root, uid, daemon.process_id, daemon.start_token, code);
 }
 
-fn spool_payload(
+/// Returns whether delivery should run, even if this callback could not enter
+/// a full queue. An expired worker must not strand the accepted observations.
+fn spool_payload_and_check_delivery(
     root: &Path,
     uid: u32,
     daemon: &ProcessParentIdentity,
     value: &serde_json::Value,
 ) -> bool {
     use harness_pairing::SpoolAppendError;
-    let code = match harness_pairing::write_spool_payload(
+    let (code, should_drain) = match harness_pairing::write_spool_payload(
         root,
         uid,
         daemon.process_id,
@@ -419,12 +425,12 @@ fn spool_payload(
         value,
     ) {
         Ok(_) => return true,
-        Err(SpoolAppendError::Full) => "spool-overflow",
-        Err(SpoolAppendError::Busy) => "spool-writer-busy",
-        Err(SpoolAppendError::Unavailable) => "spool-write-unavailable",
+        Err(SpoolAppendError::Full) => ("spool-overflow", true),
+        Err(SpoolAppendError::Busy) => ("spool-writer-busy", false),
+        Err(SpoolAppendError::Unavailable) => ("spool-write-unavailable", false),
     };
     record_diagnostic(root, uid, daemon, code);
-    false
+    should_drain
 }
 
 fn paired_body(
@@ -506,7 +512,14 @@ async fn deliver_paired(
     let Ok(body) = paired_body(route, pairing_generation, server_instance, observation) else {
         return PairedDelivery::Rejected;
     };
-    match super::harness_event::exchange_event_result(socket, &body, "cursor-hook").await {
+    match super::harness_event::exchange_paired_event_result(
+        socket,
+        &body,
+        "cursor-hook",
+        server_instance,
+    )
+    .await
+    {
         Ok(super::harness_event::EventExchangeResult::Observed(reply)) => {
             if paired_delivery_complete(
                 event,
@@ -604,7 +617,7 @@ async fn run_paired<W: Write>(
         return Ok(());
     };
     let uid = crate::runtime::current_effective_uid();
-    if spool_payload(&route.root, uid, &daemon, &observation) {
+    if spool_payload_and_check_delivery(&route.root, uid, &daemon, &observation) {
         // Cursor gives the complete command one second. Input can consume 250 ms;
         // the remaining work can be retried from the same queue, not from stdin.
         let drained =

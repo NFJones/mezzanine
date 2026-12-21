@@ -1072,6 +1072,10 @@ same-UID ingress and native writer ancestry. A verified launch association
 selects the original server; without one, select the newest eligible local server
 in the same config root. Once selected, the server stays sticky until confirmed
 endpoint loss or instance replacement, using the same failover ordering as Codex.
+On Linux, the helper MUST qualify probe replies against the connected server's
+native incarnation and reply writer. Before sending a paired callback it MUST
+check that the connected peer matches the selected incarnation. Only that
+peer's qualified reply MAY settle the queued callback.
 The helper MAY retry normalized callbacks from an owner-private bounded spool;
 loss of coverage MUST NOT trigger transcript or provider replay. Session labels
 scope lifecycle within a daemon and MUST NOT grant pane or project authority.
