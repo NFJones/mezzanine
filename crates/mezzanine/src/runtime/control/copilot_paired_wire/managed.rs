@@ -3,6 +3,7 @@
 
 use super::{Callback, Event, lifecycle, observer, status};
 use crate::error::{MezError, Result};
+use crate::integrations::copilot_paired_hook::HookEvent;
 use crate::integrations::copilot_topology::extension_writer::ExtensionWriter;
 use crate::integrations::harness_pairing;
 use crate::runtime::control::external_usage::copilot_terminal_report;
@@ -57,9 +58,22 @@ pub(super) fn settle(
     let precommit = || {
         check_deadline()?;
         writer.revalidate_session(origin, &session)?;
+        require_settled_boundaries(root, uid, daemon, &session, run.timestamp)?;
         check_deadline()
     };
+    require_settled_boundaries(root, uid, daemon, &session, run.timestamp)?;
     let ended = run.phase == lifecycle::Phase::Ended;
+    // The next host can start while its classic Start is still in the FIFO.
+    // Only native birth evidence distinguishes it from the retired run here.
+    if ended
+        && matches!(event, Event::Attach)
+        && matches!(run.end_fence, Some(lifecycle::EndFence::Tick(end)) if origin.identity.start_token > end)
+    {
+        precommit()?;
+        return Err(MezError::invalid_state(
+            "Copilot classic session not yet observed",
+        ));
+    }
     let prior_host = if ended {
         false
     } else {
@@ -75,6 +89,15 @@ pub(super) fn settle(
     };
     if ended || prior_host {
         precommit()?;
+        if prior_host && matches!(event, Event::Attach) {
+            harness_pairing::write_diagnostic(
+                root,
+                uid,
+                daemon.process_id,
+                daemon.start_token,
+                "observer-run-boundary-gap",
+            )?;
+        }
         return Ok(Settlement {
             receipt: json!({"observer_retired": true, "pairing_generation": pairing_generation}),
             status: ended.then_some(status::Update::Lifecycle {
@@ -224,4 +247,33 @@ pub(super) fn settle(
         status: update,
         checkpoint,
     })
+}
+
+/// Under the route lock, take a brief snapshot against classic enqueue. A
+/// boundary already published to the FIFO can hide a newer run even when the
+/// current durable row still looks healthy. Never hold the wake lock over I/O
+/// that commits observer or accounting state.
+fn require_settled_boundaries(
+    root: &Path,
+    uid: u32,
+    daemon: &mez_mux::process::ProcessParentIdentity,
+    session: &str,
+    settled_timestamp: u64,
+) -> Result<()> {
+    let pending = || MezError::invalid_state("Copilot classic lifecycle settlement pending");
+    let _enqueue =
+        harness_pairing::try_copilot_wake_lock(root, uid, daemon)?.ok_or_else(pending)?;
+    for (_, value) in
+        harness_pairing::read_spool_payloads(root, uid, daemon.process_id, daemon.start_token)?
+    {
+        let event: HookEvent = serde_json::from_value(value).map_err(|_| pending())?;
+        if !event.valid()
+            || (event.external_session_id == session
+                && event.timestamp > settled_timestamp
+                && matches!(event.event.as_str(), "sessionStart" | "sessionEnd"))
+        {
+            return Err(pending());
+        }
+    }
+    Ok(())
 }

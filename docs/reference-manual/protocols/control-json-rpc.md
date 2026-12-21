@@ -1870,11 +1870,12 @@ Only bounded async admission supports it; initialized/remote/general control do
 not. Fixed helper stdin is strictly bounded64KiB/250ms; loss returns neutral `{}`.
 
 The separate Linux `agent/external/copilot-paired-hook` method is internal to
-the fixed native relinker. It carries the normalized event, safe-integer
+the fixed native relinker and the extension's route helper. It carries the normalized event, safe-integer
 timestamp, event and external session IDs, current pairing generation and
 receiver instance, plus a boundary only for `sessionStart`. The receiving
-server independently qualifies the native writer, its managed daemon parent,
-and the current pairing; the wire fields cannot authorize admission. Success
+server independently qualifies the Unix writer, its live managed daemon
+ancestry (through the extension host for the route helper), and the current
+pairing. The wire fields cannot authorize admission. Success
 returns `copilot-paired-hook/1` with `durable: true` and the exact event ID,
 external session ID, generation and receiver instance after durable publication.
 An exact retained retry on a successor can acknowledge the same event without
@@ -1884,9 +1885,11 @@ with `durable: false` and the same selectors only after its gap has been recorde
 durably. That result drains the entry without claiming it was applied. Other
 errors, uncertain storage outcomes and missed replies leave the entry pending.
 If the bounded relinker exits with pending entries, it records
-`spool-delivery-window-exhausted`; a subsequent qualified classic callback can
-resume delivery. This path does not enroll a pane or renew an observer, and
-supplies no usage counters or accounting authority.
+`spool-delivery-window-exhausted`. A subsequent qualified classic callback can
+resume delivery. After selecting an eligible receiver, an extension route probe
+can also retry the oldest queued entry once, without launching a relinker or
+changing its launch marker. This path does not enroll a pane or renew an
+observer, and supplies no usage counters or accounting authority.
 
 The Linux managed extension uses the separate internal `copilot-paired-attach`,
 `copilot-paired-pulse`, `copilot-paired-terminal` and `copilot-paired-usage-gap`

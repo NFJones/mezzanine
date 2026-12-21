@@ -216,6 +216,44 @@ async fn drain(route: &PairingRoute, daemon: &ProcessParentIdentity) -> Result<b
         diagnostic(route, daemon, "waiting-for-server");
         return Ok(false);
     };
+    deliver_locked(route, daemon, &state, entries, revalidate).await
+}
+
+/// Retry one existing entry. The route probe owns the delivery lock and has
+/// just published this destination; no worker marker or new event is created.
+#[cfg(target_os = "linux")]
+pub(super) async fn retry_spool_head(
+    route: &PairingRoute,
+    daemon: &ProcessParentIdentity,
+    state: &PairingState,
+    revalidate: impl Fn() -> Result<bool>,
+) -> Result<bool> {
+    let entries = harness_pairing::read_spool_payloads(
+        &route.root,
+        current_effective_uid(),
+        daemon.process_id,
+        daemon.start_token,
+    )?;
+    if entries.is_empty() {
+        return Ok(true);
+    }
+    deliver_locked(
+        route,
+        daemon,
+        state,
+        entries.into_iter().take(1),
+        revalidate,
+    )
+    .await
+}
+
+async fn deliver_locked(
+    route: &PairingRoute,
+    daemon: &ProcessParentIdentity,
+    state: &PairingState,
+    entries: impl IntoIterator<Item = (std::path::PathBuf, serde_json::Value)>,
+    revalidate: impl Fn() -> Result<bool>,
+) -> Result<bool> {
     let (Some(socket), Some(server)) = (&state.current_socket, &state.current_server) else {
         return Err(MezError::invalid_state(
             "Copilot selected route unavailable",
@@ -238,7 +276,7 @@ async fn drain(route: &PairingRoute, daemon: &ProcessParentIdentity) -> Result<b
                 "Copilot outbox owner or entry unavailable",
             ));
         }
-        let body = request(&observation, &state, server)?;
+        let body = request(&observation, state, server)?;
         let Ok(reply) = super::super::harness_event::exchange_paired_result(
             Path::new(socket),
             &body,

@@ -1,5 +1,5 @@
-//! Fixed route selection for the Copilot extension. No telemetry is sent here;
-//! the extension remains the writer and the receiving server owns admission.
+//! Fixed route selection and one bounded retry of retained classic metadata.
+//! The extension itself remains the writer of all observer and usage frames.
 
 use super::{MezError, Result, Write};
 use crate::integrations::copilot_topology;
@@ -128,10 +128,21 @@ async fn select_extension_route(
     };
     let socket = state
         .current_socket
+        .as_ref()
         .ok_or_else(|| MezError::invalid_state("published Copilot route has no socket"))?;
+    #[cfg(target_os = "linux")]
+    // Share the delivery lock, not the classic worker's launch marker. Limit
+    // the retry independently of the route probe; JS bounds the whole helper.
+    let _ = tokio::time::timeout(
+        Duration::from_millis(600),
+        super::managed::retry_spool_head(route, daemon, &state, || {
+            Ok(observe_extension()?.as_ref() == Some(ancestry))
+        }),
+    )
+    .await;
     Ok(ExtensionRouteReply::Paired(PairedExtensionRoute {
         generation: state.generation,
-        socket,
+        socket: socket.clone(),
         status: "paired",
     }))
 }

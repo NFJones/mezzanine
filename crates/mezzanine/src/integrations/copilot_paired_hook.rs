@@ -9,6 +9,8 @@ pub(crate) const RECEIPT_PROTOCOL: &str = "copilot-paired-hook/1";
 pub(crate) const GAP_PROTOCOL: &str = "copilot-paired-hook-gap/1";
 /// The fixed native writer mode, shared by dispatch, spawn, and qualification.
 pub(crate) const RELINKER_COMMAND: &std::ffi::CStr = c"copilot-pairing-worker";
+/// An extension-owned route probe can also retry the existing classic spool head.
+pub(crate) const ROUTE_COMMAND: &str = "copilot-pairing-route";
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -20,6 +20,8 @@ static int write_all(int fd, const char *bytes, size_t len) {
     return 0;
 }
 
+static int resolve_as_writer(const char *helper, const char *home);
+
 /* One retained writer reads test-owned socket/body pairs. Prefix the socket
  * with '!' to close after submission without receiving the server's reply.
  * '-' closes the host without killing its daemon. */
@@ -34,6 +36,12 @@ static int exchange_frames(void) {
         if (!len || path[len - 1] != '\n') return 16;
         path[--len] = 0;
         if (!strcmp(path, "-")) return 0;
+        if (!strcmp(path, "@route")) {
+            const char *helper = getenv("MEZ_TEST_ROUTE_HELPER");
+            const char *home = getenv("MEZ_TEST_HELPER_HOME");
+            if (!helper || !home || resolve_as_writer(helper, home)) return 16;
+            continue;
+        }
         if (!strcmp(path, "@end") || !strcmp(path, "@reopen")) {
             const char command = path[1] == 'e' ? 'e' : 's';
             if (write_all(command_fd, &command, 1)) return 16;
@@ -166,6 +174,8 @@ int main(int argc, char **argv) {
                 int fd_len = snprintf(fd, sizeof(fd), "%d", commands[1]);
                 if (fd_len < 0 || (size_t)fd_len >= sizeof(fd) ||
                     setenv("MEZ_TEST_CLASSIC_COMMAND_FD", fd, 1)) _exit(27);
+                if (setenv("MEZ_TEST_ROUTE_HELPER", argv[5], 1) ||
+                    setenv("MEZ_TEST_HELPER_HOME", argv[6], 1)) _exit(27);
                 char extension[4096];
                 int len = snprintf(extension, sizeof(extension), "%s/.copilot/extensions/%s/extension.mjs",
                     argv[6], request == 'x' ? "mezzanine" : "unrelated");
@@ -200,7 +210,7 @@ int main(int argc, char **argv) {
             }
             continue;
         }
-        if (request != 'r' && request != 'h' && request != 'e') return 2;
+        if (request != 'r' && request != 'h' && request != 'e' && request != 's') return 2;
         int status = request == 'r' ? resolve(argv) : observe(argv, request);
         if (status != 0) return status;
     }

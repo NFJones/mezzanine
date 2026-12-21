@@ -162,7 +162,12 @@ async function listAgentsAndUsage(socket) {
   }
 }
 
-test("real Mez receivers durably settle and replay a classic callback across handoff", nativeOnly, async () => {
+test("real Mez receivers durably settle and replay a classic callback across handoff", nativeOnly,
+  () => qualifyClassicReplay(false));
+test("expired classic backlog cannot qualify an intermediate Copilot run", nativeOnly,
+  () => qualifyClassicReplay(true));
+
+async function qualifyClassicReplay(reopen) {
   const root = await mkdtemp("/tmp/mez-cpr-");
   const helper = process.env.MEZ_TEST_PEER_HELPER;
   const uid = process.geteuid();
@@ -192,6 +197,11 @@ test("real Mez receivers durably settle and replay a classic callback across han
     const lines = startDaemon();
     child.stdin.write("h");
     assert.equal((await lines.next()).value, "{}");
+    if (reopen) {
+      child.stdin.write("es");
+      assert.equal((await lines.next()).value, "{}");
+      assert.equal((await lines.next()).value, "{}");
+    }
     const spool = join(pairing, "spool");
     const [owner] = await readdir(spool);
     const spoolDir = join(spool, owner);
@@ -203,7 +213,21 @@ test("real Mez receivers durably settle and replay a classic callback across han
     assert.equal(payload.external_session_id, "fixture");
 
     // Wait for the real worker to exhaust its bounded no-server window.
-    // A later receiver must not imply complete coverage or spontaneous wake.
+    const workers = join(pairing, "workers");
+    const marker = (await readFile(join(workers, `${owner}.lock`), "utf8")).trim();
+    const identity = /^([1-9]\d*):([1-9]\d*)$/.exec(marker);
+    assert(identity, "the first relinker must have a native identity");
+    const [, workerPid, workerBirth] = identity;
+    async function originalWorkerExited() {
+      const status = await readFile(`/proc/${workerPid}/stat`, "utf8").catch(error => {
+        if (error.code === "ENOENT") return null;
+        throw error;
+      });
+      if (status === null) return true;
+      const fields = status.slice(status.lastIndexOf(")") + 1).trim().split(/\s+/);
+      assert(fields[19], "native worker stat must contain a birth token");
+      return fields[19] !== workerBirth || ["Z", "X"].includes(fields[0]);
+    }
     const diagnostic = join(pairing, "diagnostics", `${owner}.txt`);
     const readDiagnostic = () => readFile(diagnostic, "utf8").catch(error => {
       if (error.code === "ENOENT") return "";
@@ -213,7 +237,10 @@ test("real Mez receivers durably settle and replay a classic callback across han
     const waitDeadline = performance.now() + 20000;
     while (!(await readDiagnostic()).includes(exhausted) && performance.now() < waitDeadline) await delay(50);
     assert((await readDiagnostic()).split("\n").includes(exhausted));
-    assert.deepEqual(await pending(), [entry]);
+    while (!await originalWorkerExited() && performance.now() < waitDeadline) await delay(20);
+    assert(await originalWorkerExited(), "the initial relinker must have exited");
+    assert.equal((await pending()).length, reopen ? 3 : 1);
+    assert.equal(await readFile(pendingPath, "utf8"), bytes);
 
     async function waitForReceipt() {
       const deadline = performance.now() + 8000;
@@ -222,9 +249,31 @@ test("real Mez receivers durably settle and replay a classic callback across han
       assert.deepEqual(await pending(), [], "the real receiver did not acknowledge the queued callback");
     }
     serve("classic");
-    // The fixture wakes the relinker without creating a second event, so
-    // the assertions below can still distinguish the exact first receipt.
-    child.stdin.write("w");
+    // A live extension only polls its route. No new hook or explicit worker
+    // command may revive the original Start once a receiver becomes eligible.
+    child.stdin.write("x");
+    const socket = join(runtime, "classic.sock");
+    const probeDeadline = performance.now() + 8000;
+    while ((await pending()).length && performance.now() < probeDeadline) {
+      assert.equal(server.exitCode, null);
+      child.stdin.write("@route\n");
+      const reply = await lines.next();
+      assert(!reply.done, "the route probe must return a reply");
+      const route = decodeCopilotPairingRoute(`${reply.value}\n`);
+      assert(route?.status === "waiting" || (route?.status === "paired"
+        && route.socket === socket && route.generation === 1));
+      if (reopen && route.status === "paired" && (await pending()).length === 2) {
+        const attach = JSON.stringify({ jsonrpc: "2.0", id: "intermediate", method: "agent/external/copilot-paired-attach",
+          params: { pairing_generation: 1, external_session_id: "fixture" } });
+        child.stdin.write(`${socket}\n${attach}\n`);
+        const response = JSON.parse((await lines.next()).value);
+        assert.equal(response.id, "intermediate");
+        assert.equal(response.result, undefined);
+        assert.equal(response.error?.message, "Copilot classic lifecycle settlement pending");
+        child.intermediateChecked = true;
+      }
+      await delay(50);
+    }
     await waitForReceipt();
     assert((await readDiagnostic()).split("\n").includes(exhausted));
     const stateDir = join(pairing, "state");
@@ -235,15 +284,51 @@ test("real Mez receivers durably settle and replay a classic callback across han
     const state = JSON.parse(await readFile(lifecyclePath, "utf8"));
     assert.equal((await stat(lifecyclePath)).mode & 0o777, 0o600);
     assert.equal(state.pairing_generation, 1);
+    if (reopen) {
+      assert(child.intermediateChecked, "the observer must attempt to attach with a newer boundary still queued");
+      assert.equal(state.sessions.fixture.run, 2);
+      assert.equal(state.sessions.fixture.phase, "ready");
+      assert.deepEqual(state.receipts.map(event => event.event), ["sessionStart", "sessionEnd", "sessionStart"]);
+      const attach = JSON.stringify({ jsonrpc: "2.0", id: "retired", method: "agent/external/copilot-paired-attach",
+        params: { pairing_generation: 1, external_session_id: "fixture" } });
+      // An inaccessible spool is not proof that the lifecycle FIFO is empty.
+      const savedSpool = join(pairing, "saved-spool");
+      await rename(spool, savedSpool);
+      try {
+        await writeFile(spool, "fixture obstruction", { flag: "wx", mode: 0o600 });
+        child.stdin.write(`${socket}\n${attach}\n`);
+        const blocked = JSON.parse((await lines.next()).value);
+        assert.equal(blocked.id, "retired");
+        assert.equal(blocked.result, undefined);
+        assert.equal(blocked.error?.message, "pairing spool unavailable");
+      } finally {
+        await rm(spool, { force: true });
+        await rename(savedSpool, spool);
+      }
+      child.stdin.write(`${socket}\n${attach}\n`);
+      const response = JSON.parse((await lines.next()).value);
+      assert.equal(response.id, "retired");
+      assert.deepEqual(response.result, { observer_retired: true, pairing_generation: 1 });
+      assert((await readDiagnostic()).split("\n").includes("observer-run-boundary-gap"));
+      const projection = await listAgentsAndUsage(socket);
+      assert(!projection.agents.some(agent => agent.harness === "copilot"));
+      assert.deepEqual(projection.usage, []);
+      child.stdin.write("-\n");
+      assert.equal((await lines.next()).value, "writer-exited");
+      child.stdin.end();
+      assert.deepEqual(await childExit, [0, null]);
+      return;
+    }
     assert.deepEqual(state.sessions, { fixture: { phase: "ready", timestamp: 42, run: 1 } });
     assert.deepEqual(state.receipts, [payload]);
 
     // Recreate the exact sender-side state of a reply lost after commit.
     // Do not fire the vendor hook again: that would mint a distinct event ID.
-    const workers = join(pairing, "workers");
-    const idleDeadline = performance.now() + 3000;
-    while ((await readdir(workers)).length && performance.now() < idleDeadline) await delay(20);
-    assert.deepEqual(await readdir(workers), []);
+    // The route probe must not launch a worker or claim its launch marker.
+    assert.deepEqual(await readdir(workers), [`${owner}.lock`]);
+    assert.equal((await readFile(join(workers, `${owner}.lock`), "utf8")).trim(), marker);
+    child.stdin.write("-\n");
+    assert.equal((await lines.next()).value, "writer-exited");
     server.kill();
     await serverExit;
     // A corrupt lifecycle record in otherwise healthy pairing storage must
@@ -321,7 +406,7 @@ test("real Mez receivers durably settle and replay a classic callback across han
     await Promise.all([childExit, serverExit]);
     await rm(root, { recursive: true, force: true });
   }
-});
+}
 
 test("native managed Copilot writer settles a single unattributed call across handoff", nativeOnly, async () => {
   const root = await mkdtemp("/tmp/mez-cpr-");
@@ -483,16 +568,19 @@ test("native managed Copilot writer settles a single unattributed call across ha
     await awaitClassicEndOrStart(child.pid, "ended");
     const retired = { observer_retired: true, pairing_generation: 2 };
     assert.deepEqual((await send(successor, 2, "attach")).result, retired);
-    assert(!(await listAgentsAndUsage(successor.socket)).agents.some(agent => agent.agent_id === first.agent_id));
-    child.stdin.write("@reopen\n");
-    assert.equal(await line(), "{}");
-    await awaitClassicEndOrStart(child.pid, "ready");
-    assert.deepEqual((await send(successor, 2, "attach")).result, retired);
     assert.deepEqual((await send(successor, 2, "pulse", { ...selectors(rehomed), sequence: 2 })).result, retired);
     assert(!(await listAgentsAndUsage(successor.socket)).agents.some(agent => agent.agent_id === first.agent_id));
     child.stdin.write("-\n");
     assert.equal(await line(), "writer-exited");
     child.stdin.write("x");
+    const pendingStart = await send(successor, 2, "attach");
+    assert.equal(pendingStart.result, undefined);
+    assert.equal(pendingStart.error?.code, -32004);
+    assert.equal(pendingStart.error?.message, "Copilot classic session not yet observed");
+    assert(!(await listAgentsAndUsage(successor.socket)).agents.some(agent => agent.agent_id === first.agent_id));
+    child.stdin.write("@reopen\n");
+    assert.equal(await line(), "{}");
+    await awaitClassicEndOrStart(child.pid, "ready");
     const reopened = await attach(successor, 2);
     assert.equal(reopened.agent_id, first.agent_id);
     assert.equal(reopened.run_id, rehomed.run_id + 1);

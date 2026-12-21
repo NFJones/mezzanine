@@ -8,6 +8,7 @@ import { Socket } from 'node:net';
 const first = /^\/fixture\/mez-\d+\/first\.sock$/;
 const candidates = new WeakSet();
 const pending = new WeakMap();
+let originalDropped = false;
 const connect = Socket.prototype.connect;
 const write = Socket.prototype.write;
 const emit = Socket.prototype.emit;
@@ -33,13 +34,15 @@ Socket.prototype.emit = function (event, ...args) {
     const length = split < 0 ? undefined : Number(/^Content-Length: (\d+)/.exec(bytes.subarray(0, split).toString())?.[1]);
     if (length > 0 && bytes.length === split + 4 + length) {
       const { result } = JSON.parse(bytes.subarray(split + 4).toString());
-      if (result?.durable !== true || result.applied !== true || result.pairing_generation !== 1) {
-        throw new Error('fixture did not receive the original durable terminal reply');
+      if (result?.durable !== true || result.applied !== !originalDropped || result.pairing_generation !== 1) {
+        throw new Error('fixture did not receive the expected durable terminal reply');
       }
-      writeFileSync('/fixture/terminal-reply-dropped', '', { flag: 'wx', mode: 0o600 });
+      if (!originalDropped) {
+        writeFileSync('/fixture/terminal-reply-dropped', '', { flag: 'wx', mode: 0o600 });
+        originalDropped = true;
+      }
       pending.delete(this);
-      // Keep the connection open but suppress its data; the fixture stops the
-      // original receiver before the adapter's transport deadline.
+      // Never let a same-receiver retry consume the queued report before handoff.
     } else pending.set(this, bytes);
     return true;
   }
@@ -62,6 +65,7 @@ export async function joinSession(options) {
             accounting: { sourceSessionId: 'fixture-source', sequence: 1, usageId: 'fixture-call' },
             model: 'installed-fixture', inputTokens: 10, outputTokens: 4, cacheReadTokens: 3,
           } });
+          writeFileSync('/fixture/usage-submitted', '', { flag: 'wx', mode: 0o600 });
         }, 25);
         poll.unref();
       }

@@ -3,7 +3,7 @@
 //! callback; the caller still owns the source transaction and reply fence.
 
 use super::*;
-use crate::integrations::copilot_paired_hook::RELINKER_COMMAND;
+use crate::integrations::copilot_paired_hook::{RELINKER_COMMAND, ROUTE_COMMAND};
 use crate::runtime::{UnixOriginProcess, UnixParentProcess};
 use std::os::unix::fs::MetadataExt;
 
@@ -15,6 +15,7 @@ fn unavailable() -> MezError {
 /// guard at actor settlement before handing the reply to the socket writer.
 pub(crate) struct ClassicWriter {
     daemon: UnixParentProcess,
+    extension: Option<UnixParentProcess>,
     association: String,
     _route_lock: std::fs::File,
 }
@@ -32,18 +33,15 @@ impl ClassicWriter {
     /// Nonblocking check for the final actor publication fence.
     pub(crate) fn daemon_is_live(&self) -> bool {
         self.daemon.is_live()
+            && self
+                .extension
+                .as_ref()
+                .is_none_or(UnixParentProcess::is_live)
     }
 
     /// Full native recheck on the worker after durable I/O.
     pub(crate) fn revalidate(&self, origin: &UnixOriginProcess) -> Result<()> {
-        let writer = observe_relinker(origin)?;
-        let daemon = self.daemon.reobserve().map_err(|_| unavailable())?;
-        if writer.parent_process_id != daemon.process_id
-            || verify_managed_server(&daemon) != Some(true)
-        {
-            return Err(unavailable());
-        }
-        Ok(())
+        revalidate_chain(origin, &self.daemon, self.extension.as_ref())
     }
 
     /// Qualify a relinker of this Mez executable, anchored to the actual Unix
@@ -55,13 +53,16 @@ impl ClassicWriter {
         socket: &Path,
         generation: u64,
     ) -> Result<Self> {
-        let writer = observe_relinker(origin)?;
-        let daemon = origin.capture_parent().map_err(|_| unavailable())?;
-        if daemon.identity.process_id != writer.parent_process_id
-            || verify_managed_server(&daemon.identity) != Some(true)
-        {
-            return Err(unavailable());
-        }
+        let (_, mode) = observe_relinker(origin)?;
+        let parent = origin.capture_parent().map_err(|_| unavailable())?;
+        let (daemon, extension) = match mode {
+            RelinkerMode::Classic => (parent, None),
+            RelinkerMode::Extension => (
+                parent.capture_parent().map_err(|_| unavailable())?,
+                Some(parent),
+            ),
+        };
+        revalidate_chain(origin, &daemon, extension.as_ref())?;
         let envelope = harness_pairing::observed_launch_envelope(daemon.identity.process_id)
             .map_err(|_| unavailable())?;
         let route = launch_route(&daemon.identity, envelope.as_ref(), Some(root))
@@ -70,14 +71,10 @@ impl ClassicWriter {
             lock_current_destination(root, &daemon.identity, &route, server, socket, generation)?;
         // Route lookup may have waited on filesystem reads. Recheck the kernel
         // anchors and command before handing the lock to the transaction owner.
-        if observe_relinker(origin)? != writer
-            || daemon.reobserve().map_err(|_| unavailable())? != daemon.identity
-            || verify_managed_server(&daemon.identity) != Some(true)
-        {
-            return Err(unavailable());
-        }
+        revalidate_chain(origin, &daemon, extension.as_ref())?;
         Ok(Self {
             daemon,
+            extension,
             association: harness_pairing::digest(&[
                 "copilot-lifecycle-association/1",
                 &route.token,
@@ -87,7 +84,40 @@ impl ClassicWriter {
     }
 }
 
-fn observe_relinker(origin: &UnixOriginProcess) -> Result<ProcessParentIdentity> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RelinkerMode {
+    Classic,
+    Extension,
+}
+
+/// Fixed modes must retain their respective parent shapes. In particular a
+/// recovery worker cannot fall back to the direct path after reparenting.
+fn revalidate_chain(
+    origin: &UnixOriginProcess,
+    daemon: &UnixParentProcess,
+    extension: Option<&UnixParentProcess>,
+) -> Result<()> {
+    let (writer, mode) = observe_relinker(origin)?;
+    let daemon = daemon.reobserve().map_err(|_| unavailable())?;
+    let valid = match (mode, extension) {
+        (RelinkerMode::Classic, None) => {
+            writer.parent_process_id == daemon.process_id
+                && verify_managed_server(&daemon) == Some(true)
+        }
+        (RelinkerMode::Extension, Some(extension)) => {
+            let host = extension.reobserve().map_err(|_| unavailable())?;
+            writer.parent_process_id == host.process_id
+                && verify_managed_extension_host(&host, &daemon)
+        }
+        _ => false,
+    };
+    if !valid || observe_relinker(origin)? != (writer, mode) {
+        return Err(unavailable());
+    }
+    Ok(())
+}
+
+fn observe_relinker(origin: &UnixOriginProcess) -> Result<(ProcessParentIdentity, RelinkerMode)> {
     if !origin.writer_confirmed() || origin.uid() != current_effective_uid() {
         return Err(unavailable());
     }
@@ -100,20 +130,36 @@ fn observe_relinker(origin: &UnixOriginProcess) -> Result<ProcessParentIdentity>
                 && (candidate.dev(), candidate.ino()) == (receiver.dev(), receiver.ino())
         })
     };
+    if !same_executable() {
+        return Err(unavailable());
+    }
+    let mode =
+        mez_mux::process::classify_linux_process_arguments(writer.process_id, relinker_command)
+            .flatten()
+            .ok_or_else(unavailable)?;
     if !same_executable()
-        || mez_mux::process::classify_linux_process_arguments(writer.process_id, relinker_command)
-            != Some(true)
-        || !same_executable()
         || origin.reobserve().map_err(|_| unavailable())? != writer
         || !origin.writer_confirmed()
     {
         return Err(unavailable());
     }
-    Ok(writer)
+    Ok((writer, mode))
 }
 
-fn relinker_command(arguments: &[Vec<u8>]) -> bool {
-    matches!(arguments, [program, mode] if !program.is_empty() && mode == RELINKER_COMMAND.to_bytes())
+fn relinker_command(arguments: &[Vec<u8>]) -> Option<RelinkerMode> {
+    let [program, mode] = arguments else {
+        return None;
+    };
+    if program.is_empty() {
+        return None;
+    }
+    if mode == RELINKER_COMMAND.to_bytes() {
+        Some(RelinkerMode::Classic)
+    } else if mode == ROUTE_COMMAND.as_bytes() {
+        Some(RelinkerMode::Extension)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -124,12 +170,25 @@ mod tests {
     fn classic_writer_requires_only_the_fixed_relinker_mode() {
         let argv = |args: &[&[u8]]| args.iter().map(|arg| arg.to_vec()).collect::<Vec<_>>();
         let mode = RELINKER_COMMAND.to_bytes();
-        assert!(relinker_command(&argv(&[b"/bin/mez", mode])));
-        assert!(!relinker_command(&argv(&[b"/bin/mez", mode, b"extra"])));
-        assert!(!relinker_command(&argv(&[
-            b"/bin/mez",
-            b"copilot-pairing-route"
-        ])));
-        assert!(!relinker_command(&argv(&[b"/bin/mez", b"harness-peer"])));
+        assert_eq!(
+            relinker_command(&argv(&[b"/bin/mez", mode])),
+            Some(RelinkerMode::Classic)
+        );
+        assert_eq!(
+            relinker_command(&argv(&[b"/bin/mez", ROUTE_COMMAND.as_bytes()])),
+            Some(RelinkerMode::Extension)
+        );
+        assert_eq!(
+            relinker_command(&argv(&[b"/bin/mez", mode, b"extra"])),
+            None
+        );
+        assert_eq!(
+            relinker_command(&argv(&[b"/bin/mez", ROUTE_COMMAND.as_bytes(), b"extra"])),
+            None
+        );
+        assert_eq!(
+            relinker_command(&argv(&[b"/bin/mez", b"harness-peer"])),
+            None
+        );
     }
 }

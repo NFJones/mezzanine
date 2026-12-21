@@ -733,19 +733,23 @@ pub(crate) fn read_spool_payloads(
     daemon_start_token: u64,
 ) -> Result<Vec<(PathBuf, serde_json::Value)>> {
     let directory = spool_directory(root, uid, daemon_pid, daemon_start_token);
-    if !directory.exists() {
-        return Ok(Vec::new());
+    let unavailable = || MezError::invalid_state("pairing spool unavailable");
+    let entries = match fs::read_dir(&directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => return Err(unavailable()),
+    };
+    let mut paths = Vec::new();
+    for entry in entries {
+        let path = entry.map_err(|_| unavailable())?.path();
+        if path.extension().and_then(|extension| extension.to_str()) == Some("json") {
+            paths.push(path);
+            if paths.len() > MAX_SPOOL_ENTRIES {
+                return Err(MezError::invalid_state("pairing spool exceeds bound"));
+            }
+        }
     }
-    let mut paths = fs::read_dir(&directory)
-        .map_err(|_| MezError::invalid_state("pairing spool unavailable"))?
-        .filter_map(std::result::Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().and_then(|extension| extension.to_str()) == Some("json"))
-        .collect::<Vec<_>>();
     paths.sort();
-    if paths.len() > MAX_SPOOL_ENTRIES {
-        return Err(MezError::invalid_state("pairing spool exceeds bound"));
-    }
     let mut payloads = Vec::with_capacity(paths.len());
     for path in paths {
         let bytes = read_private(&path, MAX_SPOOL_BYTES)?;

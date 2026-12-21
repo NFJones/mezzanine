@@ -247,6 +247,9 @@ On Linux, a qualified Copilot managed server pairs with its original Mez
 receiver, or with the newest compatible local receiver after confirmed loss.
 A verified outside-Mez daemon starts without an original receiver and waits if
 none is eligible. Once selected, the receiver stays paired while available.
+After the classic relinker's 15-second window expires, a live extension's route
+probes can retry retained classic callbacks when an eligible receiver appears.
+Each probe can retry one queued callback; it does not start another worker.
 Several SDK sessions and foreground clients can share the daemon; Mez reports
 detached session rows on the paired server, not on the requesting pane. Those
 rows carry no controls, and terminal usage is unattributed. Copilot can require

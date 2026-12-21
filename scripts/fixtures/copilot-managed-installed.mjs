@@ -277,6 +277,54 @@ async function waitForClassic(pid, session, ended = false) {
   assert.fail(`no durable classic ${ended ? 'SessionEnd' : 'SessionStart'} for the SDK session`);
 }
 
+function ifMissing(error) {
+  if (error.code !== 'ENOENT') throw error;
+}
+
+// Confirm that the original worker really exited and left the same Start
+// queued before a receiver can accept it. A diagnostic alone is not exit proof.
+async function waitForRelinkerExpiry(pid, session) {
+  const pairing = join(state, '..');
+  const spool = join(pairing, 'spool');
+  const deadline = performance.now() + 22000;
+  let start;
+  let identity;
+  while (performance.now() < deadline) {
+    const owner = (await readdir(spool).catch(ifMissing))?.find(name => name.startsWith(`${uid}-${pid}-`));
+    if (owner) {
+      const directory = join(spool, owner);
+      if (!start) {
+        for (const name of await readdir(directory)) {
+          if (!name.endsWith('.json')) continue;
+          const path = join(directory, name);
+          const bytes = await readFile(path, 'utf8');
+          const record = JSON.parse(bytes);
+          if (record.event === 'sessionStart' && record.external_session_id === session.sessionId) {
+            start = { path, bytes };
+            break;
+          }
+        }
+      }
+      const marker = await readFile(join(pairing, 'workers', `${owner}.lock`), 'utf8').catch(ifMissing);
+      identity ??= /^([1-9]\d*):([1-9]\d*)$/.exec(marker?.trim() ?? '') ?? undefined;
+      const diagnostic = await readFile(join(pairing, 'diagnostics', `${owner}.txt`), 'utf8').catch(ifMissing);
+      if (start && identity && diagnostic?.split('\n').includes('spool-delivery-window-exhausted')) {
+        const [, worker, birth] = identity;
+        const stat = await readFile(`/proc/${worker}/stat`, 'utf8').catch(ifMissing);
+        const fields = stat?.slice(stat.lastIndexOf(')') + 1).trim().split(/\s+/);
+        if (fields) assert(fields[19], 'worker stat lacks a birth token');
+        if (!fields || fields[19] !== birth || ['Z', 'X'].includes(fields[0])) {
+          assert.equal(await readFile(start.path, 'utf8'), start.bytes);
+          assert.equal(await readFile('/fixture/terminal-reply-dropped', 'utf8').catch(ifMissing), undefined);
+          return start.path;
+        }
+      }
+    }
+    await delay(50);
+  }
+  assert.fail('no expired classic relinker with a retained Start');
+}
+
 async function waitForMarker(path) {
   for (let attempt = 0; attempt < 200; attempt++) {
     const result = await readFile(path, 'utf8').catch(error => {
@@ -286,7 +334,7 @@ async function waitForMarker(path) {
     if (result !== undefined) return;
     await delay(25);
   }
-  assert.fail('no committed terminal reply to discard');
+  assert.fail(`fixture marker unavailable: ${path}`);
 }
 
 function assertCanonicalExpense() {
@@ -315,6 +363,13 @@ try {
   client = outside.client;
   await route(daemon.pid, null, 1, true);
   console.log('Copilot pairing reached waiting');
+  let retainedStart;
+  if (testUsage) {
+    await waitForSessionHosts(daemon.pid, [outside.session]);
+    await writeFile('/fixture/submit-usage', '', { flag: 'wx', mode: 0o600 });
+    await waitForMarker('/fixture/usage-submitted');
+    retainedStart = await waitForRelinkerExpiry(daemon.pid, outside.session);
+  }
   const first = serve('first');
   await route(daemon.pid, first.socket, 1, true);
   await waitForClassic(daemon.pid, outside.session);
@@ -331,19 +386,25 @@ try {
   } else {
   assert(installed?.status !== 'failed' && installed?.status !== 'disabled',
     'Copilot did not launch the installed Mezzanine extension; check the fixture’s Copilot approval and extension policy');
-  const firstRow = await waitForObserver(first.socket, outside.session, 1, true);
+  const firstRow = await waitForObserver(first.socket, outside.session, 1, true, testUsage);
   console.log('installed extension proved its observer on the first Mez server');
+  if (testUsage) {
+    await waitForMarker('/fixture/terminal-reply-dropped');
+    // Close the original transport before any successor startup or sticky-route dwell.
+    first.process.kill();
+    await first.exited;
+    assert.equal(await readFile(retainedStart, 'utf8').catch(ifMissing), undefined);
+    assertCanonicalExpense();
+    console.log('late receiver settled retained Start and queued synthetic usage without another callback');
+  }
   const second = serve('second');
   await ready(second.socket);
-  await delay(1800);
-  await route(daemon.pid, first.socket, 1, true);
-  if (testUsage) {
-    await writeFile('/fixture/submit-usage', '', { flag: 'wx', mode: 0o600 });
-    await waitForMarker('/fixture/terminal-reply-dropped');
-    assertCanonicalExpense();
+  if (!testUsage) {
+    await delay(1800);
+    await route(daemon.pid, first.socket, 1, true);
+    first.process.kill();
+    await first.exited;
   }
-  first.process.kill();
-  await first.exited;
   // The healthy observer checks its route every 10s, then retries when unavailable.
   await route(daemon.pid, second.socket, 2, true, 18000);
   const rehomed = await waitForObserver(second.socket, outside.session, 2, true, testUsage);
@@ -354,7 +415,7 @@ try {
     console.log('one durable unattributed expense and one successor projection after a lost terminal reply');
   }
   await assertDirectAttachRefused(second.socket, outside.session, 2);
-  console.log('extension resolver stayed sticky and rehomed after confirmed loss');
+  console.log('extension resolver rehomed after confirmed loss');
 
   // Keep the outside daemon on second while a separate daemon launches
   // under a real receipt from another receiver.

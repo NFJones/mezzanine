@@ -1007,8 +1007,9 @@ transcript path, PID, title or counters MAY enter transport. Silence MUST NOT
 attest continuous observer health or auto-renew a parent-only lease.
 
 The separate Linux managed classic ingress `agent/external/copilot-paired-hook`
-MUST qualify the fixed native relinker as the actual Unix writer, its live
-Copilot daemon parent, and the receiver's current server pairing and generation.
+MUST qualify the actual Unix writer as the fixed native relinker with a live
+Copilot daemon parent, or the fixed route helper with a live managed extension
+host and its daemon parent. It MUST verify the current receiver and generation.
 It MUST NOT grant a pane binding, an extension observer, or accounting authority.
 The receiver MAY record only inert lifecycle facts under the verified daemon
 incarnation and boot identity. It MUST retain at most 256 session fences and
@@ -1025,8 +1026,10 @@ state. A qualified but unapplicable transition MAY instead receive a matching
 of the gap, without changing a session fence. Only one of those two exact results
 may remove the entry. If the 15-second retry window ends with entries still
 pending, record the content-free `spool-delivery-window-exhausted` diagnostic
-and retain the entries for a later qualified hook wake; server startup alone
-does not wake an idle relinker.
+and retain the entries for a later qualified hook or extension route probe.
+After selecting an eligible receiver, the probe MAY retry only the oldest
+retained entry within its bounded lifetime. It MUST NOT launch a relinker or
+modify the classic worker marker. Server startup alone does not wake delivery.
 
 Managed Copilot pairing is server-scoped. A verified launch association selects
 the original Mez server while it is eligible. A positively identified outside-Mez
@@ -1038,7 +1041,11 @@ The actual Unix writer for managed observer requests MUST be the native
 extension host of the paired daemon, with matching startup session and observer
 entry evidence. A durable classic run is required; attachment alone MUST NOT
 publish a healthy row. A concrete, acknowledged pulse is required for status,
-terminal usage and coverage gaps. A stale route, run, observer epoch, or writer
+terminal usage and coverage gaps. A newer queued classic boundary for the same
+session MUST defer observer settlement rather than expose an intermediate run.
+If a delayed End prevents proving that a host belongs to the reopened run,
+retire that observer and record `observer-run-boundary-gap`, not usage.
+A stale route, run, observer epoch, or writer
 MUST NOT publish into a successor run. Expiry, writer loss and exact SessionEnd
 retire or hide the corresponding observer without undoing durable accounting.
 
