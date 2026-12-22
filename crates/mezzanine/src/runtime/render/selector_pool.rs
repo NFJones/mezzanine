@@ -55,14 +55,13 @@ pub(crate) struct RuntimeAgentSelectorRefreshRequest {
     snapshot: RuntimeAgentSelectorRefreshSnapshot,
     /// Result channel the actor polls.
     sender: SyncSender<Vec<SelectorExtraCandidate>>,
-    #[cfg(test)]
-    observation: Option<SelectorRefreshObservation>,
 }
 
 /// Fixture-only observation of a normally submitted request.
 #[cfg(test)]
 struct SelectorRefreshObservation {
     excluded_panes: Vec<String>,
+    key: Option<RuntimeAgentSelectorRefreshKey>,
     claimed: SyncSender<(RuntimeAgentSelectorRefreshKey, Option<std::path::PathBuf>)>,
     release: Receiver<()>,
     completed: SyncSender<()>,
@@ -99,7 +98,7 @@ pub(crate) struct RuntimeAgentSelectorRefreshPool {
     #[cfg(test)]
     shutdown_started: Option<SyncSender<()>>,
     #[cfg(test)]
-    next_observation: Mutex<Option<SelectorRefreshObservation>>,
+    next_observation: Arc<Mutex<Option<SelectorRefreshObservation>>>,
 }
 
 impl RuntimeAgentSelectorRefreshPool {
@@ -117,6 +116,8 @@ impl RuntimeAgentSelectorRefreshPool {
         let started_workers = Arc::new(AtomicUsize::new(0));
         let live_workers = Arc::new(AtomicUsize::new(0));
         let dequeue_generation = Arc::new(AtomicUsize::new(0));
+        #[cfg(test)]
+        let next_observation = Arc::new(Mutex::new(None));
         let mut handles = Vec::new();
         for index in 0..workers.max(1) {
             let receiver = Arc::clone(&receiver);
@@ -125,12 +126,21 @@ impl RuntimeAgentSelectorRefreshPool {
             let started_workers = Arc::clone(&started_workers);
             let live_workers = Arc::clone(&live_workers);
             let dequeue_generation = Arc::clone(&dequeue_generation);
+            #[cfg(test)]
+            let next_observation = Arc::clone(&next_observation);
             let spawned = std::thread::Builder::new()
                 .name(format!("mez-selector-refresh-{index}"))
                 .spawn(move || {
                     started_workers.fetch_add(1, Ordering::SeqCst);
                     live_workers.fetch_add(1, Ordering::SeqCst);
-                    run_selector_refresh_worker(&receiver, &latest, &stop, &dequeue_generation);
+                    run_selector_refresh_worker(
+                        &receiver,
+                        &latest,
+                        &stop,
+                        &dequeue_generation,
+                        #[cfg(test)]
+                        &next_observation,
+                    );
                     live_workers.fetch_sub(1, Ordering::SeqCst);
                 });
             if let Ok(handle) = spawned {
@@ -148,7 +158,7 @@ impl RuntimeAgentSelectorRefreshPool {
             #[cfg(test)]
             shutdown_started: None,
             #[cfg(test)]
-            next_observation: Mutex::new(None),
+            next_observation,
         }
     }
 
@@ -179,28 +189,29 @@ impl RuntimeAgentSelectorRefreshPool {
         let Some(pool_sender) = self.sender.as_ref() else {
             return RuntimeAgentSelectorRefreshOutcome::Stopped;
         };
+        // Keep the fixture lock through the nonblocking send so a worker
+        // cannot claim before the first eligible queued key is bound.
         #[cfg(test)]
-        let observation = {
-            let mut next = self.next_observation.lock().unwrap();
-            if next
-                .as_ref()
-                .is_some_and(|observer| !observer.excluded_panes.contains(&key.1))
-            {
-                next.take()
-            } else {
-                None
-            }
-        };
+        let mut next = self.next_observation.lock().unwrap();
+        #[cfg(test)]
+        let binding = next
+            .as_mut()
+            .filter(|observer| observer.key.is_none() && !observer.excluded_panes.contains(&key.1))
+            .map(|observer| (&mut observer.key, key.clone()));
         let request = RuntimeAgentSelectorRefreshRequest {
             key,
             generation,
             snapshot,
             sender,
-            #[cfg(test)]
-            observation,
         };
         match pool_sender.try_send(request) {
-            Ok(()) => RuntimeAgentSelectorRefreshOutcome::Queued,
+            Ok(()) => {
+                #[cfg(test)]
+                if let Some((bound_key, key)) = binding {
+                    *bound_key = Some(key);
+                }
+                RuntimeAgentSelectorRefreshOutcome::Queued
+            }
             Err(TrySendError::Full(_)) => RuntimeAgentSelectorRefreshOutcome::Saturated,
             Err(TrySendError::Disconnected(_)) => RuntimeAgentSelectorRefreshOutcome::Stopped,
         }
@@ -224,6 +235,8 @@ impl RuntimeAgentSelectorRefreshPool {
         for handle in self.handles.drain(..) {
             let _ = handle.join();
         }
+        #[cfg(test)]
+        self.next_observation.lock().unwrap().take();
     }
 
     /// Installs a test observation only; no caller can alter the stop decision.
@@ -232,7 +245,7 @@ impl RuntimeAgentSelectorRefreshPool {
         self.shutdown_started = Some(observer);
     }
 
-    /// Holds the next normal submission after it passes the worker's claim checks.
+    /// Holds the first claimed refresh for the next normally queued key.
     #[cfg(test)]
     pub(crate) fn observe_next_refresh_for_tests(
         &mut self,
@@ -257,8 +270,9 @@ impl RuntimeAgentSelectorRefreshPool {
         release: Receiver<()>,
         completed: SyncSender<()>,
     ) {
-        *self.next_observation.get_mut().unwrap() = Some(SelectorRefreshObservation {
+        *self.next_observation.lock().unwrap() = Some(SelectorRefreshObservation {
             excluded_panes,
+            key: None,
             claimed,
             release,
             completed,
@@ -284,6 +298,7 @@ fn run_selector_refresh_worker(
     latest: &Arc<Mutex<HashMap<RuntimeAgentSelectorRefreshKey, u64>>>,
     stop: &Arc<AtomicBool>,
     dequeue_generation: &AtomicUsize,
+    #[cfg(test)] next_observation: &Mutex<Option<SelectorRefreshObservation>>,
 ) {
     loop {
         if stop.load(Ordering::SeqCst) {
@@ -303,6 +318,17 @@ fn run_selector_refresh_worker(
         if selector_refresh_is_superseded(latest, &request.key, request.generation) {
             continue;
         }
+        // A skipped generation cannot consume the one-shot observation. Only
+        // this key's first real walk can claim it, and no gate holds the lock.
+        #[cfg(test)]
+        let observation = {
+            let mut next = next_observation.lock().unwrap();
+            if next.as_ref().and_then(|value| value.key.as_ref()) == Some(&request.key) {
+                next.take()
+            } else {
+                None
+            }
+        };
         #[cfg(test)]
         if let Some(claimed) = request.snapshot.test_claimed.as_ref() {
             let _ = claimed.try_send(());
@@ -312,7 +338,7 @@ fn run_selector_refresh_worker(
             let _ = gate.recv();
         }
         #[cfg(test)]
-        if let Some(observation) = &request.observation {
+        if let Some(observation) = &observation {
             let root = request
                 .snapshot
                 .transcript_store
@@ -331,7 +357,7 @@ fn run_selector_refresh_worker(
         );
         let _ = request.sender.send(candidates);
         #[cfg(test)]
-        if let Some(observation) = request.observation {
+        if let Some(observation) = observation {
             let _ = observation.completed.try_send(());
         }
     }
@@ -502,6 +528,61 @@ mod tests {
             Err(RecvTimeoutError::Disconnected),
             "a superseded generation must be dropped instead of walked"
         );
+        pool.shutdown();
+    }
+
+    /// A superseded request cannot consume the test observer for its pane.
+    /// A later normal claim for the exact key must still report and complete.
+    #[test]
+    fn selector_refresh_pool_retains_observer_through_supersession() {
+        use std::sync::mpsc::sync_channel;
+
+        let mut pool = RuntimeAgentSelectorRefreshPool::with_workers(1);
+        let (blocker_sender, _blocker_result) = result_channel();
+        let (mut blocker, unblock) = gated_snapshot();
+        let (blocker_claimed, blocker_claim) = sync_channel(1);
+        blocker.test_claimed = Some(blocker_claimed);
+        assert_eq!(
+            pool.submit(refresh_key("%0"), 1, blocker, blocker_sender),
+            RuntimeAgentSelectorRefreshOutcome::Queued
+        );
+        let watchdog = Duration::from_secs(2);
+        blocker_claim.recv_timeout(watchdog).unwrap();
+
+        let (claimed, claim) = sync_channel(1);
+        let (release, gate) = sync_channel(1);
+        let (completed, completion) = sync_channel(1);
+        pool.observe_next_refresh_for_tests(claimed, gate, completed);
+        let key = refresh_key("%1");
+        let (stale_sender, stale_result) = result_channel();
+        let (stale, release_stale) = gated_snapshot();
+        drop(release_stale);
+        assert_eq!(
+            pool.submit(key.clone(), 1, stale, stale_sender),
+            RuntimeAgentSelectorRefreshOutcome::Queued
+        );
+        pool.record_generation(&key, 2);
+        drop(unblock);
+        assert_eq!(
+            stale_result.recv_timeout(watchdog),
+            Err(RecvTimeoutError::Disconnected)
+        );
+        assert_eq!(claim.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+
+        let (fresh_sender, fresh_result) = result_channel();
+        let (fresh, release_fresh) = gated_snapshot();
+        drop(release_fresh);
+        assert_eq!(
+            pool.submit(key.clone(), 2, fresh, fresh_sender),
+            RuntimeAgentSelectorRefreshOutcome::Queued
+        );
+        let observed = claim.recv_timeout(watchdog);
+        drop(release);
+        assert_eq!(observed.unwrap(), (key, None));
+        fresh_result
+            .recv_timeout(watchdog)
+            .expect("fresh refresh returned");
+        completion.recv_timeout(watchdog).unwrap();
         pool.shutdown();
     }
 
