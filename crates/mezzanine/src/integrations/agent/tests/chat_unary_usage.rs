@@ -336,6 +336,231 @@ async fn assert_unary_expense<P: AsyncModelProvider>(
     );
 }
 
+#[tokio::test]
+async fn compatible_action_type_diagnostic_survives_repair_exhaustion() {
+    const REJECTED_TEXT: &str = "fixture_rejected_text_8193";
+    const REJECTED_KEY: &str = "fixture_rejected_key_8193";
+    const MALFORMED_SENDS: usize = 6;
+
+    #[derive(Clone, Default)]
+    struct Transport(Arc<Mutex<Vec<serde_json::Value>>>);
+
+    impl AsyncProviderHttpTransport for Transport {
+        fn send_async<'a>(
+            &'a self,
+            request: &'a ProviderHttpRequest,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = mez_agent::ProviderHttpResult<ProviderHttpResponse>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                let mut requests = self.0.lock().unwrap();
+                let index = requests.len();
+                requests.push(serde_json::from_str(&request.body).unwrap());
+                assert!(index <= MALFORMED_SENDS, "unexpected extra send");
+                let actions = if index < MALFORMED_SENDS {
+                    let mut rejected =
+                        serde_json::json!({"text": REJECTED_TEXT, (REJECTED_KEY): true});
+                    let mut actions = Vec::new();
+                    if index % 2 == 1 {
+                        actions.push(serde_json::json!({"type":"say", "status":"progress",
+                            "content_type":"text/plain; charset=utf-8", "text":"Must not execute"}));
+                    }
+                    if index == MALFORMED_SENDS - 1 {
+                        rejected["type"] = serde_json::json!(false);
+                    }
+                    actions.push(rejected);
+                    actions
+                } else {
+                    vec![serde_json::json!({"type":"say", "status":"final",
+                        "content_type":"text/plain; charset=utf-8", "text":"Repairs exhausted"})]
+                };
+                let content = serde_json::json!({"rationale":"fixture", "actions":actions});
+                Ok(ProviderHttpResponse {
+                    status_code: 200,
+                    headers: Default::default(),
+                    body: serde_json::json!({"model":"fixture", "choices":[{"index":0,
+                        "finish_reason":"stop", "message":{"role":"assistant", "content":content.to_string()}}],
+                        "usage":{"prompt_tokens":11, "completion_tokens":7}}).to_string(),
+                })
+            })
+        }
+    }
+
+    let transport = Transport::default();
+    let root = std::env::temp_dir().join(format!(
+        "mez-chat-repair-shape-{}",
+        crate::storage::token_usage::new_token_usage_event_id()
+    ));
+    let auth = AuthStore::new(crate::security::auth::AuthPaths::under_config_root(&root));
+    let provider = openai_compatible_provider_from_auth_store_with_provider_options(
+        &auth,
+        "openai-compatible",
+        None,
+        &Default::default(),
+        1_000,
+        transport.clone(),
+    )
+    .unwrap();
+    let (sender, mut receiver) = tokio::sync::mpsc::channel(2);
+    let pending = PendingProviderWireObservations::default();
+    let mut service = crate::test_support::runtime::RuntimeServiceFixture::new().build();
+    let mut turn = turn();
+    service
+        .agent_shell_store_mut()
+        .enter_or_resume(&turn.pane_id)
+        .unwrap();
+    turn.conversation_id = service
+        .agent_shell_store()
+        .get(&turn.pane_id)
+        .unwrap()
+        .session_id
+        .clone();
+    service
+        .agent_turn_ledger_mut()
+        .start_turn(turn.clone())
+        .unwrap();
+    let observer = ProviderWireRequestObserver::new(&turn.conversation_id, &turn.pane_id, sender)
+        .with_pending_observations(pending.clone());
+    let observed =
+        ObservedAsyncModelProvider::new(&provider, &observer, ProviderRequestPurpose::Execution);
+    let policy = PermissionPolicy::default();
+    let approvals = SessionApprovalStore::default();
+    let runner = AgentTurnRunner {
+        provider: &observed,
+        model_profile: ModelProfile {
+            provider: "openai-compatible".into(),
+            model: "fixture".into(),
+            model_capabilities: Default::default(),
+            reasoning_profile: None,
+            latency_preference: None,
+            multimodal_required: false,
+            provider_options: Default::default(),
+            safety_tier: None,
+        },
+        permissions: &crate::security::permissions::ProductPermissionPlanning::new(
+            &policy, &approvals, None,
+        ),
+        subagent_scope: None,
+        subagent_scope_enforcement: &mez_agent::DEFAULT_SUBAGENT_SCOPE_ENFORCEMENT,
+        available_mcp_servers: Vec::new(),
+        available_mcp_tools: &[],
+        memory_actions_enabled: false,
+        issue_actions_enabled: false,
+    };
+    let mut ledger = AgentTurnLedger::new(false);
+    let context = AgentContext::new(vec![ContextBlock {
+        source: ContextSourceKind::UserInstruction,
+        placement: mez_agent::ContextPlacement::ConversationAppend,
+        label: "user".into(),
+        content: "Reply to the fixture.".into(),
+    }])
+    .unwrap();
+    let call = runner.run_turn_async(&mut ledger, turn.clone(), context);
+    tokio::pin!(call);
+    let mut delivered = Vec::new();
+    let result = loop {
+        tokio::select! {
+            result = &mut call => break result,
+            observation = receiver.recv() => {
+                let observation = observation.unwrap();
+                assert!(pending.snapshot().contains(&observation));
+                service.apply_provider_wire_request_observation(observation.clone()).unwrap();
+                pending.acknowledge(&observation.request_id);
+                delivered.push(observation);
+            }
+        }
+    };
+    let execution = result.unwrap();
+    assert_eq!(execution.terminal_state, AgentTurnState::Failed);
+    let facts = execution.recovery_facts().unwrap();
+    assert_eq!(facts.attempt_limit, 5);
+    assert_eq!(facts.repair_calls_started, 5);
+    assert_eq!(facts.provider_calls_started, MALFORMED_SENDS);
+    assert!(!facts.batch_planned);
+
+    service
+        .agent_turn_ledger_mut()
+        .finish_turn(&turn.turn_id, AgentTurnState::Failed)
+        .unwrap();
+    let trace = service.agent_pane_trace_log_text(&turn.pane_id).unwrap();
+    assert!(!trace.contains(REJECTED_TEXT));
+    assert!(!trace.contains(REJECTED_KEY));
+    let requests = transport.0.lock().unwrap();
+    assert_eq!(requests.len(), MALFORMED_SENDS + 1); // One final failure-summary call.
+    assert_eq!(delivered.len(), requests.len());
+    let rows = trace
+        .lines()
+        .filter(|row| row.contains("provider wire request id="))
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), delivered.len());
+    let mut ids = std::collections::BTreeSet::new();
+    for (index, ((attempt, request), row)) in
+        delivered.iter().zip(requests.iter()).zip(rows).enumerate()
+    {
+        assert!(ids.insert(&attempt.request_id));
+        assert_eq!(attempt.conversation_id, turn.conversation_id);
+        assert_eq!(attempt.turn_id, turn.turn_id);
+        assert_eq!(attempt.attempt_index, 1); // Repairs are distinct logical requests.
+        assert!(row.contains(&format!(
+            "turn {}: provider wire request id={} attempt=1 ",
+            turn.turn_id, attempt.request_id
+        )));
+        if index > 0 && index < MALFORMED_SENDS {
+            assert!(row.contains("interaction=maap_repair "), "{row}");
+        }
+        assert_eq!(
+            attempt
+                .usage
+                .map(|usage| (usage.input_tokens, usage.output_tokens)),
+            Some((11, 7))
+        );
+        assert_eq!(attempt.action_result_bytes, 0);
+        let captured = format!("{attempt:?} {request}");
+        assert!(!captured.contains(REJECTED_TEXT));
+        assert!(!captured.contains(REJECTED_KEY));
+        if index == MALFORMED_SENDS {
+            assert!(attempt.succeeded);
+            assert!(attempt.action_type_diagnostic.is_none());
+            assert!(row.contains("interaction=failure_summary "), "{row}");
+            assert!(row.contains("maap_action_type=none "));
+            continue;
+        }
+        assert!(!attempt.succeeded);
+        let diagnostic = row
+            .split_once("maap_action_type=")
+            .unwrap()
+            .1
+            .split_once(' ')
+            .unwrap()
+            .0;
+        let diagnostic: serde_json::Value = serde_json::from_str(diagnostic).unwrap();
+        let (shape, origin) = if index == MALFORMED_SENDS - 1 {
+            ("wrong_kind", "unknown")
+        } else {
+            ("absent", "absent_in_selected_candidate")
+        };
+        assert_eq!(
+            diagnostic,
+            serde_json::json!({"source":"content_json", "action_index":index % 2,
+            "selected_type":shape, "validation_type":shape, "shared_value":true,
+            "origin":origin})
+        );
+        if index != 0 {
+            assert!(
+                request
+                    .to_string()
+                    .contains(&format!("actions[{}].type is required", (index - 1) % 2))
+            );
+        }
+    }
+    assert!(pending.is_empty());
+    assert!(!root.exists());
+}
+
 /// A streaming request may return a non-SSE JSON error response. No decoder
 /// callback is made, but that body's incurred expense must still be retained.
 #[tokio::test]

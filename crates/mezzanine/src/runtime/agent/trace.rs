@@ -111,10 +111,15 @@ impl RuntimeSessionService {
                 )
             },
         );
+        let action_type = observation
+            .action_type_diagnostic
+            .as_ref()
+            .and_then(|diagnostic| serde_json::to_string(diagnostic).ok())
+            .unwrap_or_else(|| "none".to_owned());
         self.record_agent_pane_trace_log_text(
             &observation.pane_id,
             &format!(
-                "agent trace: turn {}: provider wire request id={} attempt={} retry={} purpose={} provider={} model={} interaction={} schema_digest={} succeeded={} failure={} elapsed_ms={} input_bytes={} input_items={} mcp_directory_bytes={} mcp_search_result_bytes={} mcp_retrieved_contract_bytes={} mcp_action_result_bytes={} action_result_bytes={} final_wire={} response_metadata={} cache={} continuity={} continuity_warning={}",
+                "agent trace: turn {}: provider wire request id={} attempt={} retry={} purpose={} provider={} model={} interaction={} schema_digest={} succeeded={} failure={} elapsed_ms={} input_bytes={} input_items={} mcp_directory_bytes={} mcp_search_result_bytes={} mcp_retrieved_contract_bytes={} mcp_action_result_bytes={} action_result_bytes={} final_wire={} response_metadata={} maap_action_type={} cache={} continuity={} continuity_warning={}",
                 observation.turn_id,
                 status.request_id,
                 observation.attempt_index,
@@ -136,6 +141,7 @@ impl RuntimeSessionService {
                 status.action_result_bytes,
                 final_wire,
                 response_metadata,
+                action_type,
                 usage,
                 continuity,
                 continuity_warning,

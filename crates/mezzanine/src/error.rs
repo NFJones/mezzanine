@@ -299,9 +299,18 @@ impl From<mez_agent::ProviderResponseError> for MezError {
 
 impl From<mez_agent::ProviderMalformedOutputError> for MezError {
     fn from(error: mez_agent::ProviderMalformedOutputError) -> Self {
-        Self::new(error.kind().into(), error.message())
-            .with_provider_raw_text(error.raw_text().to_string())
-            .with_provider_failure_json(error.provider_failure_json().to_string())
+        let converted = Self::new(error.kind().into(), error.message())
+            .with_provider_failure_json(error.provider_failure_json().to_string());
+        if let Some(diagnostic) = error.action_type_diagnostic() {
+            let mut converted = converted;
+            converted
+                .provider_evidence
+                .get_or_insert_with(Default::default)
+                .action_type_diagnostic = Some(diagnostic);
+            converted
+        } else {
+            converted.with_provider_raw_text(error.raw_text().to_string())
+        }
     }
 }
 
@@ -910,6 +919,8 @@ pub struct MezError {
 struct ProviderErrorEvidence {
     /// Known incurred expense, otherwise the existing cutoff fallback applies.
     incurred_usage: Option<mez_agent::ModelTokenUsage>,
+    /// Shape of the selected MAAP candidate, never recovery input.
+    action_type_diagnostic: Option<mez_agent::provider_diagnostics::ActionTypeDiagnostic>,
     /// Canonical request/budget observations, never inferred from provider text.
     recovery_facts: Option<mez_agent::recovery_attribution::RecoveryFacts>,
     /// Auxiliary local validation facts, independent of ordinary MAAP recovery.
@@ -1181,6 +1192,12 @@ impl MezError {
         self.provider_failure_json.as_deref()
     }
 
+    pub(crate) fn action_type_diagnostic(
+        &self,
+    ) -> Option<mez_agent::provider_diagnostics::ActionTypeDiagnostic> {
+        self.provider_evidence.as_ref()?.action_type_diagnostic
+    }
+
     /// Attaches bounded output-limit continuation state to this product error.
     pub fn with_provider_output_limit_state(
         mut self,
@@ -1328,6 +1345,12 @@ impl From<mez_inference::InferenceError> for MezError {
         }
         if let Some(failure_json) = error.provider_failure_json() {
             converted = converted.with_provider_failure_json(failure_json);
+        }
+        if let Some(diagnostic) = error.action_type_diagnostic() {
+            converted
+                .provider_evidence
+                .get_or_insert_with(Default::default)
+                .action_type_diagnostic = Some(diagnostic);
         }
         if let Some(state) = error.provider_output_limit_state() {
             converted = converted.with_provider_output_limit_state(state.clone());

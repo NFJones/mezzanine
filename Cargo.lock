@@ -2694,6 +2694,7 @@ dependencies = [
  "httpdate",
  "jsonschema",
  "mez-core",
+ "mez-wire",
  "rand 0.10.2",
  "serde",
  "serde_json",

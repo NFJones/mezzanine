@@ -16,6 +16,7 @@ path = "src/lib.rs"
 
 [dependencies]
 mez-core = { path = "../mez-core", version = "0.5.1" }
+mez-wire = { path = "../mez-wire", version = "0.5.1" }
 base64 = "0.22"
 httpdate = "1"
 jsonschema = { version = "0.56", default-features = false }

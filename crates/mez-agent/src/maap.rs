@@ -27,6 +27,34 @@ pub type MaapContractResult<T> = Result<T, MaapContractError>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MaapContractError {
     message: String,
+    action_type_failure: Option<(usize, ActionTypeShape)>,
+}
+
+/// Allowlisted structural observation, never a discriminator value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ActionTypeShape {
+    Unavailable,
+    NotObject,
+    Absent,
+    String,
+    WrongKind,
+}
+
+impl ActionTypeShape {
+    pub(crate) fn observe(value: Option<&Value>) -> Self {
+        let Some(value) = value else {
+            return Self::Unavailable;
+        };
+        let Some(object) = value.as_object() else {
+            return Self::NotObject;
+        };
+        match object.get("type") {
+            None => Self::Absent,
+            Some(Value::String(_)) => Self::String,
+            Some(_) => Self::WrongKind,
+        }
+    }
 }
 
 impl MaapContractError {
@@ -34,7 +62,12 @@ impl MaapContractError {
     pub fn invalid_args(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            action_type_failure: None,
         }
+    }
+
+    pub(crate) fn action_type_failure(&self) -> Option<(usize, ActionTypeShape)> {
+        self.action_type_failure
     }
 
     /// Returns the stable model-facing diagnostic.
@@ -1254,9 +1287,17 @@ fn parse_fenced_maap_action_batch_inner(
     raw_text: &str,
     identity: Option<(&str, &str)>,
 ) -> MaapContractResult<Option<MaapBatch>> {
+    single_fenced_maap_action_block(raw_text)?
+        .map(|block| parse_maap_action_batch_json_inner(&block, identity))
+        .transpose()
+}
+
+pub(crate) fn single_fenced_maap_action_block(
+    raw_text: &str,
+) -> MaapContractResult<Option<String>> {
     match fenced_maap_action_blocks(raw_text)?.as_slice() {
         [] => Ok(None),
-        [block] => Ok(Some(parse_maap_action_batch_json_inner(block, identity)?)),
+        [block] => Ok(Some(block.clone())),
         _ => Err(MaapContractError::invalid_args(
             "model response must contain exactly one mezzanine-action-json block",
         )),
@@ -1353,12 +1394,16 @@ fn parse_maap_action_batch_json_inner(
     batch_json: &str,
     identity: Option<(&str, &str)>,
 ) -> MaapContractResult<MaapBatch> {
-    let value = serde_json::from_str::<serde_json::Value>(batch_json).map_err(|error| {
+    let value = decode_maap_batch_json(batch_json)?;
+    parse_maap_action_batch_value(&value, identity)
+}
+
+pub(crate) fn decode_maap_batch_json(batch_json: &str) -> MaapContractResult<Value> {
+    serde_json::from_str::<Value>(batch_json).map_err(|error| {
         MaapContractError::invalid_args(format!(
             "mezzanine-action-json block is invalid JSON: {error}"
         ))
-    })?;
-    parse_maap_action_batch_value(&value, identity)
+    })
 }
 
 /// Runs the parse maap action batch value operation for this subsystem.
@@ -1366,7 +1411,7 @@ fn parse_maap_action_batch_json_inner(
 /// The function keeps parsing, state changes, and error propagation in
 /// the owning module so callers receive typed results instead of relying
 /// on duplicated control-flow logic.
-fn parse_maap_action_batch_value(
+pub(crate) fn parse_maap_action_batch_value(
     value: &serde_json::Value,
     _identity: Option<(&str, &str)>,
 ) -> MaapContractResult<MaapBatch> {
@@ -1384,8 +1429,14 @@ fn parse_maap_action_batch_value(
         .iter()
         .enumerate()
         .map(|(index, value)| {
-            parse_maap_action_value(index, value)
-                .map_err(|error| qualify_action_error(index, error))
+            parse_maap_action_value(index, value).map_err(|error| {
+                let mut error = qualify_action_error(index, error);
+                let shape = ActionTypeShape::observe(Some(value));
+                if shape != ActionTypeShape::String {
+                    error.action_type_failure = Some((index, shape));
+                }
+                error
+            })
         })
         .collect::<MaapContractResult<Vec<_>>>()?;
     for (index, action) in actions.iter().enumerate() {

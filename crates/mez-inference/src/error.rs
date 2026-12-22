@@ -93,6 +93,7 @@ pub struct ProviderDiagnostics {
     failure_json: Option<String>,
     incurred_usage: Option<mez_agent::ModelTokenUsage>,
     output_limit_state: Option<Box<mez_agent::ProviderOutputLimitState>>,
+    action_type_diagnostic: Option<mez_agent::provider_diagnostics::ActionTypeDiagnostic>,
 }
 
 /// One inference failure with its class, message and provider diagnostics.
@@ -182,6 +183,13 @@ impl InferenceError {
         self.diagnostics
             .as_ref()
             .and_then(|diagnostics| diagnostics.failure_json.as_deref())
+    }
+
+    /// Returns the bounded MAAP action-type evidence from the response decoder.
+    pub fn action_type_diagnostic(
+        &self,
+    ) -> Option<mez_agent::provider_diagnostics::ActionTypeDiagnostic> {
+        self.diagnostics.as_ref()?.action_type_diagnostic
     }
 
     /// Retains total observed expense without changing failure semantics.
@@ -283,9 +291,16 @@ impl From<mez_agent::ProviderHttpError> for InferenceError {
 
 impl From<mez_agent::ProviderMalformedOutputError> for InferenceError {
     fn from(error: mez_agent::ProviderMalformedOutputError) -> Self {
-        Self::new(InferenceErrorKind::from(error.kind()), error.message())
+        let mut converted = Self::new(InferenceErrorKind::from(error.kind()), error.message())
             .with_provider_raw_text(error.raw_text())
-            .with_provider_failure_json(error.provider_failure_json())
+            .with_provider_failure_json(error.provider_failure_json());
+        if let Some(diagnostic) = error.action_type_diagnostic() {
+            converted
+                .diagnostics
+                .get_or_insert_with(Default::default)
+                .action_type_diagnostic = Some(diagnostic);
+        }
+        converted
     }
 }
 

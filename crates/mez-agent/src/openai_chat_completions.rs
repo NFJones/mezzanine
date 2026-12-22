@@ -5,8 +5,15 @@
 //! endpoints, HTTP headers, timeouts, transport, and product error projection
 //! remain in the root provider adapter.
 
+use crate::maap::{
+    ActionTypeShape, decode_maap_batch_json, parse_maap_action_batch_value,
+    single_fenced_maap_action_block,
+};
 use crate::provider_continuity::{
     ProviderNativeRequestContinuity, prepare_provider_native_request_prefix_extension,
+};
+use crate::provider_diagnostics::{
+    ActionTypeDiagnostic, ActionTypeOrigin, ActionTypeSource, action_type_output_error,
 };
 use crate::{
     MAAP_ACTION_BATCH_TOOL_NAME as OPENAI_MAAP_FUNCTION_TOOL_NAME, MaapBatch, ModelMessageRole,
@@ -14,7 +21,6 @@ use crate::{
     ProviderOutputLimitContinuationDisposition, ProviderOutputLimitState,
     ProviderRequestAssemblyError, ProviderRequestAssemblyResult, ProviderResponseError,
     maap_action_batch_schema, openai_maap_current_action_batch_description,
-    parse_fenced_maap_action_batch_for_turn, parse_maap_action_batch_json_for_turn,
     provider_malformed_output_error,
 };
 use std::collections::BTreeMap;
@@ -691,6 +697,14 @@ pub fn parse_openai_chat_completions_response_body(
     body: &str,
     request: &ModelRequest,
 ) -> Result<OpenAiChatCompletionsResponse, OpenAiChatCompletionsResponseError> {
+    parse_compatible_response(body, request, true)
+}
+
+fn parse_compatible_response(
+    body: &str,
+    request: &ModelRequest,
+    exact_assembly: bool,
+) -> Result<OpenAiChatCompletionsResponse, OpenAiChatCompletionsResponseError> {
     let envelope =
         parse_chat_completions_response_envelope(body, &request.model, "OpenAI-compatible")?;
     let message = &envelope.message;
@@ -702,9 +716,10 @@ pub fn parse_openai_chat_completions_response_body(
     let action_batch = if request.interaction_kind.expects_structured_json() {
         None
     } else {
-        match parse_openai_chat_completions_maap_action_batch(message, &raw_text, request) {
+        let observe_shape = envelope.finish_reason.as_deref() != Some("length");
+        match parse_openai_chat_completions_maap_action_batch(message, &raw_text, observe_shape) {
             Ok(action_batch) => action_batch,
-            Err(error) => {
+            Err(mut error) => {
                 if let Some(error) = openai_chat_completions_finish_reason_error(
                     envelope.finish_reason.as_deref(),
                     &raw_text,
@@ -712,6 +727,13 @@ pub fn parse_openai_chat_completions_response_body(
                     request,
                 ) {
                     return Err(error.into());
+                }
+                // The permissive envelope parser can erase duplicates before
+                // selection, including inside object-valued native arguments.
+                if error.action_type_diagnostic().is_some()
+                    && (!exact_assembly || mez_wire::strict_json::decode(body.as_bytes()).is_err())
+                {
+                    error = error.without_action_type_provenance();
                 }
                 return Err(error.into());
             }
@@ -814,50 +836,128 @@ fn parse_openai_chat_completions_maap_action_batch(
     // model-facing MAAP text, so spawn authority fields are rejected here too.
     message: &serde_json::Value,
     raw_text: &str,
-    request: &ModelRequest,
+    observe_shape: bool,
 ) -> Result<Option<MaapBatch>, ProviderMalformedOutputError> {
     if let Some(arguments) = openai_chat_completions_maap_tool_arguments(message)? {
-        return parse_maap_action_batch_json_for_turn(
+        return parse_selected_maap(
             &arguments,
-            &request.turn_id,
-            &request.agent_id,
+            raw_text,
+            ActionTypeSource::NativeArguments,
+            observe_shape,
         )
-        .map(Some)
-        .map_err(|error| openai_chat_malformed_output(error.message(), raw_text));
+        .map(Some);
     }
-    let trimmed = raw_text.trim();
-    if trimmed.starts_with('{') {
-        return parse_maap_action_batch_json_for_turn(trimmed, &request.turn_id, &request.agent_id)
-            .map(Some)
-            .map_err(|error| openai_chat_malformed_output(error.message(), raw_text));
-    }
-    if let Some(batch) =
-        parse_fenced_maap_action_batch_for_turn(raw_text, &request.turn_id, &request.agent_id)
-            .map_err(|error| openai_chat_malformed_output(error.message(), raw_text))?
-    {
+    if let Some(batch) = parse_text_maap(
+        raw_text,
+        ActionTypeSource::ContentJson,
+        ActionTypeSource::ContentFence,
+        observe_shape,
+    )? {
         return Ok(Some(batch));
     }
-    if trimmed.is_empty()
+    if raw_text.trim().is_empty()
         && let Some(reasoning_content) = openai_chat_completions_reasoning_content(message)
     {
-        let trimmed_reasoning = reasoning_content.trim();
-        if trimmed_reasoning.starts_with('{') {
-            return parse_maap_action_batch_json_for_turn(
-                trimmed_reasoning,
-                &request.turn_id,
-                &request.agent_id,
-            )
-            .map(Some)
-            .map_err(|error| openai_chat_malformed_output(error.message(), reasoning_content));
-        }
-        return parse_fenced_maap_action_batch_for_turn(
+        return parse_text_maap(
             reasoning_content,
-            &request.turn_id,
-            &request.agent_id,
-        )
-        .map_err(|error| openai_chat_malformed_output(error.message(), reasoning_content));
+            ActionTypeSource::ReasoningJson,
+            ActionTypeSource::ReasoningFence,
+            observe_shape,
+        );
     }
     Ok(None)
+}
+
+fn parse_text_maap(
+    raw: &str,
+    json: ActionTypeSource,
+    fence: ActionTypeSource,
+    observe_shape: bool,
+) -> Result<Option<MaapBatch>, ProviderMalformedOutputError> {
+    if raw.trim().starts_with('{') {
+        return parse_selected_maap(raw.trim(), raw, json, observe_shape).map(Some);
+    }
+    single_fenced_maap_action_block(raw)
+        .map_err(|error| openai_chat_malformed_output(error.message(), raw))?
+        .map(|block| parse_selected_maap(&block, raw, fence, observe_shape))
+        .transpose()
+}
+
+fn parse_selected_maap(
+    selected: &str,
+    raw: &str,
+    source: ActionTypeSource,
+    observe_shape: bool,
+) -> Result<MaapBatch, ProviderMalformedOutputError> {
+    let value = decode_maap_batch_json(selected).map_err(|error| {
+        if observe_shape {
+            action_type_output_error(
+                "selected MAAP candidate is invalid JSON",
+                ActionTypeDiagnostic {
+                    source,
+                    action_index: None,
+                    selected_type: ActionTypeShape::Unavailable,
+                    validation_type: ActionTypeShape::Unavailable,
+                    shared_value: false,
+                    origin: ActionTypeOrigin::Unknown,
+                },
+            )
+        } else {
+            openai_chat_malformed_output(error.message(), raw)
+        }
+    })?;
+    let result = validate_selected_maap(&value, &value, raw, source, observe_shape);
+    result.map_err(|error| {
+        if error.action_type_diagnostic().is_some()
+            && mez_wire::strict_json::decode(selected.as_bytes()).is_err()
+        {
+            error.without_action_type_provenance()
+        } else {
+            error
+        }
+    })
+}
+
+/// The compatible production decoder passes the same decoded value twice.
+/// An independent conversion may only compare the same action position.
+fn validate_selected_maap(
+    selected: &serde_json::Value,
+    validation: &serde_json::Value,
+    raw: &str,
+    source: ActionTypeSource,
+    observe_shape: bool,
+) -> Result<MaapBatch, ProviderMalformedOutputError> {
+    parse_maap_action_batch_value(validation, None).map_err(|error| {
+        if observe_shape && let Some((index, validation_type)) = error.action_type_failure() {
+            let selected_type = ActionTypeShape::observe(
+                selected
+                    .get("actions")
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|actions| actions.get(index)),
+            );
+            let origin = match (selected_type, validation_type) {
+                (ActionTypeShape::Absent, ActionTypeShape::Absent) => {
+                    ActionTypeOrigin::AbsentInSelectedCandidate
+                }
+                (ActionTypeShape::String, ActionTypeShape::Absent) => {
+                    ActionTypeOrigin::LostBeforeValidation
+                }
+                _ => ActionTypeOrigin::Unknown,
+            };
+            return action_type_output_error(
+                error.message(),
+                ActionTypeDiagnostic {
+                    source,
+                    action_index: Some(index),
+                    selected_type,
+                    validation_type,
+                    shared_value: std::ptr::eq(selected, validation),
+                    origin,
+                },
+            );
+        }
+        openai_chat_malformed_output(error.message(), raw)
+    })
 }
 
 fn openai_chat_completions_reasoning_content(message: &serde_json::Value) -> Option<&str> {
@@ -994,6 +1094,7 @@ pub struct OpenAiChatCompletionsStreamDecoder {
     finish_reason: Option<String>,
     valid_json_events: usize,
     terminal: bool,
+    ambiguous_assembly: bool,
     final_usage: crate::chat_stream_usage::ChatStreamUsage,
 }
 
@@ -1144,15 +1245,19 @@ impl OpenAiChatCompletionsStreamDecoder {
                 )
             })?;
         let mut visible_progress = String::new();
+        // Keep tolerance for assembling legacy responses, but do not treat
+        // synthesized/defaulted selectors as exact input to the diagnostic.
+        self.ambiguous_assembly |= mez_wire::strict_json::decode(data.as_bytes()).is_err();
+        let mut seen_selected_choice = false;
         for choice in choices {
-            if choice
-                .get("index")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0)
-                != 0
-            {
+            let choice_index = choice.get("index").and_then(serde_json::Value::as_u64);
+            if choice_index.unwrap_or(0) != 0 {
                 continue;
             }
+            self.ambiguous_assembly |=
+                choice_index.is_none() || seen_selected_choice || self.terminal;
+            seen_selected_choice = true;
+            self.ambiguous_assembly |= non_string_fragment(choice, "finish_reason");
             if let Some(reason) = choice
                 .get("finish_reason")
                 .and_then(serde_json::Value::as_str)
@@ -1163,6 +1268,12 @@ impl OpenAiChatCompletionsStreamDecoder {
             let Some(delta) = choice.get("delta") else {
                 continue;
             };
+            self.ambiguous_assembly |= !delta.is_null() && !delta.is_object()
+                || non_string_fragment(delta, "content")
+                || non_string_fragment(delta, "reasoning_content")
+                || delta
+                    .get("tool_calls")
+                    .is_some_and(|calls| !calls.is_null() && !calls.is_array());
             if let Some(content) = delta.get("content").and_then(serde_json::Value::as_str) {
                 self.text_content.push_str(content);
                 visible_progress.push_str(content);
@@ -1177,16 +1288,20 @@ impl OpenAiChatCompletionsStreamDecoder {
                 .get("tool_calls")
                 .and_then(serde_json::Value::as_array)
             {
+                let mut seen_tools = std::collections::BTreeSet::new();
                 for tool_delta in tool_deltas {
-                    let index = tool_delta
-                        .get("index")
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or(0);
-                    let accumulator = self.tool_calls.entry(index).or_default();
+                    let index = tool_delta.get("index").and_then(serde_json::Value::as_u64);
+                    self.ambiguous_assembly |= index.is_none()
+                        || !seen_tools.insert(index.unwrap_or(0))
+                        || non_string_fragment(tool_delta, "id");
+                    let accumulator = self.tool_calls.entry(index.unwrap_or(0)).or_default();
                     if let Some(id) = tool_delta.get("id").and_then(serde_json::Value::as_str) {
                         accumulator.id.push_str(id);
                     }
                     if let Some(function) = tool_delta.get("function") {
+                        self.ambiguous_assembly |= !function.is_null() && !function.is_object()
+                            || non_string_fragment(function, "name")
+                            || non_string_fragment(function, "arguments");
                         if let Some(name) = function.get("name").and_then(serde_json::Value::as_str)
                         {
                             accumulator.function_name.push_str(name);
@@ -1259,8 +1374,14 @@ impl OpenAiChatCompletionsStreamDecoder {
                 "OpenAI-compatible Chat Completions stream finalization failed: {error}"
             ))
         })?;
-        parse_openai_chat_completions_response_body(&body, request)
+        parse_compatible_response(&body, request, !self.ambiguous_assembly)
     }
+}
+
+fn non_string_fragment(value: &serde_json::Value, key: &str) -> bool {
+    value
+        .get(key)
+        .is_some_and(|field| !field.is_null() && !field.is_string())
 }
 
 #[cfg(test)]
@@ -1317,6 +1438,228 @@ mod tests {
 
     use super::*;
     use crate::{AllowedActionSet, ContextSourceKind, ModelInteractionKind, ModelMessage};
+
+    #[test]
+    fn compatible_action_type_diagnostic_uses_only_the_selected_candidate() {
+        let malformed =
+            r#"{"rationale":"PRIVATE_VALUE","actions":[{"PRIVATE_KEY":"PRIVATE_VALUE"}]}"#;
+        let request = test_request();
+        let fence = format!("ignored prose\n```mezzanine-action-json\n{malformed}\n```");
+        let valid =
+            r#"{"rationale":"valid","actions":[{"type":"say","status":"final","text":"done"}]}"#;
+        for (message, expected_source) in [
+            (
+                serde_json::json!({"content": malformed}),
+                ActionTypeSource::ContentJson,
+            ),
+            (
+                serde_json::json!({"content": fence}),
+                ActionTypeSource::ContentFence,
+            ),
+            (
+                serde_json::json!({"content": "", "reasoning_content": malformed}),
+                ActionTypeSource::ReasoningJson,
+            ),
+            (
+                serde_json::json!({"content": valid, "tool_calls": [{"type":"function", "id":"fixture", "function":{
+                    "name": OPENAI_MAAP_FUNCTION_TOOL_NAME, "arguments": malformed
+                }}]}),
+                ActionTypeSource::NativeArguments,
+            ),
+        ] {
+            let body = serde_json::json!({"choices":[{"message": message, "finish_reason":"stop"},
+                {"message":{"content":valid}}]})
+            .to_string();
+            let Err(OpenAiChatCompletionsResponseError::MalformedOutput(error)) =
+                parse_openai_chat_completions_response_body(&body, &request)
+            else {
+                panic!("expected the selected candidate to fail validation");
+            };
+            let shape = error.action_type_diagnostic().unwrap();
+            assert_eq!(shape.source, expected_source);
+            assert_eq!(shape.action_index, Some(0));
+            assert_eq!(shape.selected_type, ActionTypeShape::Absent);
+            assert_eq!(shape.validation_type, ActionTypeShape::Absent);
+            assert_eq!(shape.origin, ActionTypeOrigin::AbsentInSelectedCandidate);
+            assert!(shape.shared_value);
+            assert!(error.raw_text().is_empty());
+            assert!(!error.provider_failure_json().contains("PRIVATE_"));
+            assert!(error.message().contains("actions[0].type is required"));
+        }
+        let error = parse_selected_maap("{", "PRIVATE_VALUE", ActionTypeSource::ContentJson, true)
+            .unwrap_err();
+        let shape = error.action_type_diagnostic().unwrap();
+        assert_eq!(shape.action_index, None);
+        assert_eq!(shape.selected_type, ActionTypeShape::Unavailable);
+        assert_eq!(shape.origin, ActionTypeOrigin::Unknown);
+        assert!(parse_selected_maap(valid, valid, ActionTypeSource::ContentJson, true).is_ok());
+
+        // Controlled omission at the same position; production's compatible
+        // decoder shares one value, so it cannot invent an independent stage.
+        let selected = decode_maap_batch_json(valid).unwrap();
+        let mut converted = selected.clone();
+        converted["actions"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("type");
+        let error = validate_selected_maap(
+            &selected,
+            &converted,
+            "PRIVATE_VALUE",
+            ActionTypeSource::ContentJson,
+            true,
+        )
+        .unwrap_err();
+        let shape = error.action_type_diagnostic().unwrap();
+        assert_eq!(shape.selected_type, ActionTypeShape::String);
+        assert_eq!(shape.validation_type, ActionTypeShape::Absent);
+        assert_eq!(shape.origin, ActionTypeOrigin::LostBeforeValidation);
+        assert!(!shape.shared_value);
+    }
+
+    #[test]
+    fn compatible_action_type_diagnostic_withholds_ambiguous_json_origin() {
+        let duplicate = r#"{"rationale":"fixture","actions":[{"type":"say"}],"actions":[{"PRIVATE_KEY":true}]}"#;
+        let unique = r#"{"rationale":"fixture","actions":[{"PRIVATE_KEY":true}]}"#;
+        let quoted_unique = serde_json::to_string(unique).unwrap();
+        let quoted_duplicate = serde_json::to_string(duplicate).unwrap();
+        let tool_name = OPENAI_MAAP_FUNCTION_TOOL_NAME;
+        for body in [
+            format!(r#"{{"choices":[{{"message":{{"content":{quoted_duplicate}}}}}]}}"#),
+            format!(
+                r#"{{"choices":[{{"message":{{"content":"ignored","content":{quoted_unique}}}}}]}}"#
+            ),
+            format!(
+                r#"{{"choices":[{{"message":{{"tool_calls":[{{"id":"fixture","type":"function","function":{{"name":"{tool_name}","arguments":{duplicate}}}}}]}}}}]}}"#
+            ),
+        ] {
+            let Err(OpenAiChatCompletionsResponseError::MalformedOutput(error)) =
+                parse_openai_chat_completions_response_body(&body, &test_request())
+            else {
+                panic!("expected permissive parsing to reach the same validation error");
+            };
+            let shape = error.action_type_diagnostic().unwrap();
+            assert_eq!(shape.action_index, Some(0));
+            assert_eq!(shape.selected_type, ActionTypeShape::Unavailable);
+            assert_eq!(shape.validation_type, ActionTypeShape::Absent);
+            assert_eq!(shape.origin, ActionTypeOrigin::Unknown);
+            assert!(!shape.shared_value);
+            assert_eq!(
+                error.message(),
+                "provider MAAP output is malformed: actions[0].type is required"
+            );
+            assert!(error.raw_text().is_empty());
+            assert!(!error.provider_failure_json().contains("PRIVATE_KEY"));
+        }
+    }
+
+    #[test]
+    fn compatible_action_type_diagnostic_requires_completed_stream() {
+        let mut decoder = OpenAiChatCompletionsStreamDecoder::default();
+        for (fragment, finish) in [
+            (r#"{"rationale":"PRIVATE_VALUE","actions":[{"#, None),
+            (r#""PRIVATE_KEY":true}]}"#, Some("stop")),
+        ] {
+            decoder
+                .push_event(&crate::SseEvent {
+                    name: None,
+                    data: serde_json::json!({
+                        "choices":[{"index":0,"delta":{"content":fragment},"finish_reason":finish}]
+                    })
+                    .to_string(),
+                })
+                .unwrap();
+        }
+        let Err(OpenAiChatCompletionsResponseError::MalformedOutput(error)) =
+            decoder.finish(&test_request())
+        else {
+            panic!("expected a completed malformed candidate");
+        };
+        assert_eq!(
+            error.action_type_diagnostic().unwrap().origin,
+            ActionTypeOrigin::AbsentInSelectedCandidate
+        );
+        assert!(error.raw_text().is_empty());
+        assert!(!error.provider_failure_json().contains("PRIVATE_"));
+    }
+
+    #[test]
+    fn compatible_action_type_diagnostic_tracks_indexed_native_fragments() {
+        use serde_json::json;
+
+        for fault in [
+            "none",
+            "choice_index",
+            "tool_index",
+            "fragment",
+            "length_then_stop",
+            "incomplete",
+        ] {
+            let mut decoder = OpenAiChatCompletionsStreamDecoder::default();
+            let mut first = json!({"index":0,"delta":{"tool_calls":[{"index":0,
+                "id":"fixture","function":{"name":OPENAI_MAAP_FUNCTION_TOOL_NAME,
+                "arguments":"{\"rationale\":\"fixture\",\"actions\":[{"}}]}});
+            let mut second = json!({"index":0,"delta":{"tool_calls":[{"index":0,
+                "function":{"arguments":"\"PRIVATE_KEY\":true}]}"}}]}});
+            match fault {
+                "choice_index" => first.as_object_mut().unwrap().remove("index"),
+                "tool_index" => first["delta"]["tool_calls"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("index"),
+                _ => None,
+            };
+            if fault == "fragment" {
+                second["delta"]["content"] = json!(42);
+            }
+            let mut frames = vec![first, second];
+            if fault == "length_then_stop" {
+                frames.push(json!({"index":0,"finish_reason":"length"}));
+            }
+            if fault != "incomplete" {
+                frames.push(json!({"index":0,"finish_reason":"tool_calls"}));
+            }
+            for choice in frames {
+                decoder
+                    .push_event(&crate::SseEvent {
+                        name: None,
+                        data: json!({"choices":[choice]}).to_string(),
+                    })
+                    .unwrap();
+            }
+            let error = decoder.finish(&test_request()).unwrap_err();
+            if fault == "incomplete" {
+                assert!(matches!(
+                    error,
+                    OpenAiChatCompletionsResponseError::Provider(_)
+                ));
+                assert!(error.to_string().contains("before a terminal event"));
+                continue;
+            }
+            let OpenAiChatCompletionsResponseError::MalformedOutput(error) = error else {
+                panic!("expected malformed native arguments ({fault})");
+            };
+            let shape = error.action_type_diagnostic().unwrap();
+            assert_eq!(shape.source, ActionTypeSource::NativeArguments);
+            assert_eq!(shape.validation_type, ActionTypeShape::Absent);
+            assert_eq!(
+                shape.origin,
+                if fault == "none" {
+                    ActionTypeOrigin::AbsentInSelectedCandidate
+                } else {
+                    ActionTypeOrigin::Unknown
+                },
+                "{fault}"
+            );
+            assert_eq!(
+                error.message(),
+                "provider MAAP output is malformed: actions[0].type is required",
+                "{fault}"
+            );
+            assert!(error.raw_text().is_empty());
+            assert!(!error.provider_failure_json().contains("PRIVATE_KEY"));
+        }
+    }
 
     /// Verifies compatible Chat Completions retains relocated recipient guidance.
     /// The shared schema must preserve descriptions inside function parameters.

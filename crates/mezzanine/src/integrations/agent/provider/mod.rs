@@ -598,6 +598,8 @@ pub struct ProviderWireRequestObservation {
     pub final_wire_diagnostics: Option<OpenAiFinalWireDiagnostics>,
     /// Content-free metadata retained from the completed provider reply.
     pub response_diagnostics: Option<OpenAiResponseDiagnostics>,
+    /// Content-free MAAP discriminator evidence from this exact failed attempt.
+    pub action_type_diagnostic: Option<mez_agent::provider_diagnostics::ActionTypeDiagnostic>,
     /// OpenAI Responses cache diagnostics, when applicable.
     pub openai_diagnostics: Option<mez_agent::OpenAiPromptCacheDiagnostics>,
     /// Whether OpenAI diagnostic construction failed independently of send.
@@ -1019,7 +1021,7 @@ impl<'a> ProviderWireObservationContext<'a> {
             .as_ref()
             .err()
             .map(|error| provider_wire_failure_kind(error).to_string());
-        let observation = self.build_wire_observation(
+        let mut observation = self.build_wire_observation(
             request,
             attempt_index,
             retry_reason,
@@ -1028,6 +1030,10 @@ impl<'a> ProviderWireObservationContext<'a> {
             result.is_ok(),
             failure_kind,
         );
+        observation.action_type_diagnostic = result
+            .as_ref()
+            .err()
+            .and_then(MezError::action_type_diagnostic);
         self.retain_wire_observation(&observation);
         let id = observation.request_id.clone();
         let requires_checkpoint = self.observer.pending.is_some();
@@ -1119,6 +1125,7 @@ impl<'a> ProviderWireObservationContext<'a> {
                 }),
             final_wire_diagnostics: final_wire.final_wire_diagnostics,
             response_diagnostics: final_wire.response_diagnostics,
+            action_type_diagnostic: None,
             openai_diagnostics: self.openai_diagnostics.clone(),
             diagnostics_failed: self.diagnostics_failed,
             usage,

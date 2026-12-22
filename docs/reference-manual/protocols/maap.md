@@ -486,6 +486,20 @@ path, not an alternative authority boundary. Provider transcript projection
 must retain enough action/result evidence for continuation while omitting
 secrets, hidden policy, wrapper traffic, and audit-only data.
 
+For compatible Chat Completions, the provider wire-request trace can include
+`maap_action_type` on a failed attempt. It describes the selected carrier,
+the failing action index when known, and whether `type` was absent, a string,
+the wrong kind, or unobservable. A shared decoded value is one observation,
+not two independent checks. `absent_in_selected_candidate` means the selected
+action object lacked `type`; `lost_before_validation` requires evidence from
+both sides of a conversion at the same action position. Otherwise origin is
+`unknown`: for example, duplicate JSON fields or ambiguous stream fragments
+can leave a validation-side observation without proving what the selected
+source contained. `maap_action_type=none` means no shape record was emitted,
+not that a missing type was observed. Truncated output does not establish
+origin. The shape record excludes rejected text, arbitrary keys and values,
+and is not repair input.
+
 ## Related pages
 
 - [Agent actions](../agent-actions.md) for the concise user-facing overview

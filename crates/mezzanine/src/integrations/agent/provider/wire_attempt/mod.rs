@@ -121,6 +121,7 @@ pub(super) fn same_subject(
     let mut identity = observation.clone();
     identity.final_wire_diagnostics = planned.final_wire_diagnostics.clone();
     identity.response_diagnostics = planned.response_diagnostics.clone();
+    identity.action_type_diagnostic = planned.action_type_diagnostic;
     identity.usage = planned.usage;
     identity.usage_presence = planned.usage_presence;
     identity.succeeded = planned.succeeded;

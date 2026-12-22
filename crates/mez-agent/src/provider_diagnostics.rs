@@ -160,6 +160,37 @@ pub struct ProviderMalformedOutputError {
     message: String,
     raw_text: String,
     provider_failure_json: String,
+    action_type_diagnostic: Option<ActionTypeDiagnostic>,
+}
+
+/// Structural evidence from one selected compatible Chat Completions candidate.
+/// Contains no provider keys, values, excerpts, or execution authority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct ActionTypeDiagnostic {
+    pub(crate) source: ActionTypeSource,
+    pub(crate) action_index: Option<usize>,
+    pub(crate) selected_type: crate::maap::ActionTypeShape,
+    pub(crate) validation_type: crate::maap::ActionTypeShape,
+    pub(crate) shared_value: bool,
+    pub(crate) origin: ActionTypeOrigin,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ActionTypeSource {
+    NativeArguments,
+    ContentJson,
+    ContentFence,
+    ReasoningJson,
+    ReasoningFence,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ActionTypeOrigin {
+    AbsentInSelectedCandidate,
+    LostBeforeValidation,
+    Unknown,
 }
 
 impl ProviderMalformedOutputError {
@@ -182,6 +213,56 @@ impl ProviderMalformedOutputError {
     pub fn provider_failure_json(&self) -> &str {
         &self.provider_failure_json
     }
+
+    /// Returns content-free discriminator evidence, not repair input.
+    pub fn action_type_diagnostic(&self) -> Option<ActionTypeDiagnostic> {
+        self.action_type_diagnostic
+    }
+
+    /// Withhold source attribution without changing the validation diagnosis.
+    pub(crate) fn without_action_type_provenance(mut self) -> Self {
+        if let Some(mut diagnostic) = self.action_type_diagnostic {
+            diagnostic.selected_type = crate::maap::ActionTypeShape::Unavailable;
+            diagnostic.shared_value = false;
+            diagnostic.origin = ActionTypeOrigin::Unknown;
+            let message = self
+                .message
+                .strip_prefix(MALFORMED_MAAP_PREFIX)
+                .unwrap_or(&self.message);
+            self.provider_failure_json = action_type_failure_json(self.kind, message, diagnostic);
+            self.action_type_diagnostic = Some(diagnostic);
+        }
+        self
+    }
+}
+
+const MALFORMED_MAAP_PREFIX: &str = "provider MAAP output is malformed: ";
+
+pub(crate) fn action_type_output_error(
+    message: &str,
+    diagnostic: ActionTypeDiagnostic,
+) -> ProviderMalformedOutputError {
+    let kind = ProviderErrorKind::InvalidArgs;
+    ProviderMalformedOutputError {
+        kind,
+        message: format!("{MALFORMED_MAAP_PREFIX}{message}"),
+        raw_text: String::new(),
+        provider_failure_json: action_type_failure_json(kind, message, diagnostic),
+        action_type_diagnostic: Some(diagnostic),
+    }
+}
+
+fn action_type_failure_json(
+    kind: ProviderErrorKind,
+    message: &str,
+    diagnostic: ActionTypeDiagnostic,
+) -> String {
+    serde_json::json!({
+        "type": "malformed_model_output",
+        "error": {"kind": kind.as_str(), "message": message},
+        "action_type_diagnostic": diagnostic,
+    })
+    .to_string()
 }
 
 impl std::fmt::Display for ProviderMalformedOutputError {
@@ -212,6 +293,7 @@ pub fn provider_malformed_output_error(
             error_message,
             raw_text,
         ),
+        action_type_diagnostic: None,
     }
 }
 

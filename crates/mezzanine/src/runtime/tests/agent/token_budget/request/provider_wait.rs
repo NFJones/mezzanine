@@ -731,6 +731,7 @@ async fn held_subject(
                 action_result_bytes: 0,
                 final_wire_diagnostics: None,
                 response_diagnostics: None,
+                action_type_diagnostic: None,
                 openai_diagnostics: None,
                 diagnostics_failed: false,
                 usage: None,
