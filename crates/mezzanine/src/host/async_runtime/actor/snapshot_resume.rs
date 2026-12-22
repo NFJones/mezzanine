@@ -95,7 +95,7 @@ impl AsyncRuntimeSessionActor {
             .ok_or_else(|| crate::MezError::invalid_state("test restore work missing"))?
             .map_err(crate::MezError::invalid_state)?;
         let outcome =
-            super::construction::execute_snapshot_control_async_work(&snapshots, &work).await;
+            super::construction::execute_snapshot_control_async_work(Some(&snapshots), &work).await;
         let (reply, response) = tokio::sync::oneshot::channel();
         let request = AsyncRuntimeRequest::CompleteSnapshotControlInput {
             message_restore_drained: false,
@@ -103,7 +103,9 @@ impl AsyncRuntimeSessionActor {
             output_prefix: Vec::new(),
             remaining_input: Vec::new(),
             max_content_length: 1024 * 1024,
-            snapshots,
+            snapshots: Some(snapshots),
+            retain_connection_cleanup: false,
+            caller_lifetime: None,
             connection,
             work,
             outcome: Box::new(outcome),

@@ -48,6 +48,7 @@ mod parsers;
 /// The nested module keeps its implementation details isolated while this
 /// declaration makes the boundary available to the crate.
 mod paths;
+pub(crate) use paths::write_search_config_file;
 /// Exposes provider-model configuration helpers.
 ///
 /// Provider-facing ids remain opaque while this module owns deterministic
@@ -80,8 +81,7 @@ pub(crate) fn parse_maap_repair_attempt_limit(value: &serde_json::Value) -> Resu
         .map_err(|error| MezError::config(error.message().to_string()))
 }
 
-#[cfg(test)]
-pub use migration::migrate_config_text;
+pub(crate) use migration::migrate_config_text;
 pub use migration::{CURRENT_CONFIG_SCHEMA_VERSION, migrate_config_file};
 pub use paths::ConfigPaths;
 pub(crate) use paths::format_diagnostics;
@@ -99,20 +99,23 @@ pub use types::{
     ConfigMutationOperation, ConfigMutationPlan, ConfigMutationValue, ConfigScope,
     ConfigValidation, ConfigValue, EffectiveConfig,
 };
+pub(crate) use validation::persist_config_text_from_preimage;
 pub use validation::{
-    compose_effective_config, persist_config_mutation, persist_config_text, plan_config_mutation,
-    plan_config_mutations, validate_config_file, validate_config_text,
+    compose_effective_config, persist_config_mutation, plan_config_mutation, plan_config_mutations,
+    validate_config_file, validate_config_text,
 };
 #[cfg(test)]
-pub use validation::{persist_config_mutation_async, validate_config_file_async};
+pub use validation::{
+    persist_config_mutation_async, persist_config_text, validate_config_file_async,
+};
 
 pub(crate) use extract::contains_secret_material;
 use extract::extract_config_values;
 use migration::parse_config_schema_version;
 pub(crate) use parsers::parse_config_json_value;
-use paths::write_private_config_file;
 #[cfg(test)]
 use paths::write_private_config_file_async;
+pub(crate) use paths::{ensure_private_dir, publish_private_config_file};
 pub(crate) use provider_models::{
     ProviderModelSyncAddition, ProviderModelSyncBlocker, ProviderModelSyncConflict,
     ProviderModelSyncUpdate, plan_provider_model_sync, plan_provider_model_sync_for_target,

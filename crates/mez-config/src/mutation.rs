@@ -88,6 +88,11 @@ pub fn parse_mutation_path(path: &str) -> Result<Vec<String>> {
 /// the owning module so callers receive typed results instead of relying
 /// on duplicated control-flow logic.
 pub fn reject_unsupported_mutation_path(segments: &[String]) -> Result<()> {
+    if segments.first().is_some_and(|section| section == "search") {
+        return Err(MezError::config(
+            "search settings can only be changed through the primary user search configuration",
+        ));
+    }
     let allow_skill_discovery_override = segments.len() == 4
         && segments[0] == "skills"
         && segments[1] == "overrides"

@@ -202,6 +202,7 @@ async fn routed_initialization_lost_actor_reply_retains_cleanup() {
         max_content_length: 4096,
         connection: crate::control::ControlConnectionState::new(true, true),
         retain_connection_cleanup: true,
+        caller_lifetime: None,
         reply,
     }).await;
     let client_id = actor

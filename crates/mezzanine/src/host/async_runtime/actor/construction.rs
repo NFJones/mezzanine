@@ -114,7 +114,7 @@ pub(super) const fn next_actor_request_lane(
 /// the owning module so callers receive typed results instead of relying
 /// on duplicated control-flow logic.
 pub(super) async fn execute_snapshot_control_async_work(
-    snapshots: &crate::storage::snapshot::SnapshotRepository,
+    snapshots: Option<&crate::storage::snapshot::SnapshotRepository>,
     work: &RuntimeSnapshotControlAsyncWork,
 ) -> RuntimeSnapshotControlAsyncOutcome {
     match &work.kind {
@@ -161,13 +161,14 @@ pub(super) async fn execute_snapshot_control_async_work(
                 crate::control::dispatch_snapshot_request_with_context_async(
                     &work.request,
                     session,
-                    snapshots,
+                    snapshots.expect("snapshot dispatch requires repository ingress"),
                     context.as_creation_context(),
                 )
                 .await,
             )
         }
         RuntimeSnapshotControlAsyncWorkKind::Resume { shell, .. } => {
+            let snapshots = snapshots.expect("snapshot resume requires repository ingress");
             let snapshot_id: std::result::Result<String, MezError> = work
                 .request
                 .params

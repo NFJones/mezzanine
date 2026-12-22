@@ -4,7 +4,7 @@
 //! contract and every version step. This module keeps only the trusted file
 //! read, the private write and the product error type around it.
 
-use super::{ConfigFormat, MezError, Path, Result, fs, write_private_config_file};
+use super::{ConfigFormat, MezError, Path, Result, fs, publish_private_config_file};
 
 pub use mez_config::migration::{CURRENT_CONFIG_SCHEMA_VERSION, ConfigMigrationPlan};
 
@@ -42,7 +42,7 @@ pub fn migrate_config_file(path: &Path) -> Result<ConfigMigrationPlan> {
     let text = fs::read_to_string(path)?;
     let plan = migrate_config_text(format, &text)?;
     if plan.changed {
-        write_private_config_file(path, &plan.text)?;
+        publish_private_config_file(path, Some(Some(&text)), Some(&plan.text))?;
     }
     Ok(plan)
 }

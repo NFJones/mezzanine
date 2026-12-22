@@ -258,6 +258,21 @@ async fn config_reload_does_not_adopt_after_caller_detach() {
                 .unwrap()
         });
         started.notified().await;
+        let duplicate = handle
+            .handle_control_input_for_connection(
+                encode_control_body(r#"{"jsonrpc":"2.0","id":"duplicate","method":"config/reload","params":{"idempotency_key":"detached-reload"}}"#),
+                4096,
+                ControlConnectionState::trusted_existing_client(caller.clone()),
+            )
+            .await
+            .unwrap();
+        let (body, _) = decode_control_frame(&duplicate.output, 4096).unwrap();
+        let duplicate: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(duplicate["id"], "duplicate");
+        assert_eq!(
+            duplicate["error"]["message"],
+            "idempotent request is still in progress"
+        );
         let detach = handle
             .handle_control_input_for_connection(
                 encode_control_body(&serde_json::json!({
@@ -563,6 +578,331 @@ async fn required_audit_reload_reports_joined_sync_failure_on_shutdown() {
 #[tokio::test(flavor = "current_thread")]
 async fn required_audit_reload_rechecks_original_caller_after_join() {
     assert_audit_reload_waits_for_join(AuditReloadOutcome::CallerDetached).await;
+}
+
+/// Exercise the deferred audit writer, not the synchronous service substitute.
+#[tokio::test(flavor = "current_thread")]
+async fn search_reload_caches_refusal_when_required_audit_write_fails() {
+    assert_search_reload_caches_physical_failure(true).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn plain_search_reload_caches_refusal_when_required_audit_write_fails() {
+    assert_search_reload_caches_physical_failure(false).await;
+}
+
+async fn assert_search_reload_caches_physical_failure(snapshots: bool) {
+    use crate::control::{decode_control_frame, encode_control_body};
+
+    let root = std::env::temp_dir().join(format!(
+        "mez-search-audit-{}",
+        String::from(mez_agent::ContextBlockOccurrenceId::allocate())
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let config = root.join("config.toml");
+    let old_audit = root.join("old.jsonl");
+    let blocked = root.join("blocked.jsonl");
+    std::fs::create_dir(&blocked).unwrap();
+    let audit_config = |path: &std::path::Path| {
+        format!(
+            "[audit]\nrequired=true\nenabled=true\npath={}\n",
+            serde_json::to_string(path).unwrap()
+        )
+    };
+    let mut service = test_service_with_event_log();
+    service
+        .replace_config_layers(vec![ConfigLayer {
+            name: "primary".into(),
+            path: Some(config.clone()),
+            format: ConfigFormat::Toml,
+            scope: ConfigScope::Primary,
+            trusted: true,
+            text: format!(
+                "{}[search]\ndefault_profile='work'\n[search.profiles.work]\nbackend='duckduckgo'\n",
+                audit_config(&old_audit)
+            ),
+        }])
+        .unwrap();
+    let primary = service
+        .attach_primary("search-audit", true, Size::new(80, 24).unwrap(), 120)
+        .unwrap();
+    let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
+        .build()
+        .unwrap();
+    std::fs::write(&config, audit_config(&blocked)).unwrap();
+    let stop_writer = std::cell::Cell::new(false);
+    let (writer_done, writer_report) = tokio::sync::oneshot::channel();
+    let client = async {
+        let rpc = || async {
+            let input = encode_control_body(
+                r#"{"jsonrpc":"2.0","id":"search","method":"config/reload","params":{"idempotency_key":"search-audit"}}"#,
+            );
+            let connection = ControlConnectionState::trusted_existing_client(primary.clone());
+            if snapshots {
+                handle
+                    .handle_control_input_for_connection_with_snapshots(
+                        input,
+                        4096,
+                        connection,
+                        crate::storage::snapshot::SnapshotRepository::new(root.join("snapshots")),
+                    )
+                    .await
+            } else {
+                handle
+                    .handle_control_input_for_connection(input, 4096, connection)
+                    .await
+            }
+        };
+        let first = rpc().await.unwrap();
+        // A replay must use the original outcome rather than reread this file.
+        std::fs::remove_file(&config).unwrap();
+        let replay = rpc().await.unwrap();
+        stop_writer.set(true);
+        let report = writer_report.await.unwrap();
+        handle.shutdown().await.unwrap();
+        (first.output, replay.output, report)
+    };
+    let writer = async {
+        let report = crate::host::async_runtime::run_async_persistence_side_effect_service(
+            &handle,
+            AsyncRuntimeSideEffectServiceConfig {
+                max_polls: u64::MAX,
+                drain_limit: 16,
+                idle_interval: Duration::from_millis(1),
+            },
+            |_, _| stop_writer.get(),
+        )
+        .await;
+        writer_done.send(report).unwrap();
+    };
+    let ((first, replay, report), exit, ()) =
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(Box::pin(client), Box::pin(actor.run()), Box::pin(writer))
+        })
+        .await
+        .unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+    assert!(report.unwrap().failed > 0, "audit write did not fail");
+    let (body, _) = decode_control_frame(&first, 4096).unwrap();
+    let result: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let ddg_enabled = exit.service.legacy_search_available_for_tests();
+    assert!(
+        result["error"].is_object() && !ddg_enabled,
+        "failed audit must refuse the reload and preserve the named selection: ddg_enabled={ddg_enabled}, reply={result}"
+    );
+    assert_eq!(first, replay);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn search_reload_waits_for_both_original_audit_worker_joins() {
+    use crate::control::{decode_control_frame, encode_control_body};
+    use crate::security::audit::AuditAppendStatus;
+
+    for (snapshots, cancel_pipelined, refusal) in [
+        (false, false, None),
+        (true, false, None),
+        (false, true, None),
+        (false, false, Some("malformed")),
+        (true, false, Some("malformed")),
+        (false, false, Some("disabled")),
+        (true, false, Some("disabled")),
+    ] {
+        let root = std::env::temp_dir().join(format!(
+            "mez-search-audit-join-{}",
+            String::from(mez_agent::ContextBlockOccurrenceId::allocate())
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let config = root.join("config.toml");
+        let audit = root.join("audit.jsonl");
+        let candidate = format!(
+            "[audit]\nrequired=true\nenabled=true\npath={}\n",
+            serde_json::to_string(&audit).unwrap()
+        );
+        let mut service = test_service_with_event_log();
+        service
+            .replace_config_layers(vec![ConfigLayer {
+                name: "primary".into(),
+                path: Some(config.clone()),
+                format: ConfigFormat::Toml,
+                scope: ConfigScope::Primary,
+                trusted: true,
+                text: format!(
+                    "{candidate}[agents]\nmax_concurrent_agents=1\n[permissions]\napproval_policy='ask'\n[search]\ndefault_profile='work'\n[search.profiles.work]\nbackend='duckduckgo'\n"
+                ),
+            }])
+            .unwrap();
+        assert!(!service.legacy_search_available_for_tests());
+        let primary = service
+            .attach_primary("search-audit-join", true, Size::new(80, 24).unwrap(), 120)
+            .unwrap();
+        let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
+            .build()
+            .unwrap();
+        let on_disk = match refusal {
+            Some("malformed") => format!("{candidate}[search\n"),
+            Some("disabled") => candidate.replace("enabled=true", "enabled=false"),
+            _ => format!(
+                "{candidate}[agents]\nmax_concurrent_agents=2\n[permissions]\napproval_policy='full-access'\n"
+            ),
+        };
+        std::fs::write(&config, on_disk).unwrap();
+        let required_records = if refusal.is_some() { 2 } else { 3 };
+
+        let client = async {
+            let handle = &handle;
+            let primary = &primary;
+            let root = &root;
+            let rpc = |pipelined| async move {
+                let mut input = Vec::new();
+                if pipelined {
+                    // An ordinary first frame creates a new frame-local reply
+                    // channel for the reload without detaching its client.
+                    input.extend(encode_control_body(
+                        r#"{"jsonrpc":"2.0","id":"read","method":"config/get","params":{"path":"audit.enabled"}}"#,
+                    ));
+                }
+                input.extend(encode_control_body(
+                    r#"{"jsonrpc":"2.0","id":"join","method":"config/reload","params":{"idempotency_key":"search-audit-join"}}"#,
+                ));
+                let connection = ControlConnectionState::trusted_existing_client(primary.clone());
+                if snapshots {
+                    handle
+                        .handle_control_input_for_connection_with_snapshots(
+                            input,
+                            4096,
+                            connection,
+                            crate::storage::snapshot::SnapshotRepository::new(
+                                root.join("snapshots"),
+                            ),
+                        )
+                        .await
+                } else {
+                    handle
+                        .handle_control_input_for_connection(input, 4096, connection)
+                        .await
+                }
+            };
+            let mut reload = Some(Box::pin(rpc(cancel_pipelined)));
+            // Start and terminal refusal, or start, permission proposal and
+            // prepared reload. Physical acceptance alone must not settle them.
+            for records in 1..=required_records {
+                let next_append = async {
+                    loop {
+                        let observation = handle.observe_ordered_audit_batch();
+                        let (attempts, _) = handle
+                            .drain_ordered_persistence_attempts_observed(
+                                16,
+                                false,
+                                false,
+                                observation.witness(),
+                            )
+                            .await
+                            .unwrap();
+                        if let [(RuntimeSideEffect::PersistTrackedAuditLog { work }, None)] =
+                            attempts.as_slice()
+                        {
+                            return work.clone();
+                        }
+                        assert!(attempts.is_empty(), "unexpected audit offer: {attempts:?}");
+                        tokio::task::yield_now().await;
+                    }
+                };
+                let work = tokio::select! {
+                    biased;
+                    result = reload.as_mut().unwrap() => panic!("reload replied before audit offer {records}: {result:?}"),
+                    work = next_append => work,
+                };
+                let receipt = work.receipt().unwrap();
+                work.run_before_join_for_tests().await;
+                assert!(matches!(receipt.status(), AuditAppendStatus::Accepted));
+                assert!(!receipt.worker_joined());
+                assert_eq!(
+                    std::fs::read_to_string(&audit).unwrap().lines().count(),
+                    records
+                );
+                tokio::select! {
+                    biased;
+                    result = reload.as_mut().unwrap() => panic!("reload replied before audit join {records}: {result:?}"),
+                    result = handle.lifecycle_state() => assert_eq!(result.unwrap(), RuntimeLifecycleState::Running),
+                }
+                let read = handle.handle_control_input_for_connection(
+                    encode_control_body(r#"{"jsonrpc":"2.0","id":"policy","method":"config/get","params":{"path":"permissions.approval_policy"}}"#),
+                    4096,
+                    ControlConnectionState::trusted_existing_client(primary.clone()),
+                ).await.unwrap();
+                let (body, _) = decode_control_frame(&read.output, 4096).unwrap();
+                let policy: serde_json::Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(policy["result"]["value"], "ask", "{body}");
+                if records == 1 {
+                    let duplicate = rpc(false).await.unwrap();
+                    let (body, _) = decode_control_frame(&duplicate.output, 4096).unwrap();
+                    let pending: serde_json::Value = serde_json::from_str(&body).unwrap();
+                    assert_eq!(
+                        pending["error"]["message"],
+                        "idempotent request is still in progress"
+                    );
+                }
+                if cancel_pipelined && records == 3 {
+                    drop(reload.take());
+                }
+                work.execute_owned().await.unwrap();
+                assert!(receipt.worker_joined());
+            }
+            std::fs::remove_file(&config).unwrap();
+            let first = match reload {
+                Some(reload) => reload.await.unwrap().output,
+                None => {
+                    // Let the actor process the completed join before replay.
+                    handle.lifecycle_state().await.unwrap();
+                    rpc(false).await.unwrap().output
+                }
+            };
+            let (body, _) = decode_control_frame(&first, 4096).unwrap();
+            let result: serde_json::Value = serde_json::from_str(&body).unwrap();
+            if cancel_pipelined {
+                assert_eq!(
+                    result["error"]["message"], "audit restoration caller or runtime has closed",
+                    "{body}"
+                );
+            } else if refusal == Some("disabled") {
+                assert_eq!(
+                    result["error"]["message"], "audit logging is required but disabled",
+                    "{body}"
+                );
+            } else if refusal.is_some() {
+                assert!(result["error"].is_object(), "{body}");
+            } else {
+                assert_eq!(result["result"]["applied"], true, "{body}");
+            }
+            assert_eq!(rpc(false).await.unwrap().output, first);
+            assert_eq!(
+                std::fs::read_to_string(&audit).unwrap().lines().count(),
+                required_records
+            );
+            handle.shutdown().await.unwrap();
+        };
+        let (_, exit) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(Box::pin(client), Box::pin(actor.run()))
+        })
+        .await
+        .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(
+            exit.service.legacy_search_available_for_tests(),
+            !cancel_pipelined && refusal.is_none()
+        );
+        assert_eq!(
+            exit.service
+                .agent_scheduler()
+                .snapshot()
+                .max_concurrent_agents,
+            if cancel_pipelined || refusal.is_some() {
+                1
+            } else {
+                2
+            },
+        );
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

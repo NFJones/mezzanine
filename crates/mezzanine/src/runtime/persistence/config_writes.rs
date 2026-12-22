@@ -31,7 +31,7 @@ impl Eq for ConfigWriteReceipt {}
 
 struct Inner {
     path: PathBuf,
-    previous: String,
+    previous: Option<String>,
     proposed: String,
     config_generation: u64,
     state: Mutex<State>,
@@ -47,7 +47,12 @@ impl std::fmt::Debug for Inner {
 }
 
 impl ConfigWriteReceipt {
-    fn new(path: PathBuf, previous: String, proposed: String, config_generation: u64) -> Self {
+    fn new(
+        path: PathBuf,
+        previous: Option<String>,
+        proposed: String,
+        config_generation: u64,
+    ) -> Self {
         Self(Arc::new(Inner {
             path,
             previous,
@@ -77,6 +82,15 @@ impl ConfigWriteReceipt {
         self.0.proposed.as_bytes()
     }
 
+    /// Publishes the claimed revision only over its original predecessor.
+    pub(crate) fn publish(&self) -> crate::error::Result<()> {
+        crate::config::publish_private_config_file(
+            self.path(),
+            Some(self.0.previous.as_deref()),
+            Some(&self.0.proposed),
+        )
+    }
+
     /// Called only after the actual ordered writer returns; event delivery is
     /// not the durability witness. Does not change live config or retry writes.
     pub(crate) fn settle(&self, result: &crate::error::Result<()>) {
@@ -99,7 +113,7 @@ impl ConfigWriteReceipt {
                 State::Durable => "durable".into(),
                 State::Failed(error) => format!(
                     "failed (live applied; disk unconfirmed; prior {} bytes retained): {}",
-                    self.0.previous.len(),
+                    self.0.previous.as_ref().map_or(0, String::len),
                     error.replace(['\n', '\r', '|'], " ")
                 ),
             },
@@ -109,12 +123,36 @@ impl ConfigWriteReceipt {
 }
 
 impl RuntimePersistenceComponent {
+    /// Recognizes a fresh command replacing a known failed live proposal.
+    /// Never assume absence in the worker after a preimage mismatch.
+    pub(crate) fn failed_config_destination_is_absent(
+        &self,
+        path: &std::path::Path,
+        live_text: &str,
+        config_generation: u64,
+    ) -> bool {
+        self.latest_primary_config_write
+            .as_ref()
+            .is_some_and(|receipt| {
+                receipt.path() == path
+                    && receipt.0.proposed == live_text
+                    && receipt.0.config_generation == config_generation
+                    && receipt
+                        .0
+                        .state
+                        .lock()
+                        .is_ok_and(|state| matches!(*state, State::Failed(_)))
+                    && std::fs::symlink_metadata(path)
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            })
+    }
+
     /// Replaces only the status owner; earlier queued writes retain their own
     /// receipt and execute in the existing serial lane, never out of order.
     pub(crate) fn queue_tracked_config(
         &mut self,
         path: PathBuf,
-        previous: String,
+        previous: Option<String>,
         proposed: String,
         config_generation: u64,
     ) {
@@ -131,7 +169,7 @@ impl RuntimePersistenceComponent {
         proposed: String,
         config_generation: u64,
     ) {
-        let receipt = ConfigWriteReceipt::new(path, previous, proposed, config_generation);
+        let receipt = ConfigWriteReceipt::new(path, Some(previous), proposed, config_generation);
         if receipt.claim() {
             receipt.settle(&Ok(()));
         }

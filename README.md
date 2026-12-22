@@ -162,6 +162,10 @@ and credential handling, and the
 [provider configuration reference](docs/configuration/reference.md#providersname)
 for adapter options and an LM Studio example.
 
+Web search defaults to credential-free DuckDuckGo, independently of inference.
+The primary user can manage [search profiles](docs/configuration/reference.md#search)
+locally. Declaring or selecting a paid profile does not activate paid execution.
+
 ## Quick start
 
 Clone the repository, then install the product package from its root:

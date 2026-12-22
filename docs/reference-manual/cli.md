@@ -1441,7 +1441,7 @@ to the processes that existed when the snapshot was taken.
 
 | Command | Subcommands and scope |
 | --- | --- |
-| `mez config` | `init`, `path`, `default`, `validate`, `get`, `layers`, `set`, `unset`, and typed `model list\|add\|update\|remove\|sync`. Mutations write the user configuration by default; `--scope project` targets an eligible trusted project overlay and `--file PATH` selects an eligible file in that scope. |
+| `mez config` | `init`, `path`, `default`, `validate`, `get`, `layers`, `set`, `unset`, typed `model list\|add\|update\|remove\|sync`, and typed `search list\|show\|add\|update\|remove\|use`. Where supported, `--scope project` targets an eligible trusted project overlay and `--file PATH` selects an eligible file in that scope. |
 | `mez auth` | `status`, `login`, and `logout` for provider credentials and metadata. |
 | `mez mcp` | `list`, `inspect`, `login`, `logout`, `status`, `add`, `remove`, `enable`, `disable`, `set`, `unset`, `tools`, and `approval` manage configured MCP servers, stored MCP credentials, tool filters, and server approval settings. |
 | `mez sandbox` | Inspect sandbox status, plan or enable the platform backend, disable confinement, manage presets and profiles, inspect managed-home caches, and manage project trust. If the required backend is unavailable, enablement fails without changing settings. `mez sandbox trust` supports `list`, `inspect PATH`, `add PATH`, `reject PATH`, and `revoke PATH`. |
@@ -1459,9 +1459,13 @@ runtime initialization and never migrate, publish config, or clean up sockets.
 Implicit selection requires HOME and rejects multiple primary files; explicit
 validation consults only the supplied file. Validation reports the original
 document against the current schema with exit zero even for `valid: false`;
-selection and file I/O errors exit one. All other management and runtime
-commands retain strict primary security/CPU validation. See
+selection and file I/O errors exit one. See
 [configuration recovery](../configuration/overview.md#recover-from-startup-configuration-errors).
+
+`mez config search` manages profiles in the active primary configuration only;
+it does not accept `--file` or `--scope`. These commands validate the primary
+document in memory without starting the runtime, probing a backend, or reading
+credential values. See [search profiles](../configuration/reference.md#search).
 
 `mez config model` manages one configured provider's reusable model records by
 model ID. `add` accepts `--display-name`, comma-separated `--aliases`, token

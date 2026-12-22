@@ -12,6 +12,204 @@ use crate::validators::{
 };
 
 #[test]
+fn yaml_blank_document_is_distinct_from_authored_null() {
+    use crate::validation_values::validate_config_syntax;
+    use crate::{ConfigFormat, parsers::parse_config_json_value};
+
+    for source in ["", "  \n# a blank layer\n"] {
+        assert!(validate_config_syntax(ConfigFormat::Yaml, source).is_empty());
+        assert_eq!(
+            parse_config_json_value(ConfigFormat::Yaml, source).unwrap(),
+            serde_json::json!({})
+        );
+    }
+    for source in ["null\n", "# comment\n~\n"] {
+        assert!(!validate_config_syntax(ConfigFormat::Yaml, source).is_empty());
+        assert!(
+            parse_config_json_value(ConfigFormat::Yaml, source)
+                .unwrap()
+                .is_null()
+        );
+    }
+}
+
+/// Only an omitted selector is materialized; authored or malformed values
+/// remain for ordinary validation and repeat migration is inert.
+#[test]
+fn search_migration_preserves_authored_values_in_all_formats() {
+    use crate::{ConfigFormat, migration::migrate_config_text, parsers::parse_config_json_value};
+    use serde_json::json;
+
+    for (format, styles) in [
+        (
+            ConfigFormat::Toml,
+            [
+                "version=107\n[history]\nlines=33",
+                "version=107\nsearch={default_profile='work',profiles={work={backend='brave',credential_ref='search-auth:work'}}}\n[history]\nlines=33",
+                "version=107\nsearch=false\n[history]\nlines=33",
+            ],
+        ),
+        (
+            ConfigFormat::Yaml,
+            [
+                "version: 107\nhistory: {lines: 33}",
+                "version: 107\nsearch: {default_profile: work, profiles: {work: {backend: brave, credential_ref: 'search-auth:work'}}}\nhistory: {lines: 33}",
+                "version: 107\nsearch: false\nhistory: {lines: 33}",
+            ],
+        ),
+        (
+            ConfigFormat::Json,
+            [
+                r#"{"version":107,"history":{"lines":33}}"#,
+                r#"{"version":107,"search":{"default_profile":"work","profiles":{"work":{"backend":"brave","credential_ref":"search-auth:work"}}},"history":{"lines":33}}"#,
+                r#"{"version":107,"search":false,"history":{"lines":33}}"#,
+            ],
+        ),
+    ] {
+        for (index, source) in styles.into_iter().enumerate() {
+            let mut expected = parse_config_json_value(format, source).unwrap();
+            expected["version"] = json!(108);
+            if index == 0 {
+                expected["search"] = json!({"default_profile":"duckduckgo"});
+            }
+            let plan = migrate_config_text(format, source, 600).unwrap();
+            assert_eq!((plan.from_version, plan.to_version), (107, 108));
+            assert_eq!(
+                parse_config_json_value(format, &plan.text).unwrap(),
+                expected
+            );
+            assert!(
+                !migrate_config_text(format, &plan.text, 600)
+                    .unwrap()
+                    .changed
+            );
+        }
+    }
+}
+
+/// Blank YAML and legacy inline TOML reach the current search schema without
+/// treating an empty layer as null or overwriting an authored profile.
+#[test]
+fn search_migration_accepts_blank_yaml_and_legacy_inline_toml() {
+    use crate::{ConfigFormat, migration::migrate_config_text, parsers::parse_config_json_value};
+    use serde_json::json;
+
+    for source in [" \n", "\n# blank configuration\n"] {
+        let blank = migrate_config_text(ConfigFormat::Yaml, source, 600).unwrap();
+        let blank = parse_config_json_value(ConfigFormat::Yaml, &blank.text).unwrap();
+        assert_eq!(blank["version"], json!(108));
+        assert_eq!(blank["search"]["default_profile"], json!("duckduckgo"));
+    }
+    assert!(migrate_config_text(ConfigFormat::Yaml, "null\n", 600).is_err());
+
+    for prefix in ["", "version = 1\n"] {
+        let source = format!(
+            "{prefix}search = {{ profiles = {{ work = {{ backend = 'brave', credential_ref = 'search-auth:work' }} }} }}\n"
+        );
+        let plan = migrate_config_text(ConfigFormat::Toml, &source, 600).unwrap();
+        let current = parse_config_json_value(ConfigFormat::Toml, &plan.text).unwrap();
+        assert_eq!(current["version"], json!(108));
+        assert_eq!(current["search"]["default_profile"], json!("duckduckgo"));
+        assert_eq!(
+            current["search"]["profiles"]["work"]["backend"],
+            json!("brave")
+        );
+        assert_eq!(
+            current["search"]["profiles"]["work"]["credential_ref"],
+            json!("search-auth:work")
+        );
+    }
+}
+
+/// Check whole containers so empty or dotted keys cannot evade a leaf-only fence.
+#[test]
+fn search_authority_rejects_empty_nonprimary_containers_and_generic_unsets() {
+    use crate::document::{plan_config_mutation, validate_config_text};
+    use crate::{ConfigFormat, ConfigMutation, ConfigScope};
+
+    for (format, nested, literal) in [
+        (
+            ConfigFormat::Toml,
+            "version=108\n[search.profiles]\n",
+            "version=108\n\"search.profiles\" = {}\n",
+        ),
+        (
+            ConfigFormat::Yaml,
+            "version: 108\nsearch: {}\n",
+            "version: 108\nsearch.profiles: {}\n",
+        ),
+        (
+            ConfigFormat::Json,
+            r#"{"version":108,"search":{}}"#,
+            r#"{"version":108,"search.profiles":{}}"#,
+        ),
+    ] {
+        assert!(validate_config_text(format, nested, ConfigScope::Primary, |_| true).valid);
+        for scope in [ConfigScope::ProjectOverlay, ConfigScope::LiveOverride] {
+            let validation = validate_config_text(format, nested, scope, |_| true);
+            assert!(
+                validation
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.message.contains("primary_user_only_search"))
+            );
+        }
+        assert!(!validate_config_text(format, literal, ConfigScope::Primary, |_| true).valid);
+        assert!(
+            plan_config_mutation(
+                format,
+                nested,
+                ConfigScope::Primary,
+                ConfigMutation {
+                    path: "search".into(),
+                    operation: ConfigMutationOperation::Unset,
+                },
+                |_| true
+            )
+            .is_err()
+        );
+    }
+}
+
+/// Validate real profile documents in every supported format, including
+/// backend-specific options and the reserved built-in selector.
+#[test]
+fn search_profile_documents_enforce_the_same_rules_in_all_formats() {
+    use crate::document::validate_config_text;
+    use crate::{ConfigFormat, ConfigScope};
+
+    for (format, source) in [
+        (
+            ConfigFormat::Toml,
+            "version=108\n[search]\ndefault_profile='work'\n[search.profiles.work]\nbackend='brave'\ncredential_ref='search-auth:work'\n[search.profiles.work.options]\nmode='web'\n",
+        ),
+        (
+            ConfigFormat::Yaml,
+            "version: 108\nsearch: {default_profile: work, profiles: {work: {backend: brave, credential_ref: 'search-auth:work', options: {mode: web}}}}\n",
+        ),
+        (
+            ConfigFormat::Json,
+            r#"{"version":108,"search":{"default_profile":"work","profiles":{"work":{"backend":"brave","credential_ref":"search-auth:work","options":{"mode":"web"}}}}}"#,
+        ),
+    ] {
+        let validate =
+            |text: &str| validate_config_text(format, text, ConfigScope::Primary, |_| true);
+        let valid = validate(source);
+        assert!(valid.valid, "{format:?}: {:?}", valid.diagnostics);
+
+        for (from, to) in [
+            ("web", "unsupported"),
+            ("search-auth:work", "plaintext"),
+            ("work", "duckduckgo"),
+        ] {
+            let invalid = source.replace(from, to);
+            assert_ne!(invalid, source);
+            assert!(!validate(&invalid).valid, "{format:?}: accepted {to}");
+        }
+    }
+}
+
+#[test]
 fn hook_identifier_limit_counts_decoded_utf8_bytes_in_all_formats() {
     use crate::document::validate_config_text;
     use crate::{ConfigFormat, ConfigScope};
@@ -95,6 +293,7 @@ fn access_support_migration_keeps_authored_entries_and_omissions() {
     assert_eq!(
         migrated.text,
         text.replacen("105", &crate::CURRENT_CONFIG_SCHEMA_VERSION.to_string(), 1)
+            + "\n[search]\ndefault_profile = \"duckduckgo\"\n"
     );
 }
 

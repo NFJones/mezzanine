@@ -41,6 +41,75 @@ impl AuditLog {
         &self.config
     }
 
+    /// Refuses an audit destination that names or aliases a config file.
+    /// File identity catches hard links; canonical parents also cover an
+    /// absent destination reached through a directory alias.
+    pub(crate) fn validate_config_destination(&self, config_path: &Path) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+
+        if !self.config.enabled {
+            return Ok(());
+        }
+        let path = &self.config.path;
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(MezError::config("audit destination must not be a symlink"));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        if path
+            .components()
+            .any(|component| component == std::path::Component::ParentDir)
+        {
+            return Err(MezError::config(
+                "audit path must not contain parent traversal",
+            ));
+        }
+        let same_file = fs::metadata(path)
+            .ok()
+            .zip(fs::metadata(config_path).ok())
+            .is_some_and(|(left, right)| left.dev() == right.dev() && left.ino() == right.ino());
+        let canonical = |path: &Path| {
+            fs::canonicalize(path).ok().or_else(|| {
+                Some(
+                    fs::canonicalize(path.parent()?)
+                        .ok()?
+                        .join(path.file_name()?),
+                )
+            })
+        };
+        if path == config_path
+            || same_file
+            || canonical(path)
+                .zip(canonical(config_path))
+                .is_some_and(|(left, right)| left == right)
+        {
+            return Err(MezError::config(
+                "audit destination overlaps a configuration file",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Protects every supported primary filename and all named source layers.
+    pub(crate) fn validate_config_destinations<'a>(
+        &self,
+        config_root: Option<&Path>,
+        layers: impl IntoIterator<Item = &'a Path>,
+    ) -> Result<()> {
+        if let Some(root) = config_root {
+            for name in mez_config::schema::PRIMARY_CONFIG_FILENAMES {
+                self.validate_config_destination(&root.join(name))?;
+            }
+        }
+        for path in layers {
+            self.validate_config_destination(path)?;
+        }
+        Ok(())
+    }
+
     /// A policy refusal before any append state can change. Callers deciding
     /// an entered phase must use this on the same writer, without yielding.
     pub(crate) fn required_disabled_refusal(&self) -> Option<MezError> {
@@ -279,6 +348,7 @@ pub(super) fn persist_audit_record_with_directory_sync(
         .create(true)
         .append(true)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(path)?;
     file.set_permissions(fs::Permissions::from_mode(0o600))?;
     file.write_all(bytes)?;

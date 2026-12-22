@@ -32,6 +32,7 @@ mod mcp;
 mod model;
 mod permissions;
 mod providers;
+pub(super) mod search;
 mod terminal_options;
 mod theme;
 mod trust;

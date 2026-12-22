@@ -18,7 +18,7 @@ use super::{
 use crate::config::{
     ConfigLayer, ConfigScope, ProviderModelSyncAddition, ProviderModelSyncBlocker,
     ProviderModelSyncConflict, ProviderModelSyncUpdate, format_diagnostics,
-    load_primary_config_layers, parse_config_json_value, persist_config_text,
+    load_primary_config_layers, parse_config_json_value, persist_config_text_from_preimage,
     plan_config_mutations, plan_provider_model_sync, plan_provider_model_sync_for_target,
     provider_model_reference_paths, unique_model_entry_key, validate_config_text,
 };
@@ -1056,7 +1056,7 @@ fn persist_model_document(
     provider: &str,
 ) -> Result<()> {
     let text = render_model_document(document, provider)?;
-    persist_config_text(&target.path, target.scope, &text)
+    persist_config_text_from_preimage(&target.path, target.scope, &text, Some(&document.original))
 }
 
 /// Renders the target format while retaining unrelated TOML source structure.

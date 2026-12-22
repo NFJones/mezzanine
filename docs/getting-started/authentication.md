@@ -120,9 +120,9 @@ credential-free default. Status reports `configured`, local file presence (or
 `unknown` for OS storage), `cleanup_pending`, and `remotely_verified: false`;
 it never loads the secret or proves quota, billing, or remote acceptance.
 
-Future search profiles can refer to `search-auth:work` or an explicit
-`env:SEARCH_KEY`. This foundation does not add a profile selector or runtime
-paid-search wiring. Environment values are resolved only through a future
+Search profiles can refer to `search-auth:work` or an explicit `env:SEARCH_KEY`.
+[Profile selection](../configuration/reference.md#search) does not activate paid
+search or verify credentials. Environment values are resolved only through a future
 trusted caller's named primary-host/service getter after authorization, never
 pane environment, inferred key names, or an all-environment copy. Logical names
 start with a lowercase letter and contain up to 64 lowercase letters, digits,
@@ -133,8 +133,8 @@ it starts. Exporting `SEARCH_KEY` in a pane or a later CLI client does not chang
 the environment of an already-running Mez daemon. Set the variable in the
 service's launch environment and restart/relaunch the primary service to change
 its available value. An exchange that already resolved a key retains its
-original snapshot for retries. These references do not yet activate runtime
-search profiles in this foundation.
+original snapshot for any supported retry. Adding a reference does not check
+the value, probe a vendor, or select a profile.
 
 Secrets reuse the existing OS/private-file backends under an isolated service
 or directory. Non-secret metadata lives in `search-auth.json` version 1. Logout

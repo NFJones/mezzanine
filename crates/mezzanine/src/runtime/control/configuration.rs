@@ -48,6 +48,103 @@ impl StagedAuditRestore {
     }
 }
 
+/// Result of projection, not permission to publish search or settle replay.
+#[derive(Debug)]
+pub(crate) struct ProjectedConfigReload {
+    cache_key: String,
+    response: String,
+    search: Option<(mez_config::search::SearchRegistry, bool)>,
+    deferred_apply: Option<DeferredReloadApply>,
+    required_audit: Vec<AuditAppendReceipt>,
+    generation: u64,
+    layers: Vec<ConfigLayer>,
+    writer: Option<RuntimeAuditWriterIdentity>,
+}
+
+/// The candidate authority and its writer stay separate from the live service
+/// while the actor owns the original required append receipts.
+#[derive(Debug)]
+struct DeferredReloadApply {
+    prepared: RuntimePreparedConfigReload,
+    writer: Option<Option<AuditLog>>,
+}
+
+impl ProjectedConfigReload {
+    pub(crate) fn required_audit(&self) -> &[AuditAppendReceipt] {
+        &self.required_audit
+    }
+}
+
+/// Describe the proposed or installed changes without consulting live policy again.
+fn reload_permission_records(
+    session: &str,
+    caller: &mez_core::ids::ClientId,
+    previous: &mez_agent::permissions::PermissionPolicy,
+    next: &mez_agent::permissions::PermissionPolicy,
+    outcome: &str,
+) -> Vec<AuditRecord> {
+    [
+        (
+            previous.preset != next.preset,
+            "permissions.preset",
+            runtime_permission_preset_name(next.preset),
+        ),
+        (
+            previous.approval_policy != next.approval_policy,
+            "permissions.approval_policy",
+            runtime_approval_policy_name(next.approval_policy),
+        ),
+        (
+            previous.approval_bypass() != next.approval_bypass(),
+            "permissions.bypass_mode",
+            if next.approval_bypass() {
+                "enabled"
+            } else {
+                "disabled"
+            },
+        ),
+        (
+            previous.rules() != next.rules(),
+            "permissions.command_rules",
+            "updated",
+        ),
+    ]
+    .into_iter()
+    .filter(|(changed, _, _)| *changed)
+    .map(|(_, permission, decision)| {
+        AuditRecord::permission_decision(
+            session.to_owned(),
+            AuditActor {
+                kind: "client".into(),
+                id: caller.as_str().into(),
+            },
+            permission,
+            "config_reload",
+            decision,
+            runtime_permission_preset_name(next.preset),
+            outcome,
+        )
+    })
+    .collect()
+}
+
+/// Validates the original required append without interpreting a queued
+/// write, visible bytes, or an unjoined worker as successful settlement.
+fn require_joined_reload_audit(receipt: &AuditAppendReceipt) -> Result<()> {
+    if !receipt.worker_joined() {
+        return Err(MezError::invalid_state(
+            "audit restoration worker was not joined",
+        ));
+    }
+    match receipt.status() {
+        AuditAppendStatus::Accepted => Ok(()),
+        AuditAppendStatus::ReturnedFailure(error) | AuditAppendStatus::Failed(error) => Err(error),
+        _ => Err(MezError::invalid_state(
+            "audit restoration append is unproven",
+        )),
+    }
+}
+
 impl RuntimeSessionService {
     /// Authorize before exposing an original reload response. Check at both
     /// ingress and adoption because preparation runs outside the actor.
@@ -74,7 +171,21 @@ impl RuntimeSessionService {
         }
     }
 
-    /// Retain a terminal refusal for a fresh, already checked reload key.
+    /// Reserves a validated asynchronous reload before its preparation starts.
+    pub(super) fn reserve_runtime_reload(
+        &mut self,
+        request: &crate::control::JsonRpcRequest,
+        caller: &mez_core::ids::ClientId,
+    ) -> Result<()> {
+        let key = config_request_cache_key(request, caller).ok_or_else(|| {
+            MezError::invalid_args("mutating control method requires idempotency_key")
+        })?;
+        self.control
+            .idempotency_mut()
+            .reserve_request(&key, &request.method, &request.params)
+    }
+
+    /// Retain a terminal refusal for the already admitted reload key.
     pub(crate) fn remember_runtime_reload_refusal(
         &mut self,
         request: &crate::control::JsonRpcRequest,
@@ -109,6 +220,7 @@ impl RuntimeSessionService {
         let request = &reload.request;
         let caller = &reload.caller_client_id;
         if request.method != "config/reload"
+            || !prepared.apply
             || !prepared.audit_restore_only
             || !prepared.affected.audit
             || !self.persistence.audit_uses_adapter()
@@ -124,6 +236,13 @@ impl RuntimeSessionService {
         .filter(|writer| writer.configuration().required && writer.configuration().enabled) else {
             return Err(refusal);
         };
+        writer.validate_config_destinations(
+            self.integration.config_root(),
+            prepared
+                .layers
+                .iter()
+                .filter_map(|layer| layer.path.as_deref()),
+        )?;
         let installed_writer = self.persistence.audit_writer_identity().ok_or_else(|| {
             MezError::invalid_state("required audit writer registration is missing")
         })?;
@@ -149,11 +268,6 @@ impl RuntimeSessionService {
         if work.receipt()? != receipt {
             return Err(MezError::invalid_state("audit restoration receipt changed"));
         }
-        self.control.idempotency_mut().reserve_request(
-            &cache_key,
-            &request.method,
-            &request.params,
-        )?;
         Ok(Some((
             StagedAuditRestore {
                 installed_writer,
@@ -200,22 +314,7 @@ impl RuntimeSessionService {
         disposition: Result<()>,
     ) -> String {
         let result = disposition.and_then(|()| {
-            if !staged.receipt.worker_joined() {
-                return Err(MezError::invalid_state(
-                    "audit restoration worker was not joined",
-                ));
-            }
-            match staged.receipt.status() {
-                AuditAppendStatus::Accepted => {}
-                AuditAppendStatus::ReturnedFailure(error) | AuditAppendStatus::Failed(error) => {
-                    return Err(error);
-                }
-                _ => {
-                    return Err(MezError::invalid_state(
-                        "audit restoration append is unproven",
-                    ));
-                }
-            }
+            require_joined_reload_audit(&staged.receipt)?;
             self.validate_required_audit_restore(reload)?;
             if !self
                 .persistence
@@ -262,26 +361,237 @@ impl RuntimeSessionService {
     /// advanced the captured generation. Stale work fails closed instead of
     /// overwriting newer state, and application failures restore the previous
     /// layers before the response is cached.
-    pub(super) fn complete_runtime_config_reload_async_work(
+    pub(super) fn complete_runtime_config_reload(
         &mut self,
         request: &crate::control::JsonRpcRequest,
         caller_client_id: &mez_core::ids::ClientId,
         prepared_generation: u64,
+        prepared_from_layers: &[ConfigLayer],
         outcome: Result<RuntimePreparedConfigReload>,
     ) -> String {
-        let Some(cache_key) = config_request_cache_key(request, caller_client_id) else {
-            return runtime_json_rpc_error(
-                &request.id,
-                crate::error::MezErrorKind::InvalidArgs,
-                "mutating control method requires idempotency_key",
-            );
+        match self.project_runtime_config_reload(
+            request,
+            caller_client_id,
+            prepared_generation,
+            prepared_from_layers,
+            outcome,
+        ) {
+            Ok(projected) => {
+                self.publish_runtime_config_reload(request, caller_client_id, projected, Ok(()))
+            }
+            Err(error) => self.remember_runtime_reload_refusal(request, caller_client_id, error),
+        }
+    }
+
+    /// Projects the candidate for the reservation made at actor ingress.
+    pub(crate) fn stage_projected_config_reload(
+        &mut self,
+        work: &RuntimeSnapshotControlAsyncWork,
+        prepared: Result<RuntimePreparedConfigReload>,
+    ) -> Result<ProjectedConfigReload> {
+        let RuntimeSnapshotControlAsyncWorkKind::ConfigReload {
+            config_generation,
+            layers,
+            ..
+        } = &work.kind
+        else {
+            return Err(MezError::invalid_state("expected a reload candidate"));
         };
+        if let Ok(candidate) = &prepared
+            && candidate.apply
+            && self.persistence.audit_uses_adapter()
+            && self.session.config_generation == *config_generation
+            && self.integration.config_layers() == layers
+        {
+            let replacement = if candidate.affected.audit
+                && crate::runtime::config::runtime_audit_config_present(&candidate.structured)
+            {
+                Some(crate::runtime::config::runtime_audit_log_from_config(
+                    &candidate.structured,
+                    self.integration.config_root(),
+                )?)
+            } else {
+                None
+            };
+            let current = self.persistence.audit_log();
+            let next = match &replacement {
+                Some(writer) => writer.as_ref(),
+                None => current,
+            };
+            if let Some(writer) = next {
+                writer.validate_config_destinations(
+                    self.integration.config_root(),
+                    candidate
+                        .layers
+                        .iter()
+                        .filter_map(|layer| layer.path.as_deref()),
+                )?;
+            }
+            // Keep the existing audit-only revocation path, but do not
+            // project unrelated settings on a reload known to be refused.
+            if !candidate.audit_restore_only
+                && let Some(refusal) = next.and_then(AuditLog::required_disabled_refusal)
+            {
+                return self.project_runtime_config_reload(
+                    &work.request,
+                    &work.caller_client_id,
+                    *config_generation,
+                    layers,
+                    Err(refusal),
+                );
+            }
+            if next.is_none_or(|writer| writer.required_disabled_refusal().is_none())
+                && [current, next]
+                    .into_iter()
+                    .flatten()
+                    .any(|writer| writer.configuration().required)
+            {
+                return self.stage_reload_before_live_apply(work, prepared?, replacement);
+            }
+        }
+        self.project_runtime_config_reload(
+            &work.request,
+            &work.caller_client_id,
+            *config_generation,
+            layers,
+            prepared,
+        )
+    }
+
+    /// Prepare audit records with the candidate's policy and writer, but leave
+    /// the live layers, permissions, hooks and scheduler untouched while waiting.
+    fn stage_reload_before_live_apply(
+        &mut self,
+        work: &RuntimeSnapshotControlAsyncWork,
+        prepared: RuntimePreparedConfigReload,
+        mut writer: Option<Option<AuditLog>>,
+    ) -> Result<ProjectedConfigReload> {
+        let request = &work.request;
+        let caller = &work.caller_client_id;
+        let cache_key = config_request_cache_key(request, caller).ok_or_else(|| {
+            MezError::invalid_args("mutating control method requires idempotency_key")
+        })?;
+        let search = crate::runtime::config::search::prepare(&prepared.structured)?;
+        let previous = self.permission_policy().clone();
+        let mut next = if prepared.affected.permissions {
+            crate::runtime::config::runtime_configured_permissions_from_config(
+                &prepared.structured,
+            )?
+            .authorization
+        } else {
+            previous.clone()
+        };
+        if let Some(active) = self.integration.live_approval_bypass_override() {
+            next.set_approval_bypass(active);
+        }
+        let mut required_audit = Vec::new();
+        let mut record = config_audit_plan(&self.session, caller, request)
+            .ok_or_else(|| MezError::invalid_state("required reload audit record missing"))?;
+        record.outcome = "started".into();
+        self.append_reload_audit_record(record.clone(), Some(&mut required_audit))?;
+        record.outcome = "prepared".into();
+        let mut records = reload_permission_records(
+            &self.session.id.to_string(),
+            caller,
+            &previous,
+            &next,
+            "prepared",
+        );
+        records.push(record);
+        let mut response = format!(
+            r#"{{"jsonrpc":"2.0","id":{},"result":{}}}"#,
+            request.id, prepared.result
+        );
+        let mut append_error = None;
+        match &mut writer {
+            Some(Some(candidate)) => {
+                candidate.set_defer_writes(true);
+                for record in records {
+                    if let Err(error) = Self::append_reload_record_to_writer(
+                        candidate,
+                        record,
+                        Some(&mut required_audit),
+                    ) {
+                        append_error = Some(error);
+                        break;
+                    }
+                }
+                // Preserve order: drain the old writer before adding records
+                // encoded by the replacement. Do not attach the replacement.
+                self.drain_installed_audit_log();
+                for write in candidate.drain_deferred_writes() {
+                    self.queue_encoded_audit_write(write);
+                }
+            }
+            Some(None) => {}
+            None => {
+                for record in records {
+                    if let Err(error) =
+                        self.append_reload_audit_record(record, Some(&mut required_audit))
+                    {
+                        append_error = Some(error);
+                        break;
+                    }
+                }
+            }
+        }
+        let agents_changed = prepared.affected.agents;
+        let (search, deferred_apply) = if let Some(error) = append_error {
+            response = runtime_json_rpc_error(&request.id, error.kind(), error.message());
+            (None, None)
+        } else {
+            (
+                Some((search, agents_changed)),
+                Some(DeferredReloadApply { prepared, writer }),
+            )
+        };
+        Ok(ProjectedConfigReload {
+            cache_key,
+            response,
+            search,
+            deferred_apply,
+            required_audit,
+            generation: self.session.config_generation,
+            layers: self.integration.config_layers().to_vec(),
+            writer: self.persistence.audit_writer_identity(),
+        })
+    }
+
+    fn project_runtime_config_reload(
+        &mut self,
+        request: &crate::control::JsonRpcRequest,
+        caller_client_id: &mez_core::ids::ClientId,
+        prepared_generation: u64,
+        prepared_from_layers: &[ConfigLayer],
+        outcome: Result<RuntimePreparedConfigReload>,
+    ) -> Result<ProjectedConfigReload> {
+        let cache_key = config_request_cache_key(request, caller_client_id).ok_or_else(|| {
+            MezError::invalid_args("mutating control method requires idempotency_key")
+        })?;
+        let mut required_audit = Vec::new();
+        // A reload that installs a disabled required writer will refuse at
+        // completion. Leave its start record on the original writer's normal
+        // deferred path; it cannot authorize publication.
+        let installs_disabled_required_writer = outcome.as_ref().is_ok_and(|prepared| {
+            prepared.apply
+                && prepared.affected.audit
+                && self.session.config_generation == prepared_generation
+                && self.integration.config_layers() == prepared_from_layers
+                && crate::runtime::config::runtime_audit_log_from_config(
+                    &prepared.structured,
+                    self.integration.config_root(),
+                )
+                .is_ok_and(|writer| {
+                    writer.is_some_and(|writer| writer.required_disabled_refusal().is_some())
+                })
+        });
         let audit_plan = config_audit_plan(&self.session, caller_client_id, request);
         if let Some(mut record) = audit_plan.clone() {
             record.outcome = "started".to_string();
-            if let Err(error) = self.append_runtime_config_audit_record(record) {
-                return self.remember_runtime_reload_refusal(request, caller_client_id, error);
-            }
+            self.append_reload_audit_record(
+                record,
+                (!installs_disabled_required_writer).then_some(&mut required_audit),
+            )?;
         }
 
         let result = outcome.and_then(|prepared| {
@@ -291,14 +601,24 @@ impl RuntimeSessionService {
                     self.session.config_generation
                 )));
             }
+            if self.integration.config_layers() != prepared_from_layers {
+                return Err(MezError::conflict(
+                    "prepared configuration reload is stale: source layers changed",
+                ));
+            }
             let RuntimePreparedConfigReload {
                 layers,
                 affected,
                 effective,
                 structured,
+                apply,
                 result,
                 ..
             } = prepared;
+            if !apply {
+                return Ok((result, None));
+            }
+            let search = crate::runtime::config::search::prepare(&structured)?;
             let previous_layers = self.integration.config_layers().to_vec();
             let previous_permission_policy = self.permission_policy().clone();
             self.integration.replace_config_layers(layers);
@@ -313,34 +633,126 @@ impl RuntimeSessionService {
             self.session.advance_config_generation();
             let payload = runtime_config_apply_event_payload(&request.method, &report);
             self.append_lifecycle_event(EventKind::ConfigChanged, payload)?;
-            self.append_config_reload_permission_audits(
+            self.append_config_permission_audits(
                 caller_client_id,
                 &previous_permission_policy,
+                Some(&mut required_audit),
             )?;
             self.reconcile_pending_agent_approvals_after_permission_change(
                 Some(caller_client_id),
                 &previous_permission_policy,
                 &request.method,
             )?;
-            if affected.agents {
-                self.release_ready_agent_work_after_config_apply();
-            }
-            Ok(result)
+            Ok((result, Some((search, affected.agents))))
         });
+        let mut accepted_search = None;
         let mut response = match result {
-            Ok(result) => format!(
-                r#"{{"jsonrpc":"2.0","id":{},"result":{result}}}"#,
-                request.id
-            ),
+            Ok((result, search)) => {
+                accepted_search = search;
+                format!(
+                    r#"{{"jsonrpc":"2.0","id":{},"result":{result}}}"#,
+                    request.id
+                )
+            }
             Err(error) => runtime_json_rpc_error(&request.id, error.kind(), error.message()),
         };
         if let Some(mut record) = audit_plan {
-            record.outcome = config_audit_outcome(&response).to_string();
-            if let Err(error) = self.append_runtime_config_audit_record(record) {
+            // The final required append is itself a prerequisite for search
+            // adoption. Its bytes cannot attest to a later join or adoption.
+            let awaiting_required_audit = !required_audit.is_empty()
+                || self
+                    .persistence
+                    .audit_log()
+                    .is_some_and(|writer| writer.configuration().required);
+            record.outcome = if accepted_search.is_some() && awaiting_required_audit {
+                "projected"
+            } else {
+                config_audit_outcome(&response)
+            }
+            .to_string();
+            if let Err(error) = self.append_reload_audit_record(record, Some(&mut required_audit)) {
                 // The reload may already have installed its layers. Cache
                 // the refusal the caller actually saw, not a success or a
                 // new opportunity to apply that request to different bytes.
                 response = runtime_json_rpc_error(&request.id, error.kind(), error.message());
+                accepted_search = None;
+            }
+        }
+        Ok(ProjectedConfigReload {
+            cache_key,
+            response,
+            search: accepted_search,
+            deferred_apply: None,
+            required_audit,
+            generation: self.session.config_generation,
+            layers: self.integration.config_layers().to_vec(),
+            writer: self.persistence.audit_writer_identity(),
+        })
+    }
+
+    /// Settles the original candidate after the actor's ordered audit wait.
+    pub(crate) fn finish_projected_config_reload(
+        &mut self,
+        work: &RuntimeSnapshotControlAsyncWork,
+        projected: ProjectedConfigReload,
+        disposition: Result<()>,
+    ) -> String {
+        let disposition = disposition.and_then(|()| {
+            authorize_control_request(&self.session, &work.caller_client_id, &work.request)?;
+            if self.lifecycle_state() != crate::runtime::RuntimeLifecycleState::Running
+                || projected.generation != self.session.config_generation
+                || projected.layers != self.integration.config_layers()
+                || match &projected.writer {
+                    Some(writer) => !self.persistence.audit_writer_is_current(writer),
+                    None => self.persistence.audit_writer_identity().is_some(),
+                }
+                || self.persistence.audit_writer_is_unproven()
+            {
+                return Err(MezError::conflict(
+                    "projected configuration reload is stale",
+                ));
+            }
+            Ok(())
+        });
+        self.publish_runtime_config_reload(
+            &work.request,
+            &work.caller_client_id,
+            projected,
+            disposition,
+        )
+    }
+
+    fn publish_runtime_config_reload(
+        &mut self,
+        request: &crate::control::JsonRpcRequest,
+        caller: &mez_core::ids::ClientId,
+        projected: ProjectedConfigReload,
+        disposition: Result<()>,
+    ) -> String {
+        let ProjectedConfigReload {
+            cache_key,
+            mut response,
+            mut search,
+            deferred_apply,
+            required_audit,
+            ..
+        } = projected;
+        if let Err(error) = disposition.and_then(|()| {
+            required_audit
+                .iter()
+                .try_for_each(require_joined_reload_audit)?;
+            if let Some(deferred) = deferred_apply {
+                self.apply_joined_reload(request, caller, deferred)?;
+            }
+            Ok(())
+        }) {
+            response = runtime_json_rpc_error(&request.id, error.kind(), error.message());
+            search = None;
+        }
+        if let Some((search, agents_changed)) = search {
+            self.integration.replace_search_registry(search);
+            if agents_changed {
+                self.release_ready_agent_work_after_config_apply();
             }
         }
         self.control.idempotency_mut().remember_response(
@@ -350,6 +762,50 @@ impl RuntimeSessionService {
             response.clone(),
         );
         response
+    }
+
+    /// Adopts live settings only after the original audit appends joined.
+    fn apply_joined_reload(
+        &mut self,
+        request: &crate::control::JsonRpcRequest,
+        caller: &mez_core::ids::ClientId,
+        deferred: DeferredReloadApply,
+    ) -> Result<()> {
+        let DeferredReloadApply { prepared, writer } = deferred;
+        let RuntimePreparedConfigReload {
+            layers,
+            mut affected,
+            effective,
+            structured,
+            ..
+        } = prepared;
+        let previous_layers = self.integration.config_layers().to_vec();
+        let previous_policy = self.permission_policy().clone();
+        // Do not recreate the writer that owns the accepted append sequence.
+        affected.audit = false;
+        self.integration.replace_config_layers(layers);
+        let report = match self.project_prepared_runtime_config(effective, structured, affected) {
+            Ok(report) => report,
+            Err(error) => {
+                self.integration.replace_config_layers(previous_layers);
+                let _ = self.restore_runtime_config_layers_without_catalog_freeze();
+                return Err(error);
+            }
+        };
+        match writer {
+            Some(Some(writer)) => self.set_audit_log(writer),
+            Some(None) => self.clear_audit_log(),
+            None => {}
+        }
+        self.session.advance_config_generation();
+        let payload = runtime_config_apply_event_payload(&request.method, &report);
+        self.append_lifecycle_event(EventKind::ConfigChanged, payload)?;
+        self.reconcile_pending_agent_approvals_after_permission_change(
+            Some(caller),
+            &previous_policy,
+            &request.method,
+        )?;
+        Ok(())
     }
 
     /// Runs the dispatch runtime config request operation for this subsystem.
@@ -363,6 +819,20 @@ impl RuntimeSessionService {
         request: &crate::control::JsonRpcRequest,
         caller_client_id: &mez_core::ids::ClientId,
     ) -> String {
+        if request.method == "config/reload" {
+            if let Some(reply) = self.runtime_reload_early_reply(request, caller_client_id) {
+                return reply;
+            }
+            let layers = self.integration.config_layers().to_vec();
+            let outcome = Self::prepare_runtime_config_reload_direct(request, &layers);
+            return self.complete_runtime_config_reload(
+                request,
+                caller_client_id,
+                self.session.config_generation,
+                &layers,
+                outcome,
+            );
+        }
         if let Some(response) =
             self.dispatch_runtime_live_config_mutation_request(request, caller_client_id)
         {
@@ -398,8 +868,8 @@ impl RuntimeSessionService {
             && runtime_config_method_applies_to_live_service(&request.method)
         {
             let previous_permission_policy = self.permission_policy().clone();
-            match self.reload_config_layers_from_disk() {
-                Ok(report) => {
+            match self.project_config_layers_from_disk(false) {
+                Ok((report, _, agents_changed)) => {
                     let payload = runtime_config_apply_event_payload(&request.method, &report);
                     if let Err(error) =
                         self.append_lifecycle_event(EventKind::ConfigChanged, payload)
@@ -420,6 +890,9 @@ impl RuntimeSessionService {
                         )
                     {
                         return runtime_json_rpc_error(&request.id, error.kind(), error.message());
+                    }
+                    if agents_changed {
+                        self.release_ready_agent_work_after_config_apply();
                     }
                 }
                 Err(error) => {
@@ -469,13 +942,12 @@ impl RuntimeSessionService {
         let Some(path) = target.path.as_ref() else {
             return Ok(());
         };
-        if self.integration.config_layers().iter().any(|layer| {
-            layer.scope == ConfigScope::Primary
-                && layer
-                    .path
-                    .as_ref()
-                    .is_some_and(|layer_path| paths_equivalent(layer_path, path))
-        }) {
+        let active = self.integration.config_layers().iter().find_map(|layer| {
+            (layer.scope == ConfigScope::Primary)
+                .then_some(layer.path.as_deref())
+                .flatten()
+        });
+        if active.is_some_and(|active| paths_equivalent(active, path)) {
             return Ok(());
         }
         if self
@@ -483,6 +955,11 @@ impl RuntimeSessionService {
             .config_root()
             .is_some_and(|root| runtime_path_under_project_root(path, root))
         {
+            if active.is_some() {
+                return Err(MezError::conflict(
+                    "user config mutation must target the active primary file",
+                ));
+            }
             return Ok(());
         }
         Err(MezError::invalid_args(format!(
@@ -503,6 +980,17 @@ impl RuntimeSessionService {
         let Some(path) = target.path.as_ref() else {
             return Ok(());
         };
+        if self.integration.config_layers().iter().any(|layer| {
+            layer.scope == ConfigScope::Primary
+                && layer
+                    .path
+                    .as_ref()
+                    .is_some_and(|primary| paths_equivalent(primary, path))
+        }) {
+            return Err(MezError::conflict(
+                "project config persistence cannot target the active primary file",
+            ));
+        }
         let Some(store) = self.integration.project_trust_store() else {
             return Err(MezError::conflict(
                 "project config persistence is blocked until project trust is available",
@@ -914,20 +1402,21 @@ impl RuntimeSessionService {
                         &previous_permission_policy,
                         method,
                     )?;
-                    let persistence_target = match plan.scope {
-                        ConfigScope::Primary | ConfigScope::LiveOverride => {
-                            crate::runtime::PersistenceTarget::Config
-                        }
-                        ConfigScope::ProjectOverlay => {
-                            crate::runtime::PersistenceTarget::ProjectConfig
-                        }
-                    };
-                    self.persistence.queue_config(RuntimeSideEffect::Persist {
-                        target: persistence_target,
-                        path: target_path.clone(),
-                        bytes: plan.text.clone().into_bytes(),
-                        mode: crate::runtime::PersistenceWriteMode::Replace,
-                    });
+                    if plan.scope == ConfigScope::Primary {
+                        self.persistence.queue_tracked_config(
+                            target_path.clone(),
+                            Some(current_text),
+                            plan.text.clone(),
+                            self.session.config_generation.saturating_add(1),
+                        );
+                    } else {
+                        self.persistence.queue_config(RuntimeSideEffect::Persist {
+                            target: crate::runtime::PersistenceTarget::ProjectConfig,
+                            path: target_path.clone(),
+                            bytes: plan.text.clone().into_bytes(),
+                            mode: crate::runtime::PersistenceWriteMode::Replace,
+                        });
+                    }
                 }
                 Err(error) => {
                     self.integration.replace_config_layers(previous_layers);
@@ -1052,6 +1541,39 @@ impl RuntimeSessionService {
         Ok(())
     }
 
+    /// Retain exact receipts only for required reload writes. Other callers
+    /// retain their existing audit append semantics.
+    fn append_reload_audit_record(
+        &mut self,
+        record: AuditRecord,
+        required: Option<&mut Vec<AuditAppendReceipt>>,
+    ) -> Result<()> {
+        let Some(writer) = self.persistence.audit_log_mut() else {
+            return Ok(());
+        };
+        Self::append_reload_record_to_writer(writer, record, required)
+    }
+
+    /// Encodes one original append on either the installed or candidate writer.
+    fn append_reload_record_to_writer(
+        writer: &mut AuditLog,
+        record: AuditRecord,
+        required: Option<&mut Vec<AuditAppendReceipt>>,
+    ) -> Result<()> {
+        if let Some(required) = required
+            && writer.configuration().required
+        {
+            let receipt = writer
+                .append_tracked(record.sanitized())?
+                .and_then(|write| write.receipt)
+                .ok_or_else(|| MezError::invalid_state("required reload audit receipt missing"))?;
+            required.push(receipt);
+        } else {
+            writer.append(record.sanitized())?;
+        }
+        Ok(())
+    }
+
     /// Runs the append config reload permission audits operation for this subsystem.
     ///
     /// The function keeps parsing, state changes, and error propagation in
@@ -1062,73 +1584,26 @@ impl RuntimeSessionService {
         caller_client_id: &mez_core::ids::ClientId,
         previous: &mez_agent::permissions::PermissionPolicy,
     ) -> Result<()> {
-        if self.persistence.audit_log().is_none() {
-            return Ok(());
-        }
-        if previous.preset != self.permission_policy().preset {
-            self.append_config_reload_permission_audit(
-                caller_client_id,
-                "permissions.preset",
-                runtime_permission_preset_name(self.permission_policy().preset),
-            )?;
-        }
-        if previous.approval_policy != self.permission_policy().approval_policy {
-            self.append_config_reload_permission_audit(
-                caller_client_id,
-                "permissions.approval_policy",
-                runtime_approval_policy_name(self.permission_policy().approval_policy),
-            )?;
-        }
-        if previous.approval_bypass() != self.permission_policy().approval_bypass() {
-            self.append_config_reload_permission_audit(
-                caller_client_id,
-                "permissions.bypass_mode",
-                if self.permission_policy().approval_bypass() {
-                    "enabled"
-                } else {
-                    "disabled"
-                },
-            )?;
-        }
-        if previous.rules() != self.permission_policy().rules() {
-            self.append_config_reload_permission_audit(
-                caller_client_id,
-                "permissions.command_rules",
-                "updated",
-            )?;
-        }
-        Ok(())
+        self.append_config_permission_audits(caller_client_id, previous, None)
     }
 
-    /// Runs the append config reload permission audit operation for this subsystem.
-    ///
-    /// The function keeps parsing, state changes, and error propagation in
-    /// the owning module so callers receive typed results instead of relying
-    /// on duplicated control-flow logic.
-    fn append_config_reload_permission_audit(
+    fn append_config_permission_audits(
         &mut self,
         caller_client_id: &mez_core::ids::ClientId,
-        permission_id: &str,
-        decision: &str,
+        previous: &mez_agent::permissions::PermissionPolicy,
+        mut required: Option<&mut Vec<AuditAppendReceipt>>,
     ) -> Result<()> {
-        let policy_mode =
-            runtime_permission_preset_name(self.permission_policy().preset).to_string();
-        let Some(audit_log) = self.persistence.audit_log_mut() else {
-            return Ok(());
-        };
-        let record = AuditRecord::permission_decision(
-            self.session.id.to_string(),
-            AuditActor {
-                kind: "client".to_string(),
-                id: caller_client_id.as_str().to_string(),
-            },
-            permission_id.to_string(),
-            "config_reload".to_string(),
-            decision.to_string(),
-            policy_mode,
-            "changed".to_string(),
-        );
-        let _ = audit_log.append(record)?;
+        if self.persistence.audit_log().is_some() {
+            for record in reload_permission_records(
+                &self.session.id.to_string(),
+                caller_client_id,
+                previous,
+                self.permission_policy(),
+                "changed",
+            ) {
+                self.append_reload_audit_record(record, required.as_deref_mut())?;
+            }
+        }
         Ok(())
     }
 

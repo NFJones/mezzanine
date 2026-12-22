@@ -527,8 +527,10 @@ impl AsyncRuntimeSessionHandle {
         max_content_length: usize,
         connection: ControlConnectionState,
     ) -> Result<AsyncControlInputResult> {
+        let (_caller_lifetime, caller_lifetime) = watch::channel(());
         self.request(|reply| AsyncRuntimeRequest::HandleControlInput {
             retain_connection_cleanup: false,
+            caller_lifetime: Some(caller_lifetime),
             input,
             max_content_length,
             connection,
@@ -559,8 +561,10 @@ impl AsyncRuntimeSessionHandle {
         max_content_length: usize,
         connection: ControlConnectionState,
     ) -> Result<AsyncControlInputResult> {
+        let (_caller_lifetime, caller_lifetime) = watch::channel(());
         self.request(|reply| AsyncRuntimeRequest::HandleControlInput {
             retain_connection_cleanup: true,
+            caller_lifetime: Some(caller_lifetime),
             input,
             max_content_length,
             connection,

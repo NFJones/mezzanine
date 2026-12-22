@@ -71,6 +71,11 @@ permissions, and arguments when the agent uses it.
 
 ## HTTP execution and authenticated-search foundation
 
+The built-in DuckDuckGo profile is the credential-free default. Only the
+primary user may choose a [search profile](../configuration/reference.md#search).
+An unavailable selection fails before any HTTP request, with no fallback or
+reuse of inference credentials. This build cannot execute paid profiles.
+
 Ordinary `fetch_url` and DuckDuckGo search share bounded pooled HTTP execution
 with inference, but cannot be switched into inference SSE decoding by a remote
 content type. Truncation is observed locally, not trusted from response headers.

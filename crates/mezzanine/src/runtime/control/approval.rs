@@ -365,6 +365,18 @@ impl RuntimeSessionService {
         approval: &BlockedApprovalRequest,
     ) -> Result<PathBuf> {
         let project_root = self.project_root_for_approval(approval)?;
+        let config_path = project_root.join(".mezzanine/config.toml");
+        if self.integration.config_layers().iter().any(|layer| {
+            layer.scope == ConfigScope::Primary
+                && layer
+                    .path
+                    .as_ref()
+                    .is_some_and(|path| paths_equivalent(path, &config_path))
+        }) {
+            return Err(MezError::conflict(
+                "project approval persistence cannot target the active primary file",
+            ));
+        }
         let trust_store = self.project_trust_store().ok_or_else(|| {
             MezError::invalid_state("project approval persistence requires a project trust store")
         })?;
@@ -431,10 +443,11 @@ impl RuntimeSessionService {
     /// on duplicated control-flow logic.
     fn project_config_text_for_update(&self, config_path: &Path) -> Result<String> {
         if let Some(layer) = self.integration.config_layers().iter().rev().find(|layer| {
-            layer
-                .path
-                .as_ref()
-                .is_some_and(|layer_path| paths_equivalent(layer_path, config_path))
+            layer.scope == ConfigScope::ProjectOverlay
+                && layer
+                    .path
+                    .as_ref()
+                    .is_some_and(|layer_path| paths_equivalent(layer_path, config_path))
         }) {
             return Ok(layer.text.clone());
         }
@@ -488,14 +501,14 @@ impl RuntimeSessionService {
             .config_layers_mut()
             .iter_mut()
             .find(|layer| {
-                layer
-                    .path
-                    .as_ref()
-                    .is_some_and(|layer_path| paths_equivalent(layer_path, &path))
+                layer.scope == ConfigScope::ProjectOverlay
+                    && layer
+                        .path
+                        .as_ref()
+                        .is_some_and(|layer_path| paths_equivalent(layer_path, &path))
             })
         {
             layer.format = ConfigFormat::Toml;
-            layer.scope = ConfigScope::ProjectOverlay;
             layer.trusted = trusted;
             layer.text = text;
         } else {

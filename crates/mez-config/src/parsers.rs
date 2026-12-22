@@ -28,6 +28,14 @@ pub fn parse_maap_repair_attempt_limit(value: &serde_json::Value) -> Result<usiz
 
 // JSON path and value parsers used by config validation.
 
+/// Recognizes a blank YAML document without treating an explicit null as blank.
+pub(crate) fn yaml_document_is_blank(text: &str) -> bool {
+    text.lines().all(|line| {
+        let line = line.trim();
+        line.is_empty() || line.starts_with('#')
+    })
+}
+
 /// Parses supported config text into a JSON-compatible value tree.
 ///
 /// TOML and YAML input are normalized through `serde_json::Value` so callers
@@ -44,6 +52,9 @@ pub fn parse_config_json_value(format: ConfigFormat, text: &str) -> Result<serde
         ConfigFormat::Yaml => {
             let value = serde_norway::from_str::<serde_norway::Value>(text)
                 .map_err(|error| MezError::config(format!("invalid YAML config: {error}")))?;
+            if value.is_null() && yaml_document_is_blank(text) {
+                return Ok(serde_json::Value::Object(serde_json::Map::new()));
+            }
             serde_json::to_value(value)
                 .map_err(|error| MezError::config(format!("invalid YAML config: {error}")))
         }

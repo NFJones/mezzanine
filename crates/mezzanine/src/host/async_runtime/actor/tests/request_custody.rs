@@ -89,6 +89,7 @@ async fn framed_prompt_acknowledgement_survives_retained_source_pressure() {
                 max_content_length: 4096,
                 connection,
                 retain_connection_cleanup: false,
+                caller_lifetime: None,
                 reply,
             }
         };
@@ -103,6 +104,7 @@ async fn framed_prompt_acknowledgement_survives_retained_source_pressure() {
                 max_content_length: 4096,
                 connection: ControlConnectionState::trusted_existing_client(primary),
                 retain_connection_cleanup: false,
+                caller_lifetime: None,
                 reply,
             }),
         )

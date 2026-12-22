@@ -26,7 +26,9 @@ pub fn should_backfill_v2_default_path(
     path: &str,
     openai_default_profile_compatible: bool,
 ) -> bool {
-    if path == "version" {
+    // Search first became a schema setting in v108, which handles both
+    // ordinary and inline tables and preserves an authored selector.
+    if path == "version" || path.starts_with("search.") {
         return false;
     }
     if path.starts_with("model_profiles.default.") || path.starts_with("model_presets.openai.") {

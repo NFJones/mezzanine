@@ -1020,6 +1020,88 @@ fn runtime_control_project_approval_decisions_persist_exact_command_rules() {
     let _ = fs::remove_dir_all(changed_directory);
 }
 
+/// A trusted project may share the user's config directory, but its approval
+/// must not replace or reclassify the primary document.
+#[test]
+fn runtime_project_approval_refuses_active_primary_overlap() {
+    let root = temp_root("runtime-project-approval-overlap");
+    fs::create_dir_all(root.join(".git")).unwrap();
+    let project_config = root.join(".mezzanine/config.toml");
+    fs::create_dir_all(project_config.parent().unwrap()).unwrap();
+    let mut trust = ProjectTrustStore::default();
+    trust
+        .decide_at(
+            root.clone(),
+            TrustDecision::Trusted,
+            Some(root.join(".git")),
+            1,
+        )
+        .unwrap();
+    let mut service = test_runtime_service();
+    service.set_project_trust_store(trust, None);
+    service
+        .replace_config_layers(vec![ConfigLayer {
+            name: "primary".into(),
+            path: Some(project_config.clone()),
+            format: ConfigFormat::Toml,
+            scope: ConfigScope::Primary,
+            trusted: true,
+            text: "[history]\nlines=10\n".into(),
+        }])
+        .unwrap();
+    let newer = "[search]\ndefault_profile='duckduckgo'\n";
+    fs::write(&project_config, newer).unwrap();
+    let primary = service
+        .attach_primary("primary", true, Size::new(100, 40).unwrap(), 120)
+        .unwrap();
+    service.set_pane_current_working_directory("%1".to_string(), root.clone());
+    let approval = service
+        .queue_blocked_approval(BlockedApprovalRequest {
+            id: String::new(),
+            requesting_agent_id: "agent-%1".into(),
+            pane_id: "%1".into(),
+            parent_agent_chain: vec!["agent-%1".into()],
+            action_kind: "shell_command".into(),
+            action_summary: "mez-test-command --flag".into(),
+            declared_effects: vec![],
+            matched_rules: vec![],
+            read_scopes: vec![],
+            write_scopes: vec![],
+            cooperation_mode: None,
+            created_at_unix_seconds: None,
+            decided_at_unix_seconds: None,
+            decided_by_client_id: None,
+            state: mez_agent::permissions::BlockedApprovalState::Pending,
+            decision: None,
+            redirect_instruction: None,
+        })
+        .unwrap();
+    let refusal = service.dispatch_runtime_control_body(
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":"overlap","method":"approval/decide","params":{{"approval_id":"{approval}","decision":"approve","scope":{{"persistence":"project"}},"idempotency_key":"overlap"}}}}"#
+        ),
+        &primary,
+    );
+    assert!(
+        refusal.contains("cannot target the active primary file"),
+        "{refusal}"
+    );
+    assert_eq!(
+        service.blocked_approvals().get(&approval).unwrap().state,
+        mez_agent::permissions::BlockedApprovalState::Pending
+    );
+    assert_eq!(service.config_layers()[0].scope, ConfigScope::Primary);
+    assert_eq!(fs::read_to_string(&project_config).unwrap(), newer);
+    assert!(
+        service
+            .drain_config_persistence_transition()
+            .side_effects
+            .is_empty()
+    );
+    service.terminate_all_pane_processes().unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// Verifies runtime approval disapproval focuses blocked agent pane.
 ///
 /// This regression scenario documents the behavior being protected so a

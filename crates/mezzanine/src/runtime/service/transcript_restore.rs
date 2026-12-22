@@ -94,7 +94,7 @@ impl RuntimeSessionService {
     }
 
     /// Clears the active audit writer while preserving deferred writes.
-    pub(super) fn clear_audit_log(&mut self) {
+    pub(in crate::runtime) fn clear_audit_log(&mut self) {
         if let Some(existing) = self.persistence.audit_log_mut() {
             let pending = existing.drain_deferred_writes();
             for write in pending {
@@ -117,17 +117,30 @@ impl RuntimeSessionService {
 
     /// Drains queued audit persistence through the transport-neutral transition contract.
     pub(crate) fn drain_audit_persistence_transition(&mut self) -> RuntimeTransition {
-        if let Some(audit_log) = self.persistence.audit_log_mut() {
-            let pending = audit_log.drain_deferred_writes();
-            for write in pending {
-                self.persistence
-                    .queue_audit(audit_persistence_effect(write));
-            }
-        }
+        self.drain_installed_audit_log();
         RuntimeTransition {
             applied: false,
             side_effects: self.persistence.take_audit_effects(),
         }
+    }
+
+    /// Moves the installed writer's records ahead of a staged replacement's records.
+    pub(in crate::runtime) fn drain_installed_audit_log(&mut self) {
+        if let Some(audit_log) = self.persistence.audit_log_mut() {
+            let pending = audit_log.drain_deferred_writes();
+            for write in pending {
+                self.queue_encoded_audit_write(write);
+            }
+        }
+    }
+
+    /// Preserves an encoded record's original physical ownership on queue handoff.
+    pub(in crate::runtime) fn queue_encoded_audit_write(
+        &mut self,
+        write: crate::security::audit::AuditDeferredWrite,
+    ) {
+        self.persistence
+            .queue_audit(audit_persistence_effect(write));
     }
 
     /// Borrows the actual canonical store selected by application setup. Native

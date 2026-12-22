@@ -950,21 +950,25 @@ impl RuntimeSideEffectRouter {
     ) {
         let queued = self
             .persistence
-            .back_mut()
-            .expect("restoration was just queued");
-        assert!(
-            matches!(&queued.effect, RuntimeSideEffect::PersistTrackedAuditLog { work }
-            if work.receipt().as_ref().is_ok_and(|original| original == receipt))
-        );
+            .iter_mut()
+            .rev()
+            .find(|queued| {
+                matches!(&queued.effect, RuntimeSideEffect::PersistTrackedAuditLog { work }
+                    if work.receipt().as_ref().is_ok_and(|original| original == receipt))
+            })
+            .expect("the exact audit work was queued before retention");
         queued.retained_audit_restore = true;
     }
 
-    pub(super) fn remove_audit_restore(&mut self) {
-        if let Some(index) = self
-            .persistence
-            .iter()
-            .position(|queued| queued.retained_audit_restore)
-        {
+    pub(super) fn remove_audit_restore(
+        &mut self,
+        receipt: &crate::security::audit::AuditAppendReceipt,
+    ) {
+        if let Some(index) = self.persistence.iter().position(|queued| {
+            queued.retained_audit_restore
+                && matches!(&queued.effect, RuntimeSideEffect::PersistTrackedAuditLog { work }
+                        if work.receipt().as_ref().is_ok_and(|original| original == receipt))
+        }) {
             self.remove_queued_persistence(index);
         }
     }

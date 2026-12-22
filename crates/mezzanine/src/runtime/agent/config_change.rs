@@ -805,6 +805,15 @@ impl RuntimeSessionService {
                 "skill discovery policy can only be changed directly by the user",
             )?);
         }
+        if setting_path == "search" || setting_path.starts_with("search.") {
+            return Ok(ActionResult::failed(
+                turn,
+                action,
+                ActionStatus::Denied,
+                "primary_user_only_search",
+                "search settings can only be changed directly by the primary user",
+            )?);
+        }
         if runtime_config_change_requests_host_access(setting_path, operation, value.as_deref()) {
             return Ok(ActionResult::failed(
                 turn,

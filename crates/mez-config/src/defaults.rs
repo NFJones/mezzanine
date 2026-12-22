@@ -158,7 +158,19 @@ pub const DEFAULT_CONFIG_TOML: &str = r##"# Mezzanine default configuration.
 # Provider connections, model profiles, and provider presets are intentionally
 # absent from first-launch output; `mez auth login` adds those after login.
 # Schema version used for migrations. Change only through a supported migration.
-version = 107
+version = 108
+
+# Only the primary user can choose a search profile. Credentials never select one.
+[search]
+default_profile = "duckduckgo"
+
+# Reference only; this paid profile does not activate an adapter.
+# [search.profiles.brave_work]
+# backend = "brave"
+# credential_ref = "search-auth:brave-work"
+# max_results = 10
+# [search.profiles.brave_work.options]
+# mode = "web"
 
 # Model-selected skills remain default-off when policy is absent. Explicit false
 # is a global veto; omission permits individual document/operator opt-ins.

@@ -1576,13 +1576,14 @@ where
             match effect {
                 RuntimeSideEffect::PersistConfig { receipt } if receipt.claim() => {
                     let byte_count = receipt.bytes().len();
-                    let result = persist_side_effect_bytes(
-                        PersistenceTarget::Config,
-                        receipt.path(),
-                        receipt.bytes(),
-                        PersistenceWriteMode::Replace,
-                    )
-                    .await;
+                    let writer = receipt.clone();
+                    let result = tokio::task::spawn_blocking(move || writer.publish())
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err(MezError::invalid_state(
+                                "configuration writer did not return",
+                            ))
+                        });
                     receipt.settle(&result);
                     match result {
                         Ok(()) => {

@@ -43,6 +43,7 @@ pub const BASELINE_TOP_LEVEL_KEYS: &[&str] = &[
     "personalities",
     "mcp_servers",
     "auth",
+    "search",
     "instructions",
     "hooks",
     "audit",

@@ -7,8 +7,7 @@
 use super::{
     ConfigDiagnostic, ConfigFormat, ConfigMutation, ConfigMutationOperation, ConfigMutationValue,
     ConfigScope, MezError, OpenOptions, PRIMARY_CONFIG_FILENAMES, Path, PathBuf, Result, Write,
-    env, fs, initial_config_toml, persist_config_text, plan_config_mutations,
-    provider_default_config_toml,
+    env, fs, initial_config_toml, plan_config_mutations, provider_default_config_toml,
 };
 use std::io::ErrorKind;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -155,17 +154,19 @@ impl ConfigPaths {
         }
 
         let path = self.default_primary_file();
-        let file = match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                return self.select_primary_file()?.ok_or_else(|| {
+        let _lock = acquire_config_publication_lock(&path, std::time::Duration::from_secs(1))?;
+        if let Some(selected) = self.select_primary_file()? {
+            return Ok(selected);
+        }
+        match Self::write_new_default_config(&path) {
+            Ok(()) => Ok(path),
+            Err(error) if error.io_kind() == Some(ErrorKind::AlreadyExists) => {
+                self.select_primary_file()?.ok_or_else(|| {
                     MezError::config("default config was created concurrently but is unavailable")
-                });
+                })
             }
-            Err(error) => return Err(error.into()),
-        };
-        Self::write_new_default_config(file, &path)?;
-        Ok(path)
+            Err(error) => Err(error),
+        }
     }
 
     /// Ensure only the previously selected primary file. Concurrent creation
@@ -181,11 +182,13 @@ impl ConfigPaths {
             ));
         }
         self.ensure_config_directories()?;
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(expected)?;
-        Self::write_new_default_config(file, expected)
+        let _lock = lock_config_publication(expected)?;
+        if self.select_primary_file()?.is_some() {
+            return Err(MezError::conflict(
+                "approved primary config destination changed",
+            ));
+        }
+        Self::write_new_default_config(expected)
     }
 
     fn ensure_config_directories(&self) -> Result<()> {
@@ -197,10 +200,10 @@ impl ConfigPaths {
         )
     }
 
-    fn write_new_default_config(mut file: fs::File, path: &Path) -> Result<()> {
-        let default_config = initial_config_toml()?;
-        file.write_all(default_config.as_bytes())?;
-        set_private_file_permissions(path)
+    /// Publish a complete private default without replacing an existing leaf,
+    /// even if a non-cooperating writer creates it after the selection check.
+    fn write_new_default_config(path: &Path) -> Result<()> {
+        publish_new_private_config_file(path, &initial_config_toml()?)
     }
 
     /// Runs the ensure default config async operation for this subsystem.
@@ -331,7 +334,12 @@ impl ConfigPaths {
             .parse::<toml_edit::DocumentMut>()
             .map_err(|error| MezError::config(format!("invalid built-in TOML config: {error}")))?;
         merge_authenticated_provider_defaults(&mut document, &defaults, provider)?;
-        persist_config_text(&path, ConfigScope::Primary, &document.to_string())
+        super::validation::persist_config_text_from_preimage(
+            &path,
+            ConfigScope::Primary,
+            &document.to_string(),
+            Some(&text),
+        )
     }
 }
 
@@ -427,7 +435,7 @@ fn config_string_mutation(path: &str, value: &str) -> ConfigMutation {
 /// The function keeps parsing, state changes, and error propagation in
 /// the owning module so callers receive typed results instead of relying
 /// on duplicated control-flow logic.
-pub(super) fn ensure_private_dir(path: &Path) -> Result<()> {
+pub(crate) fn ensure_private_dir(path: &Path) -> Result<()> {
     if let Ok(metadata) = fs::symlink_metadata(path) {
         if metadata.file_type().is_symlink() {
             return Err(MezError::config(format!(
@@ -563,12 +571,14 @@ pub(super) async fn set_private_file_permissions_async(path: &Path) -> Result<()
     Ok(())
 }
 
-/// Runs the write private config file operation for this subsystem.
-///
-/// The function keeps parsing, state changes, and error propagation in
-/// the owning module so callers receive typed results instead of relying
-/// on duplicated control-flow logic.
-pub(super) fn write_private_config_file(path: &Path, text: &str) -> Result<()> {
+/// Serializes cooperating writers around the preimage check and replacement.
+/// `Some(None)` is an explicit expectation that the destination is absent.
+pub(crate) fn publish_private_config_file(
+    path: &Path,
+    expected: Option<Option<&str>>,
+    text: Option<&str>,
+) -> Result<()> {
+    let _lock = lock_config_publication(path)?;
     if let Ok(metadata) = fs::symlink_metadata(path)
         && metadata.file_type().is_symlink()
     {
@@ -578,11 +588,25 @@ pub(super) fn write_private_config_file(path: &Path, text: &str) -> Result<()> {
         )));
     }
 
-    if let Some(parent) = path.parent() {
-        ensure_private_dir(parent)?;
+    if let Some(expected) = expected {
+        check_config_publication_preimage(path, expected)?;
     }
 
-    write_private_config_file_atomic(path, text)
+    if let Some(text) = text {
+        if expected == Some(None)
+            && path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| PRIMARY_CONFIG_FILENAMES.contains(&name))
+        {
+            return publish_first_primary_config_locked(path, text);
+        }
+        write_private_config_file_atomic(path, text)
+    } else {
+        fs::remove_file(path)?;
+        sync_parent_directory(path);
+        Ok(())
+    }
 }
 
 /// Atomically replaces a private config file with validated text.
@@ -709,6 +733,144 @@ async fn sync_parent_directory_async(path: &Path) {
     }
 }
 
+/// Publishes a validated search edit only over the observed bytes or absence.
+/// The lock serializes cooperating writers, not arbitrary external file edits.
+pub(crate) fn write_search_config_file(
+    path: &Path,
+    expected: Option<&str>,
+    text: &str,
+) -> Result<()> {
+    let _lock = lock_config_publication(path)?;
+    check_config_publication_preimage(path, expected)?;
+    if expected.is_some() {
+        return write_private_config_file_atomic(path, text);
+    }
+    publish_first_primary_config_locked(path, text)
+}
+
+/// Reselects under the publication lock before installing a new primary.
+fn publish_first_primary_config_locked(path: &Path, text: &str) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| MezError::config("config path has no parent"))?;
+    if ConfigPaths::from_root(parent.to_path_buf())
+        .select_primary_file()?
+        .is_some()
+    {
+        return Err(MezError::conflict(
+            "primary config selection changed before creation",
+        ));
+    }
+    publish_new_private_config_file(path, text)
+}
+
+/// Publishes complete bytes under a new name without overwriting a newcomer.
+fn publish_new_private_config_file(path: &Path, text: &str) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let temp_path = private_config_temp_path(path);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp_path)?;
+    let publish = (|| -> Result<()> {
+        file.write_all(text.as_bytes())?;
+        set_private_file_permissions(&temp_path)?;
+        file.sync_all()?;
+        fs::hard_link(&temp_path, path)?;
+        Ok(())
+    })();
+    let cleanup = fs::remove_file(&temp_path);
+    if publish.is_ok() {
+        sync_parent_directory(path);
+    }
+    publish?;
+    cleanup?;
+    Ok(())
+}
+
+fn lock_config_publication(path: &Path) -> Result<fs::File> {
+    acquire_config_publication_lock(path, std::time::Duration::ZERO)
+}
+
+/// Startup may wait for another creator to publish; mutation callers instead
+/// refuse contention so an approved operation is not silently retried.
+fn acquire_config_publication_lock(path: &Path, wait: std::time::Duration) -> Result<fs::File> {
+    use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
+    use std::os::unix::fs::MetadataExt;
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| MezError::config("config path has no parent"))?;
+    ensure_private_dir(parent)?;
+    let lock = open(
+        parent.join(".mez-config-write.lock"),
+        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::RUSR | Mode::WUSR,
+    )
+    .map_err(std::io::Error::from)?;
+    let lock = fs::File::from(lock);
+    let metadata = lock.metadata()?;
+    if !metadata.is_file()
+        || metadata.uid() != crate::runtime::current_effective_uid()
+        || metadata.mode() & 0o077 != 0
+        || metadata.nlink() != 1
+    {
+        return Err(MezError::config(
+            "config publication lock is not a private regular file",
+        ));
+    }
+    let start = std::time::Instant::now();
+    loop {
+        match flock(&lock, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => return Ok(lock),
+            Err(error) if error == rustix::io::Errno::WOULDBLOCK => {
+                let remaining = wait.saturating_sub(start.elapsed());
+                if remaining.is_zero() {
+                    return Err(MezError::conflict(
+                        "another configuration write is publishing",
+                    ));
+                }
+                std::thread::sleep(remaining.min(std::time::Duration::from_millis(5)));
+            }
+            Err(error) => return Err(std::io::Error::from(error).into()),
+        }
+    }
+}
+
+fn check_config_publication_preimage(path: &Path, expected: Option<&str>) -> Result<()> {
+    use rustix::fs::{Mode, OFlags, open};
+    use std::io::Read;
+
+    let matches = match open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    ) {
+        Ok(fd) => {
+            let file = fs::File::from(fd);
+            if let Some(expected) = expected.filter(|_| file.metadata().is_ok_and(|m| m.is_file()))
+            {
+                let mut bytes = Vec::new();
+                file.take(expected.len() as u64 + 1)
+                    .read_to_end(&mut bytes)?;
+                bytes == expected.as_bytes()
+            } else {
+                false
+            }
+        }
+        Err(error) if error == rustix::io::Errno::NOENT => expected.is_none(),
+        Err(error) => return Err(std::io::Error::from(error).into()),
+    };
+    if !matches {
+        return Err(MezError::conflict(
+            "configuration changed on disk; reload before retrying",
+        ));
+    }
+    Ok(())
+}
+
 /// Runs the format diagnostics operation for this subsystem.
 ///
 /// The function keeps parsing, state changes, and error propagation in
@@ -716,4 +878,111 @@ async fn sync_parent_directory_async(path: &Path) {
 /// on duplicated control-flow logic.
 pub(crate) fn format_diagnostics(diagnostics: &[ConfigDiagnostic]) -> String {
     mez_config::document::format_diagnostics(diagnostics)
+}
+
+#[cfg(test)]
+mod search_publication_tests {
+    use super::*;
+
+    /// Both entry points must respect the primary publication lock. Once a
+    /// different format is selected, an earlier approved TOML destination
+    /// cannot replace it or create a competing primary.
+    #[test]
+    fn first_creation_rechecks_primary_selection_under_publication_lock() {
+        let root = std::env::temp_dir().join(format!(
+            "mez-config-first-publication-{:032x}",
+            rand::random::<u128>()
+        ));
+        fs::create_dir(&root).unwrap();
+        let paths = ConfigPaths::from_root(root.clone());
+        let toml = paths.default_primary_file();
+        let yaml = root.join("config.yaml");
+        let held = lock_config_publication(&toml).unwrap();
+        assert_eq!(
+            paths
+                .ensure_selected_primary_config(&toml)
+                .unwrap_err()
+                .kind(),
+            crate::error::MezErrorKind::Conflict
+        );
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| done.send(paths.ensure_default_config()).unwrap());
+            assert!(matches!(
+                result.recv_timeout(std::time::Duration::from_millis(25)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ));
+            assert!(!toml.exists());
+            fs::write(&yaml, "history:\n  lines: 19\n").unwrap();
+            drop(held);
+        });
+        assert_eq!(result.recv().unwrap().unwrap(), yaml);
+        assert!(paths.ensure_selected_primary_config(&toml).is_err());
+        assert!(!toml.exists());
+        assert_eq!(fs::read_to_string(yaml).unwrap(), "history:\n  lines: 19\n");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn search_write_requires_the_observed_bytes_or_absence() {
+        let root = std::env::temp_dir().join(format!(
+            "mez-config-preimage-{:032x}",
+            rand::random::<u128>()
+        ));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("config.toml");
+        assert!(write_search_config_file(&path, Some("old"), "new").is_err());
+        assert!(!path.exists());
+        let sibling = root.join("config.yaml");
+        fs::write(&sibling, "history:\n  lines: 19\n").unwrap();
+        assert!(write_search_config_file(&path, None, "new").is_err());
+        assert!(publish_private_config_file(&path, Some(None), Some("new")).is_err());
+        assert!(!path.exists());
+        assert_eq!(
+            fs::read_to_string(&sibling).unwrap(),
+            "history:\n  lines: 19\n"
+        );
+        fs::remove_file(sibling).unwrap();
+        write_search_config_file(&path, None, "original").unwrap();
+        assert!(write_search_config_file(&path, None, "new").is_err());
+        assert!(write_search_config_file(&path, Some("origina"), "new").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "original");
+        write_search_config_file(&path, Some("original"), "new").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Neither publisher may enter the preimage-to-rename interval while a
+    /// cooperating primary writer owns it. Dropping the lock permits a fresh
+    /// checked write, not publication over stale bytes.
+    #[test]
+    fn search_and_generic_publishers_share_primary_write_exclusion() {
+        let root = std::env::temp_dir().join(format!(
+            "mez-config-exclusion-{:032x}",
+            rand::random::<u128>()
+        ));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("config.toml");
+        write_search_config_file(&path, None, "original").unwrap();
+
+        let held = lock_config_publication(&path).unwrap();
+        for outcome in [
+            write_search_config_file(&path, Some("original"), "search"),
+            publish_private_config_file(&path, Some(Some("original")), Some("generic")),
+        ] {
+            assert_eq!(
+                outcome.unwrap_err().kind(),
+                crate::error::MezErrorKind::Conflict
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), "original");
+        }
+        drop(held);
+
+        publish_private_config_file(&path, Some(Some("original")), Some("generic")).unwrap();
+        assert!(write_search_config_file(&path, Some("original"), "search").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "generic");
+        write_search_config_file(&path, Some("generic"), "search").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "search");
+        fs::remove_dir_all(root).unwrap();
+    }
 }

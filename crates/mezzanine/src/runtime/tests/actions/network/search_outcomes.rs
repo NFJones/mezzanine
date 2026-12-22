@@ -254,15 +254,14 @@ async fn probe_budget_sibling_claim(
     (exit.service, checked)
 }
 
-/// Seeds an actual execution and claims only its first external action.
-async fn claim_ddg_search(
+/// Seeds an actual execution containing search and an independent fetch.
+async fn queue_search_and_fetch(
     service: &mut RuntimeSessionService,
     start_pane_process: bool,
 ) -> (
     mez_agent::AgentTurnRecord,
     mez_agent::AgentAction,
     mez_agent::AgentAction,
-    crate::runtime::RuntimeApprovedExternalActionDispatch,
 ) {
     service
         .attach_primary("primary", true, Size::new(100, 24).unwrap(), 120)
@@ -341,6 +340,20 @@ async fn claim_ddg_search(
         )
         .await
         .unwrap();
+    (turn, search, fetch)
+}
+
+/// Claims only the first external action of the shared fixture.
+async fn claim_ddg_search(
+    service: &mut RuntimeSessionService,
+    start_pane_process: bool,
+) -> (
+    mez_agent::AgentTurnRecord,
+    mez_agent::AgentAction,
+    mez_agent::AgentAction,
+    crate::runtime::RuntimeApprovedExternalActionDispatch,
+) {
+    let (turn, search, fetch) = Box::pin(queue_search_and_fetch(service, start_pane_process)).await;
     let search_dispatch = service
         .claim_approved_external_action(&turn.turn_id, &search.id)
         .unwrap()
@@ -354,6 +367,141 @@ async fn claim_ddg_search(
             .is_none()
     );
     (turn, search, fetch, search_dispatch)
+}
+
+const NAMED_SEARCH: &str = "[search]\ndefault_profile='work'\n[search.profiles.work]\nbackend='brave'\ncredential_ref='env:SYNTHETIC_BRAVE'\n";
+
+/// Local refusal must not hold the external-action slot needed by the fetch.
+#[tokio::test]
+async fn unavailable_search_profile_settles_before_dispatch_and_leaves_fetch_claimable() {
+    Box::pin(async {
+        let mut service = test_runtime_service();
+        service
+            .replace_config_layers(vec![crate::config::ConfigLayer {
+                name: "primary fixture".into(),
+                path: None,
+                format: crate::config::ConfigFormat::Toml,
+                scope: crate::config::ConfigScope::Primary,
+                trusted: true,
+                text: NAMED_SEARCH.into(),
+            }])
+            .unwrap();
+        assert_named_search_refused(&mut service).await;
+    })
+    .await;
+}
+
+/// A blank YAML live layer is inert, both when sourced and when reread from disk.
+#[tokio::test]
+async fn unavailable_search_profile_survives_blank_live_yaml() {
+    use crate::config::{ConfigFormat, ConfigLayer, ConfigScope};
+
+    Box::pin(async {
+        for blank_on_reload in [false, true] {
+            let root = AuditRoot(temp_root("search-blank-layer"));
+            let live = root.0.join("live.yaml");
+            let initial = if blank_on_reload { "{}\n" } else { " \n" };
+            std::fs::write(&live, initial).unwrap();
+            let mut service = test_runtime_service();
+            service
+                .replace_config_layers(vec![ConfigLayer {
+                    name: "primary fixture".into(),
+                    path: None,
+                    format: ConfigFormat::Toml,
+                    scope: ConfigScope::Primary,
+                    trusted: true,
+                    text: NAMED_SEARCH.into(),
+                }])
+                .unwrap();
+            let commands = mez_mux::command::parse_command_sequence(&format!(
+                "source-file '{}'",
+                live.display()
+            ))
+            .unwrap();
+            crate::runtime::commands_support::runtime_source_file_command(
+                &mut service,
+                &commands[0],
+            )
+            .unwrap();
+            if blank_on_reload {
+                std::fs::write(&live, " \n").unwrap();
+                service.reload_config_layers_from_disk().unwrap();
+            }
+            assert_named_search_refused(&mut service).await;
+        }
+    })
+    .await;
+}
+
+/// A failed read of a later layer cannot publish the new primary text ahead of
+/// the registry, or the successful retry would see no search change to apply.
+#[tokio::test]
+async fn unavailable_search_profile_applies_after_failed_reload_retry() {
+    use crate::config::{ConfigFormat, ConfigLayer, ConfigScope};
+
+    Box::pin(async {
+        let root = AuditRoot(temp_root("search-reload-retry"));
+        let primary = root.0.join("config.toml");
+        let live = root.0.join("live.toml");
+        std::fs::write(&primary, "").unwrap();
+        std::fs::write(&live, "").unwrap();
+        let mut service = test_runtime_service();
+        service
+            .replace_config_layers(vec![
+                ConfigLayer {
+                    name: "primary fixture".into(),
+                    path: Some(primary.clone()),
+                    format: ConfigFormat::Toml,
+                    scope: ConfigScope::Primary,
+                    trusted: true,
+                    text: String::new(),
+                },
+                ConfigLayer {
+                    name: "live fixture".into(),
+                    path: Some(live.clone()),
+                    format: ConfigFormat::Toml,
+                    scope: ConfigScope::LiveOverride,
+                    trusted: true,
+                    text: String::new(),
+                },
+            ])
+            .unwrap();
+        std::fs::write(&primary, NAMED_SEARCH).unwrap();
+        std::fs::remove_file(&live).unwrap();
+        assert!(service.reload_config_layers_from_disk().is_err());
+        std::fs::write(&live, "").unwrap();
+        service.reload_config_layers_from_disk().unwrap();
+        assert_named_search_refused(&mut service).await;
+    })
+    .await;
+}
+
+async fn assert_named_search_refused(service: &mut RuntimeSessionService) {
+    let (turn, search, fetch) = Box::pin(queue_search_and_fetch(service, false)).await;
+    assert!(
+        service
+            .claim_approved_external_action(&turn.turn_id, &search.id)
+            .unwrap()
+            .is_none()
+    );
+    let result = &service.agent_turn_executions()[&turn.turn_id].action_results[0];
+    assert_eq!(result.status, ActionStatus::Failed);
+    assert_eq!(
+        result.error.as_ref().unwrap().code,
+        "search_profile_unavailable"
+    );
+    assert!(!service.approved_external_action_is_unclaimed(&turn.turn_id, &search.id));
+    assert!(
+        service
+            .claim_approved_external_action(&turn.turn_id, &search.id)
+            .unwrap()
+            .is_none()
+    );
+    let sibling = service
+        .claim_approved_external_action(&turn.turn_id, &fetch.id)
+        .unwrap()
+        .expect("fetch must remain claimable");
+    assert_eq!(sibling.action.id, fetch.id);
 }
 
 /// Exercises only real producer/claim/progress/completion interfaces.

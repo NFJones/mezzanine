@@ -171,6 +171,33 @@ impl SearchLimits {
     pub const fn deadline_ms(self) -> u64 {
         self.deadline_ms
     }
+
+    /// Narrows raw body and total deadline budgets without expanding the preset.
+    pub fn narrow_exchange(
+        mut self,
+        transport_bytes: usize,
+        deadline_ms: u64,
+    ) -> Result<Self, SearchError> {
+        if transport_bytes == 0
+            || transport_bytes > self.transport_bytes
+            || deadline_ms == 0
+            || deadline_ms > self.deadline_ms
+        {
+            return Err(SearchError::InvalidBounds);
+        }
+        self.transport_bytes = transport_bytes;
+        self.deadline_ms = deadline_ms;
+        Ok(self)
+    }
+
+    /// Narrows the normalized body budget without expanding the preset.
+    pub fn narrow_normalized(mut self, normalized_bytes: usize) -> Result<Self, SearchError> {
+        if normalized_bytes == 0 || normalized_bytes > self.normalized_bytes {
+            return Err(SearchError::InvalidBounds);
+        }
+        self.normalized_bytes = normalized_bytes;
+        Ok(self)
+    }
 }
 
 /// Request facts retained without interpretation by the compatibility parser.

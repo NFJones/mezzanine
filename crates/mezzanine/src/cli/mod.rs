@@ -101,6 +101,8 @@ pub(crate) use cursor_hook::run_internal_process as run_internal_cursor_hook_pro
 mod config;
 /// Owns typed provider-model catalog configuration commands.
 mod config_model;
+/// Owns local primary-user search profile commands.
+mod config_search;
 /// Exposes the control client module boundary.
 ///
 /// The nested module keeps its implementation details isolated while this

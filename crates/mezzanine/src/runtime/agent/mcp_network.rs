@@ -874,6 +874,18 @@ impl RuntimeSessionService {
                 })
             }
             _ if network_action_plan(&action).is_some() => {
+                if let Some(result) = self.unavailable_search_profile(&turn, &action)? {
+                    // The actor settles this local result before dispatch or
+                    // budget custody is transferred, so no worker join is due.
+                    self.complete_approved_external_action(RuntimeApprovedExternalActionOutcome {
+                        turn_id: turn_id.to_string(),
+                        action_id: action_id.to_string(),
+                        attempt: attempt.to_string(),
+                        result: Ok(result),
+                        mcp_transport: None,
+                    })?;
+                    return Ok(None);
+                }
                 let plan = network_action_plan(&action).ok_or_else(|| {
                     MezError::invalid_state("approved network action has no network plan")
                 })?;
@@ -1619,6 +1631,12 @@ impl RuntimeSessionService {
                 .ok_or_else(|| {
                     MezError::invalid_state("running network result does not match an action")
                 })?;
+            if let Some(result) = self.unavailable_search_profile(turn, &action)? {
+                execution.action_results[index] = result;
+                self.flush_ordered_provider_headers(&turn.pane_id, execution)?;
+                executed = executed.saturating_add(1);
+                continue;
+            }
             let Some(plan) = network_action_plan(&action) else {
                 continue;
             };
@@ -1721,6 +1739,26 @@ impl RuntimeSessionService {
             return Ok(());
         }
         self.append_action_result_context_if_absent(turn_id, result)
+    }
+
+    /// Settles a selected profile without a binding locally, before any HTTP.
+    fn unavailable_search_profile(
+        &self,
+        turn: &AgentTurnRecord,
+        action: &AgentAction,
+    ) -> Result<Option<ActionResult>> {
+        if !matches!(action.payload, AgentActionPayload::WebSearch { .. })
+            || self.integration.legacy_search_available()
+        {
+            return Ok(None);
+        }
+        Ok(Some(ActionResult::failed(
+            turn,
+            action,
+            ActionStatus::Failed,
+            "search_profile_unavailable",
+            "The selected search profile is not executable in this build. No search was sent and no fallback was attempted.",
+        )?))
     }
 
     /// Records presentation and audit side effects for network actions that

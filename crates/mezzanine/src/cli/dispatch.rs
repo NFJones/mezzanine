@@ -2,7 +2,7 @@
 //!
 //! Exact internal children are selected by the product boundary first. Ordinary
 //! argv parses without environment/config dependencies; code-owned displays and
-//! read-only config diagnostics finish synchronously. Only remaining intents
+//! local config diagnostics and search commands finish synchronously. Only remaining intents
 //! load strict whole-primary policy/CPU settings and construct Tokio. Socket
 //! discovery and stale-state cleanup belong exclusively to runtime dispatch.
 
@@ -103,7 +103,7 @@ fn prepare_command<W: Write>(
             clap_complete::generate(args.shell, &mut CliArgv::command(), "mez", stdout);
         }
         Some(CliCommand::Config(args)) => {
-            if !super::config::run_read_only_config(
+            if !super::config::run_local_config(
                 args,
                 paths,
                 super::CliOutputFormat::from_json_flag(parsed.json),

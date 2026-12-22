@@ -515,6 +515,8 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
     HandleControlInput {
         /// Retains attachment cleanup across routed initialization handoff.
         retain_connection_cleanup: bool,
+        /// The public caller, independently of any frame-local reply channel.
+        caller_lifetime: Option<tokio::sync::watch::Receiver<()>>,
         /// Stores the input value for this data structure.
         ///
         /// The field is part of structured state exchanged across this module
@@ -556,6 +558,8 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
         max_content_length: usize,
         /// Optional repository context for subsequent frames.
         snapshots: Option<SnapshotRepository>,
+        /// Original plain caller's lifetime carried into successor frames.
+        caller_lifetime: Option<tokio::sync::watch::Receiver<()>>,
         /// Original protocol reply owner.
         reply: oneshot::Sender<Result<AsyncControlInputResult>>,
     },
@@ -682,8 +686,12 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
         remaining_input: Vec<u8>,
         /// Maximum accepted content length for subsequent frames.
         max_content_length: usize,
-        /// Snapshot repository retained for subsequent frame continuations.
-        snapshots: SnapshotRepository,
+        /// Repository authority, retained only for snapshot-aware ingress.
+        snapshots: Option<SnapshotRepository>,
+        /// Preserve the plain transport's connection cleanup lease.
+        retain_connection_cleanup: bool,
+        /// Original plain caller, even when the reply belongs to a frame aggregator.
+        caller_lifetime: Option<tokio::sync::watch::Receiver<()>>,
         /// Stores the connection value for this data structure.
         ///
         /// The field is part of structured state exchanged across this module

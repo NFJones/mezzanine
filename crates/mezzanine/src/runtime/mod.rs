@@ -24,8 +24,8 @@ use serde_json::Value;
 
 use crate::config::{
     ConfigFormat, ConfigLayer, ConfigMutation, ConfigMutationOperation, ConfigMutationValue,
-    ConfigPaths, ConfigScope, EffectiveConfig, compose_effective_config, persist_config_text,
-    plan_config_mutation, validate_config_text,
+    ConfigPaths, ConfigScope, EffectiveConfig, compose_effective_config, plan_config_mutation,
+    validate_config_text,
 };
 #[cfg(test)]
 use crate::control::handle_control_frames_for_connection;
@@ -316,7 +316,7 @@ pub(crate) use config::{
 /// The nested module keeps its implementation details isolated while this
 /// declaration makes the boundary available to the crate.
 mod control;
-pub(crate) use control::StagedAuditRestore;
+pub(crate) use control::{ProjectedConfigReload, StagedAuditRestore};
 
 /// Lifecycle publication policy for pane teardown and topology-induced resizes.
 /// An exact claim for a topology change does not claim observers.

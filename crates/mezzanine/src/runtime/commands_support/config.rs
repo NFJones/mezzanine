@@ -10,9 +10,9 @@ use super::super::{
     CommandInvocation, ConfigFormat, ConfigLayer, ConfigMutation, ConfigMutationOperation,
     ConfigMutationValue, ConfigPaths, ConfigScope, EventKind, MezError, PathBuf, Result,
     RuntimeConfigAffectedSubsystems, RuntimeSessionService, UiThemeDefinition, Value,
-    builtin_ui_theme_definition, compose_effective_config, fs, json_escape, persist_config_text,
-    plan_config_mutation, resolve_ui_theme, runtime_config_apply_event_payload,
-    runtime_effective_config_value, validate_config_text,
+    builtin_ui_theme_definition, compose_effective_config, fs, json_escape, plan_config_mutation,
+    resolve_ui_theme, runtime_config_apply_event_payload, runtime_effective_config_value,
+    validate_config_text,
 };
 use super::{
     TERMINAL_COMMAND_LIVE_OVERRIDE_LAYER, binding_config_key, key_chord_notation,
@@ -730,7 +730,11 @@ fn runtime_persist_theme_plan(
     };
 
     if plan.changed {
-        persist_config_text(&plan.path, ConfigScope::Primary, &plan.text)?;
+        crate::config::publish_private_config_file(
+            &plan.path,
+            Some(Some(&plan.previous_text)),
+            Some(&plan.text),
+        )?;
     }
     #[cfg(test)]
     if service.integration.take_theme_selection_fault("post_write") {
@@ -811,6 +815,12 @@ pub(crate) fn runtime_apply_persisted_config_mutation_batch(
         runtime_plan_config_mutations(format, &current_text, ConfigScope::Primary, mutations)?;
     if batch.changed {
         let uses_adapter = service.persistence.config_uses_adapter();
+        let recover_absent = uses_adapter
+            && service.persistence.failed_config_destination_is_absent(
+                &path,
+                &current_text,
+                service.session.config_generation,
+            );
         let previous_disk_text = if uses_adapter {
             None
         } else {
@@ -820,8 +830,17 @@ pub(crate) fn runtime_apply_persisted_config_mutation_batch(
                 Err(error) => return Err(error.into()),
             }
         };
-        if !uses_adapter {
-            persist_config_text(&path, ConfigScope::Primary, &batch.text)?;
+        if let Some(previous) = &previous_disk_text {
+            if previous.as_ref().is_some_and(|text| text != &current_text) {
+                return Err(MezError::conflict(
+                    "configuration changed on disk; reload before retrying",
+                ));
+            }
+            crate::config::publish_private_config_file(
+                &path,
+                Some(previous.as_deref()),
+                Some(&batch.text),
+            )?;
         }
         let previous_layers = service.integration.config_layers().to_vec();
         runtime_store_primary_config_text(service, path.clone(), format, batch.text.clone());
@@ -835,7 +854,7 @@ pub(crate) fn runtime_apply_persisted_config_mutation_batch(
                 if uses_adapter {
                     service.persistence.queue_tracked_config(
                         path.clone(),
-                        current_text.clone(),
+                        (!recover_absent).then_some(current_text),
                         batch.text.clone(),
                         service.session.config_generation,
                     );
@@ -854,7 +873,12 @@ pub(crate) fn runtime_apply_persisted_config_mutation_batch(
                     .restore_runtime_config_layers_without_catalog_freeze()
                     .err();
                 let disk_rollback_error = previous_disk_text.as_ref().and_then(|previous_text| {
-                    runtime_restore_primary_config_disk_state(&path, previous_text.as_deref()).err()
+                    crate::config::publish_private_config_file(
+                        &path,
+                        Some(Some(&batch.text)),
+                        previous_text.as_deref(),
+                    )
+                    .err()
                 });
                 if runtime_rollback_error.is_some() || disk_rollback_error.is_some() {
                     return Err(MezError::config(format!(
@@ -881,25 +905,6 @@ pub(crate) fn runtime_apply_persisted_config_mutation_batch(
         mutation_changed: batch.mutation_changed,
         deferred: service.persistence.config_uses_adapter(),
     })
-}
-
-/// Restores the exact primary-config disk state captured before a mutation.
-///
-/// Existing text is atomically persisted through the normal private-config
-/// writer. A file created by the failed mutation is removed when the original
-/// path did not exist.
-fn runtime_restore_primary_config_disk_state(
-    path: &PathBuf,
-    previous_text: Option<&str>,
-) -> Result<()> {
-    if let Some(previous_text) = previous_text {
-        return persist_config_text(path, ConfigScope::Primary, previous_text);
-    }
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
-    }
 }
 
 /// Finds or creates the primary config file used for persisted command changes.

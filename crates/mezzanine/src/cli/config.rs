@@ -6,6 +6,7 @@
 //! Mutating/effective-config commands retain the normal validated startup path.
 
 use super::config_model::{ConfigModelCliArgs, run_config_model};
+use super::config_search::{ConfigSearchCliArgs, run_config_search};
 use super::mcp::load_runtime_config_layers;
 use super::{
     Args, CliEnv, CliOutputFormat, ConfigDiagnostic, ConfigFormat, ConfigLayer, ConfigMutation,
@@ -31,7 +32,7 @@ pub(super) async fn run_config<W: Write>(
     output_format: CliOutputFormat,
     stdout: &mut W,
 ) -> Result<()> {
-    if run_read_only_config(&parsed, || env.config_paths(), output_format, stdout)? {
+    if run_local_config(&parsed, || env.config_paths(), output_format, stdout)? {
         return Ok(());
     }
     let paths = env.config_paths()?;
@@ -54,7 +55,7 @@ pub(super) async fn run_config<W: Write>(
         }
         _ => {
             return Err(MezError::invalid_state(
-                "read-only config command was not handled",
+                "local config command was not handled",
             ));
         }
     }
@@ -62,10 +63,10 @@ pub(super) async fn run_config<W: Write>(
     Ok(())
 }
 
-/// Executes only synchronous recovery commands and reports whether one ran.
+/// Executes synchronous recovery and search-profile commands before startup.
 /// `paths` is deliberately lazy: explicit-file validation consults only that
 /// file. Selection/I/O errors propagate, while invalid documents are output.
-pub(super) fn run_read_only_config<W: Write>(
+pub(super) fn run_local_config<W: Write>(
     parsed: &ConfigCliArgs,
     paths: impl FnOnce() -> Result<ConfigPaths>,
     output_format: CliOutputFormat,
@@ -101,6 +102,9 @@ pub(super) fn run_read_only_config<W: Write>(
                 diagnostics_json(&validation.diagnostics)?
             );
             write_json_or_plain(stdout, output_format, &output)?;
+        }
+        Some(ConfigCliCommand::Search(args)) => {
+            run_config_search(args, &paths()?, output_format, stdout)?;
         }
         _ => return Ok(false),
     }
@@ -144,6 +148,8 @@ enum ConfigCliCommand {
     Unset(ConfigUnsetCliArgs),
     /// Manages typed provider model records.
     Model(Box<ConfigModelCliArgs>),
+    /// Manages primary search profiles without probing any backend.
+    Search(Box<ConfigSearchCliArgs>),
 }
 
 /// Typed process CLI arguments for `mez config set`.

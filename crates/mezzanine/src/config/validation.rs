@@ -10,7 +10,7 @@ use super::{
     BTreeMap, CURRENT_CONFIG_SCHEMA_VERSION, ConfigBatchMutationPlan, ConfigDiagnostic,
     ConfigFormat, ConfigLayer, ConfigMutation, ConfigMutationPlan, ConfigScope, ConfigValidation,
     ConfigValue, EffectiveConfig, MezError, Path, Result, extract_config_values,
-    format_diagnostics, fs, parse_config_schema_version, write_private_config_file,
+    format_diagnostics, fs, parse_config_schema_version,
 };
 use mez_mux::theme::{DEFAULT_UI_THEME_NAME, builtin_ui_theme_definition};
 
@@ -94,7 +94,7 @@ pub fn persist_config_mutation(
     let text = fs::read_to_string(path)?;
     let plan = plan_config_mutation(format, &text, scope, mutation)?;
     if plan.changed {
-        write_private_config_file(path, &plan.text)?;
+        super::publish_private_config_file(path, Some(Some(&text)), Some(&plan.text))?;
     }
     Ok(plan)
 }
@@ -106,7 +106,27 @@ pub fn persist_config_mutation(
 /// mutations into one atomic private-file write. The function preserves the
 /// same private config file posture as individual mutation persistence and
 /// rejects invalid replacement text before touching disk.
+#[cfg(test)]
 pub fn persist_config_text(path: &Path, scope: ConfigScope, text: &str) -> Result<()> {
+    persist_config_replacement(path, scope, text, None)
+}
+
+/// Validates a replacement and publishes it only over the observed file.
+pub(crate) fn persist_config_text_from_preimage(
+    path: &Path,
+    scope: ConfigScope,
+    text: &str,
+    previous: Option<&str>,
+) -> Result<()> {
+    persist_config_replacement(path, scope, text, Some(previous))
+}
+
+fn persist_config_replacement(
+    path: &Path,
+    scope: ConfigScope,
+    text: &str,
+    previous: Option<Option<&str>>,
+) -> Result<()> {
     let format = ConfigFormat::from_path(path)?;
     let text = if scope == ConfigScope::ProjectOverlay {
         materialize_project_overlay_schema_version(format, text)?
@@ -120,7 +140,7 @@ pub fn persist_config_text(path: &Path, scope: ConfigScope, text: &str) -> Resul
             format_diagnostics(&validation.diagnostics)
         )));
     }
-    write_private_config_file(path, &text)
+    super::publish_private_config_file(path, previous, Some(&text))
 }
 
 /// Apply a validated config mutation using Tokio filesystem APIs.

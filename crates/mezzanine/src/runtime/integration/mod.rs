@@ -54,6 +54,7 @@ pub(crate) type RuntimeClientRenderCompositionGate =
 pub(crate) struct RuntimeIntegrationComponent {
     config_layers: Arc<Vec<ConfigLayer>>,
     config_root: Option<PathBuf>,
+    search_registry: Option<mez_config::search::SearchRegistry>,
     remote_endpoint_identity: Option<RemoteEndpointIdentity>,
     remote_trust_store: Option<RemoteTrustStore>,
     remote_endpoint_addr: tokio::sync::watch::Sender<Option<iroh::EndpointAddr>>,
@@ -96,7 +97,35 @@ pub(crate) struct RuntimeIntegrationComponent {
     hooks: RuntimeHookState,
 }
 
+#[cfg(test)]
+impl super::RuntimeSessionService {
+    pub(crate) fn legacy_search_available_for_tests(&self) -> bool {
+        self.integration.legacy_search_available()
+    }
+}
+
 impl RuntimeIntegrationComponent {
+    /// Installs only a changed, validated search registry. Compare against the
+    /// installed registry, not config layers that may have changed during an
+    /// audit-only restoration or a non-search projection. Only startup and a
+    /// positively settled explicit reload call this adoption seam.
+    pub(in crate::runtime) fn replace_search_registry(
+        &mut self,
+        registry: mez_config::search::SearchRegistry,
+    ) {
+        if self.search_registry.as_ref() != Some(&registry) {
+            self.search_registry = Some(registry);
+        }
+    }
+
+    /// Named profiles require the separate approved execution binding, even
+    /// when they declare DuckDuckGo with different limits.
+    pub(in crate::runtime) fn legacy_search_available(&self) -> bool {
+        self.search_registry.as_ref().is_none_or(|registry| {
+            registry.selected_name() == mez_config::search::BUILTIN_SEARCH_PROFILE
+        })
+    }
+
     /// Builds integration ownership from constructor-resolved live catalogs.
     pub(crate) fn new(
         provider_registry: RuntimeProviderRegistry,
@@ -106,6 +135,7 @@ impl RuntimeIntegrationComponent {
         Self {
             config_layers: Arc::default(),
             config_root: None,
+            search_registry: None,
             remote_endpoint_identity: None,
             remote_trust_store: None,
             remote_endpoint_addr,

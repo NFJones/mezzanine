@@ -52,6 +52,17 @@ use crate::runtime::{
 use crate::security::project::{ProjectTrustProvenance, resolve_project_trust_provenance};
 use mez_agent::ModelProfileDefinition;
 
+fn read_runtime_config_layers_from_disk(previous: &[ConfigLayer]) -> Result<Vec<ConfigLayer>> {
+    let mut layers = previous.to_vec();
+    for layer in &mut layers {
+        if let Some(path) = layer.path.as_ref() {
+            layer.format = ConfigFormat::from_path(path)?;
+            layer.text = fs::read_to_string(path)?;
+        }
+    }
+    Ok(layers)
+}
+
 fn project_overlay_name(count: usize, index: usize) -> String {
     if count == 1 {
         "project".to_string()
@@ -668,8 +679,18 @@ impl RuntimeSessionService {
         &mut self,
         layers: Vec<ConfigLayer>,
     ) -> Result<RuntimeConfigApplyReport> {
+        let effective = compose_effective_config(&layers)?;
+        let structured = runtime_effective_config_value(&layers)?;
+        let search = crate::runtime::config::search::prepare(&structured)?;
         self.integration.replace_config_layers(layers);
-        self.apply_runtime_config_layers()
+        let report = self.project_prepared_runtime_config(
+            effective,
+            structured,
+            RuntimeConfigAffectedSubsystems::all(),
+        )?;
+        self.integration.replace_search_registry(search);
+        self.release_ready_agent_work_after_config_apply();
+        Ok(report)
     }
 
     /// Runs the replace config layers async operation for this subsystem.
@@ -681,8 +702,19 @@ impl RuntimeSessionService {
         &mut self,
         layers: Vec<ConfigLayer>,
     ) -> Result<RuntimeConfigApplyReport> {
+        let effective = compose_effective_config(&layers)?;
+        let structured = runtime_effective_config_value(&layers)?;
+        let search = crate::runtime::config::search::prepare(&structured)?;
         self.integration.replace_config_layers(layers);
-        self.apply_runtime_config_layers_async().await
+        let report = self.project_prepared_runtime_config(
+            effective,
+            structured,
+            RuntimeConfigAffectedSubsystems::all(),
+        )?;
+        let report = self.initialize_configured_mcp_transports(report).await?;
+        self.integration.replace_search_registry(search);
+        self.release_ready_agent_work_after_config_apply();
+        Ok(report)
     }
 
     /// Preserves outgoing conversation authority before a separately committed
@@ -947,17 +979,36 @@ impl RuntimeSessionService {
     /// candidate. Actor settlement therefore performs no configuration file I/O.
     pub(crate) async fn prepare_runtime_config_reload_async(
         request: &crate::control::JsonRpcRequest,
-        mut layers: Vec<ConfigLayer>,
+        previous: Vec<ConfigLayer>,
     ) -> Result<RuntimePreparedConfigReload> {
-        let previous_structured = runtime_effective_config_value(&layers)?;
-        let mut audit_restore_only = true;
+        let mut layers = previous.clone();
         for layer in &mut layers {
-            let Some(path) = layer.path.as_ref() else {
-                continue;
-            };
-            let format = ConfigFormat::from_path(path)?;
-            let text = tokio::fs::read_to_string(path).await?;
-            if audit_restore_only && (format != layer.format || text != layer.text) {
+            if let Some(path) = layer.path.as_ref() {
+                layer.format = ConfigFormat::from_path(path)?;
+                layer.text = tokio::fs::read_to_string(path).await?;
+            }
+        }
+        Self::prepare_runtime_config_reload(request, &previous, layers)
+    }
+
+    /// Prepares a reload for the synchronous control entry point.
+    pub(crate) fn prepare_runtime_config_reload_direct(
+        request: &crate::control::JsonRpcRequest,
+        previous: &[ConfigLayer],
+    ) -> Result<RuntimePreparedConfigReload> {
+        let layers = read_runtime_config_layers_from_disk(previous)?;
+        Self::prepare_runtime_config_reload(request, previous, layers)
+    }
+
+    fn prepare_runtime_config_reload(
+        request: &crate::control::JsonRpcRequest,
+        previous: &[ConfigLayer],
+        layers: Vec<ConfigLayer>,
+    ) -> Result<RuntimePreparedConfigReload> {
+        let previous_structured = runtime_effective_config_value(previous)?;
+        let mut audit_restore_only = true;
+        for (layer, next) in previous.iter().zip(&layers) {
+            if layer.format != next.format || layer.text != next.text {
                 // Check each changed layer, not just the merged projection:
                 // an otherwise masked edit could become effective later.
                 let comparable = |format, text: &str| {
@@ -985,21 +1036,27 @@ impl RuntimeSessionService {
                 };
                 audit_restore_only = layer.scope == ConfigScope::Primary
                     && comparable(layer.format, &layer.text)
-                        .zip(comparable(format, &text))
+                        .zip(comparable(next.format, &next.text))
                         .is_some_and(|(old, new)| old == new);
+                if !audit_restore_only {
+                    break;
+                }
             }
-            layer.format = format;
-            layer.text = text;
         }
         let effective = compose_effective_config(&layers)?;
         let structured = runtime_effective_config_value(&layers)?;
         let affected = RuntimeConfigAffectedSubsystems::between(&previous_structured, &structured);
-        let result = crate::control::dispatch_config_parsed_request(request, &layers)?;
+        crate::control::validate_config_control_params_schema(request)?;
+        let (apply, result) = crate::control::config_reload_decision(
+            request.params.as_deref().unwrap_or("{}"),
+            &layers,
+        )?;
         Ok(RuntimePreparedConfigReload {
             layers,
             affected,
             effective,
             structured,
+            apply,
             result,
             audit_restore_only,
         })
@@ -1495,19 +1552,46 @@ impl RuntimeSessionService {
     /// The function keeps parsing, state changes, and error propagation in
     /// the owning module so callers receive typed results instead of relying
     /// on duplicated control-flow logic.
+    #[cfg(test)]
     pub fn reload_config_layers_from_disk(&mut self) -> Result<RuntimeConfigApplyReport> {
-        let previous_structured = runtime_effective_config_value(self.integration.config_layers())?;
-        for layer in self.integration.config_layers_mut() {
-            let Some(path) = layer.path.as_ref() else {
-                continue;
-            };
-            layer.format = ConfigFormat::from_path(path)?;
-            layer.text = fs::read_to_string(path)?;
+        let (report, search, agents_changed) = self.project_config_layers_from_disk(true)?;
+        if let Some(search) = search {
+            self.integration.replace_search_registry(search);
         }
-        let effective = compose_effective_config(self.integration.config_layers())?;
-        let structured = runtime_effective_config_value(self.integration.config_layers())?;
+        if agents_changed {
+            self.release_ready_agent_work_after_config_apply();
+        }
+        Ok(report)
+    }
+
+    /// Returns the search candidate without publishing it. Only an explicit,
+    /// accepted reload can adopt an on-disk search selection.
+    pub(crate) fn project_config_layers_from_disk(
+        &mut self,
+        explicit_reload: bool,
+    ) -> Result<(
+        RuntimeConfigApplyReport,
+        Option<mez_config::search::SearchRegistry>,
+        bool,
+    )> {
+        let previous_structured = runtime_effective_config_value(self.integration.config_layers())?;
+        let previous_layers = self.integration.config_layers().to_vec();
+        let layers = read_runtime_config_layers_from_disk(&previous_layers)?;
+        let effective = compose_effective_config(&layers)?;
+        let structured = runtime_effective_config_value(&layers)?;
         let affected = RuntimeConfigAffectedSubsystems::between(&previous_structured, &structured);
-        self.apply_prepared_runtime_config(effective, structured, affected)
+        let search = explicit_reload
+            .then(|| crate::runtime::config::search::prepare(&structured))
+            .transpose()?;
+        self.integration.replace_config_layers(layers);
+        match self.project_prepared_runtime_config(effective, structured, affected) {
+            Ok(report) => Ok((report, search, affected.agents)),
+            Err(error) => {
+                self.integration.replace_config_layers(previous_layers);
+                let _ = self.restore_runtime_config_layers_without_catalog_freeze();
+                Err(error)
+            }
+        }
     }
 
     /// Runs the reload config layers from disk async operation for this subsystem.
@@ -1797,7 +1881,16 @@ impl RuntimeSessionService {
                 None
             };
             match audit_log {
-                Some(Some(audit_log)) => self.set_audit_log(audit_log),
+                Some(Some(audit_log)) => {
+                    audit_log.validate_config_destinations(
+                        self.integration.config_root(),
+                        self.integration
+                            .config_layers()
+                            .iter()
+                            .filter_map(|layer| layer.path.as_deref()),
+                    )?;
+                    self.set_audit_log(audit_log);
+                }
                 Some(None) => self.clear_audit_log(),
                 None => {}
             }
@@ -2050,8 +2143,16 @@ impl RuntimeSessionService {
     /// The function keeps parsing, state changes, and error propagation in
     /// the owning module so callers receive typed results instead of relying
     /// on duplicated control-flow logic.
+    #[cfg(test)]
     pub async fn apply_runtime_config_layers_async(&mut self) -> Result<RuntimeConfigApplyReport> {
-        let mut report = self.apply_runtime_config_layers()?;
+        let report = self.apply_runtime_config_layers()?;
+        self.initialize_configured_mcp_transports(report).await
+    }
+
+    async fn initialize_configured_mcp_transports(
+        &mut self,
+        mut report: RuntimeConfigApplyReport,
+    ) -> Result<RuntimeConfigApplyReport> {
         let environment = std::env::vars().collect::<BTreeMap<_, _>>();
         let mut registry = std::mem::take(self.integration.mcp_registry_mut());
         let discovery_blacklisted = self

@@ -149,8 +149,8 @@ use authz::require_idempotency_key;
 use capture::dispatch_pane_capture_request;
 pub(crate) use config::{
     ControlPersistTarget, config_audit_outcome, config_audit_plan,
-    config_mutation_plan_result_json, config_mutation_value_from_json, config_request_cache_key,
-    config_response_advances_generation, dispatch_config_parsed_request,
+    config_mutation_plan_result_json, config_mutation_value_from_json, config_reload_decision,
+    config_request_cache_key, config_response_advances_generation, dispatch_config_parsed_request,
     dispatch_config_parsed_to_response_cached, is_config_control_method, persist_target_from_json,
     validate_config_control_params_schema,
 };

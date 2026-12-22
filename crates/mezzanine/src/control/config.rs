@@ -605,15 +605,26 @@ pub(super) fn dispatch_config_mutation(method: &str, params: &str, set: bool) ->
 /// the owning module so callers receive typed results instead of relying
 /// on duplicated control-flow logic.
 pub(super) fn dispatch_config_reload(params: &str, layers: &[ConfigLayer]) -> Result<String> {
+    config_reload_decision(params, layers).map(|(_, result)| result)
+}
+
+/// Returns the application decision alongside its matching protocol result.
+pub(crate) fn config_reload_decision(
+    params: &str,
+    layers: &[ConfigLayer],
+) -> Result<(bool, String)> {
     require_idempotency_key(params)?;
     let diagnostics = config_layer_diagnostics(layers);
     let layers_valid = diagnostics.is_empty();
-    Ok(config_planning_result_json(
+    Ok((
         layers_valid,
-        false,
-        false,
-        &diagnostics,
-        &config_reload_plan_json(layers, layers_valid),
+        config_planning_result_json(
+            layers_valid,
+            false,
+            false,
+            &diagnostics,
+            &config_reload_plan_json(layers, layers_valid),
+        ),
     ))
 }
 

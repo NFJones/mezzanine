@@ -65,7 +65,7 @@ copy/replace examples such as command-rule arrays, or provider catalog fields
 that are materialized only after authentication; they are not activation
 markers.
 
-The current config schema version is `107`. On launch, Mezzanine migrates an
+The current config schema version is `108`. On launch, Mezzanine migrates an
 older supported primary user config to the current schema before validation,
 backfilling missing defaults, rewriting renamed settings, and removing settings
 that no longer exist. Config files declaring a schema version newer than the
@@ -196,11 +196,57 @@ built-in provider. YAML and JSON primary configurations are not rewritten by
 authentication. Dynamic maps are otherwise empty unless a default entry is
 shown.
 
+### search
+
+Only the primary user can define or select a search profile. Search is separate
+from inference providers and models. If `search.default_profile` is absent,
+Mezzanine selects the reserved, credential-free `duckduckgo` profile. The
+v107-to-v108 migration writes that selector only when it is missing.
+
+Profiles live under `search.profiles.<name>`. Names start with a lowercase ASCII
+letter and contain at most 64 lowercase ASCII letters, digits, underscores, or
+hyphens.
+
+| Backend | Accepted explicit option | Result ceiling |
+| --- | --- | --- |
+| `duckduckgo` | None | 50 |
+| `brave` | `options.mode = "web"` | 20 |
+| `tavily` | `options.search_depth = "basic"` | 20 |
+| `exa` | `options.search_type = "neural"` | 10 |
+| `serpapi` | `options.engine = "google"` | 10 |
+
+These are Mezzanine limits for one exchange, not vendor limits. The positive
+integer fields are `max_results` (default 10), `transport_bytes` (default and
+maximum 1 MiB), `normalized_bytes` (default 256 KiB for DuckDuckGo and 32 KiB
+for paid profiles; maximum 256 KiB), and `timeout_ms` (default and maximum
+30,000 ms). Paid profiles require `credential_ref = "search-auth:NAME"` or
+`"env:VARIABLE"`; DuckDuckGo forbids a reference. Do not put tokens in config
+or CLI arguments.
+
+Use `mez config search list`, `show [NAME]`, `add NAME --backend BACKEND`,
+`update NAME --backend BACKEND`, `remove NAME`, or `use NAME`. See `--help` for
+credential-reference and limit flags. `update` replaces the whole definition;
+`use` changes only the selector. Select another profile before removing the
+current one. The built-in profile cannot be removed or replaced. `list` and
+`show` report local credential state, not secret values or remote key health.
+An explicit environment reference is reported as unchecked.
+
+Inspection, no-op edits, and refused edits leave the config file unchanged.
+A successful edit can also publish a pending schema migration. If another
+Mezzanine writer changes the same file before publication, rerun the command
+against the updated file. These commands edit the file on disk; a running
+session sees the new selection after a successful configuration reload.
+
+Only the built-in DuckDuckGo profile is executable in this build. Selecting a
+named profile does not activate it: search fails before any request is sent
+and does not fall back. Paid adapters and binding to an approved request are
+separate work.
+
 ### Top-level fields
 
 | Field | Type | Default declaration | Description |
 | --- | --- | --- | --- |
-| `version` | integer | `107` | Config schema version. Do not change this. |
+| `version` | integer | `108` | Config schema version. Do not change this. |
 | `host` | table | see below | Disabled-by-default persistent host, recovery, and durable-lease policy. |
 | `runtime` | table | see below | Process runtime settings. |
 | `terminal` | table | see below | Terminal compatibility and presentation. |

@@ -278,7 +278,38 @@ pub fn validate_config_text_with_document(
     // Syntax was checked above. Share one normalized document across semantic
     // validators; raw text remains available for format-native path diagnostics.
     let document = parse_config_json_value(format, text);
+    // A native YAML mapping can contain keys that the JSON representation
+    // cannot express. Do not skip search validation in that case.
+    if document.is_err()
+        && format == ConfigFormat::Yaml
+        && let Ok(serde_norway::Value::Mapping(mapping)) = serde_norway::from_str(text)
+        && mapping.keys().any(|key| {
+            key.as_str()
+                .is_some_and(|key| key == "search" || key.starts_with("search."))
+        })
+    {
+        diagnostics.push(ConfigDiagnostic {
+            path: "search".to_string(),
+            message: "cannot validate search settings: YAML mapping must be representable as a configuration object".to_string(),
+        });
+    }
     if let Ok(root) = document.as_ref() {
+        if let Some(object) = root.as_object() {
+            for key in object.keys() {
+                if key.starts_with("search.") {
+                    diagnostics.push(ConfigDiagnostic {
+                        path: "search".to_string(),
+                        message: "search settings must be nested under the search object"
+                            .to_string(),
+                    });
+                } else if key == "search" && scope != ConfigScope::Primary {
+                    diagnostics.push(ConfigDiagnostic {
+                        path: "search".to_string(),
+                        message: "primary_user_only_search: search settings belong in the primary user configuration".to_string(),
+                    });
+                }
+            }
+        }
         if let Some(hooks) = root.get("hooks").and_then(serde_json::Value::as_object) {
             diagnostics.extend(hooks.keys().filter_map(|id| {
                 hook_id_error(id).map(|message| ConfigDiagnostic {
@@ -301,6 +332,14 @@ pub fn validate_config_text_with_document(
         diagnostics.extend(validate_subagent_allowed_actions_config(root));
         diagnostics.extend(validate_pane_status_config(root));
         diagnostics.extend(crate::skills::validate_skills_config(root));
+        if scope == ConfigScope::Primary
+            && let Err(error) = crate::search::SearchRegistry::from_document(root)
+        {
+            diagnostics.push(ConfigDiagnostic {
+                path: "search".to_string(),
+                message: error.to_string(),
+            });
+        }
 
         if let Some(value) = root.pointer("/terminal/agent_log_timestamp_format") {
             let error = match value.as_str() {

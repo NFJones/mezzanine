@@ -2132,6 +2132,7 @@ impl AsyncRuntimeSessionActor {
                 max_content_length,
                 mut connection,
                 retain_connection_cleanup,
+                caller_lifetime,
                 reply,
             } => {
                 let status_previous_id = self.side_effect_routes.next_transcript_claim_id();
@@ -2151,6 +2152,7 @@ impl AsyncRuntimeSessionActor {
                                 remaining_input: input[consumed..].to_vec(),
                                 max_content_length,
                                 snapshots: None,
+                                caller_lifetime,
                                 previous_lifecycle: status_previous_lifecycle,
                                 reply,
                             };
@@ -2172,6 +2174,7 @@ impl AsyncRuntimeSessionActor {
                                     remaining_input: input[consumed..].to_vec(),
                                     max_content_length,
                                     snapshots: None,
+                                    caller_lifetime,
                                     connection,
                                     previous_lifecycle: status_previous_lifecycle,
                                     reply,
@@ -2299,12 +2302,66 @@ impl AsyncRuntimeSessionActor {
                     &input[..frame_len],
                     max_content_length,
                 );
-                let transition_result =
+                let reload_admission = if let Ok((body, consumed)) =
+                    decode_control_frame(&input, max_content_length)
+                    && crate::control::parse_json_rpc_request(&body)
+                        .is_ok_and(|request| request.method == "config/reload")
+                {
+                    self.service
+                        .prepare_runtime_snapshot_control_async_work(&body, &connection)
+                        .map(|prepared| (prepared, consumed))
+                } else {
+                    None
+                };
+                if let Some((Ok(work), consumed)) = reload_admission {
+                    if let Err(error) = self
+                        .service
+                        .bind_runtime_x11_proxy_for_connection(&mut connection)
+                    {
+                        self.service.remember_runtime_reload_refusal(
+                            &work.request,
+                            &work.caller_client_id,
+                            error.clone(),
+                        );
+                        let _ = reply.send(Err(error));
+                        return false;
+                    }
+                    let sender = self.sender.clone();
+                    let remaining_input = input[consumed..].to_vec();
+                    tokio::spawn(async move {
+                        let outcome = execute_snapshot_control_async_work(None, &work).await;
+                        let _ = sender
+                            .send(AsyncRuntimeRequestEnvelope::new(
+                                AsyncRuntimeRequest::CompleteSnapshotControlInput {
+                                    message_restore_drained: false,
+                                    consumed_prefix: consumed,
+                                    output_prefix: Vec::new(),
+                                    remaining_input,
+                                    max_content_length,
+                                    snapshots: None,
+                                    retain_connection_cleanup,
+                                    caller_lifetime,
+                                    connection,
+                                    work,
+                                    outcome: Box::new(outcome),
+                                    reply,
+                                },
+                            ))
+                            .await;
+                    });
+                    return false;
+                }
+                let transition_result = if let Some((Err(body), consumed)) = reload_admission {
+                    // Admission already answered this frame. In particular an
+                    // unreserved reload must not fall through to direct apply.
+                    Ok((encode_control_body(&body), consumed, Default::default()))
+                } else {
                     self.service.handle_control_input_for_connection_transition(
                         &input[..frame_len],
                         max_content_length,
                         &mut connection,
-                    );
+                    )
+                };
                 let connection_cleanup = retain_connection_cleanup.then(|| {
                     Box::new(
                         crate::host::async_runtime::config::ControlConnectionCleanupLease {
@@ -2356,6 +2413,7 @@ impl AsyncRuntimeSessionActor {
                                         max_content_length,
                                         connection: first.connection.clone(),
                                         retain_connection_cleanup: false,
+                                        caller_lifetime,
                                         reply: next_reply,
                                     },
                                 ))
@@ -2424,6 +2482,7 @@ impl AsyncRuntimeSessionActor {
                                 remaining_input: input[consumed..].to_vec(),
                                 max_content_length,
                                 snapshots: Some(snapshots),
+                                caller_lifetime: None,
                                 previous_lifecycle: status_previous_lifecycle,
                                 reply,
                             };
@@ -2445,6 +2504,7 @@ impl AsyncRuntimeSessionActor {
                                     remaining_input: input[consumed..].to_vec(),
                                     max_content_length,
                                     snapshots: Some(snapshots),
+                                    caller_lifetime: None,
                                     connection,
                                     previous_lifecycle: status_previous_lifecycle,
                                     reply,
@@ -2578,7 +2638,8 @@ impl AsyncRuntimeSessionActor {
                             let sender = self.sender.clone();
                             let join_handle = tokio::spawn(async move {
                                 let outcome =
-                                    execute_snapshot_control_async_work(&snapshots, &work).await;
+                                    execute_snapshot_control_async_work(Some(&snapshots), &work)
+                                        .await;
                                 let _ = sender
                                     .send(AsyncRuntimeRequestEnvelope::new(
                                         AsyncRuntimeRequest::CompleteSnapshotControlInput {
@@ -2587,7 +2648,9 @@ impl AsyncRuntimeSessionActor {
                                             output_prefix,
                                             remaining_input,
                                             max_content_length,
-                                            snapshots,
+                                            snapshots: Some(snapshots),
+                                            retain_connection_cleanup: false,
+                                            caller_lifetime: None,
                                             connection,
                                             work,
                                             outcome: Box::new(outcome),
@@ -2836,6 +2899,7 @@ impl AsyncRuntimeSessionActor {
                 remaining_input,
                 max_content_length,
                 snapshots,
+                caller_lifetime,
                 reply,
             } => {
                 let body = match work {
@@ -2890,6 +2954,7 @@ impl AsyncRuntimeSessionActor {
                                 max_content_length,
                                 connection,
                                 retain_connection_cleanup: false,
+                                caller_lifetime,
                                 reply: next_reply,
                             },
                         ));
@@ -2924,6 +2989,8 @@ impl AsyncRuntimeSessionActor {
                 remaining_input,
                 max_content_length,
                 snapshots,
+                retain_connection_cleanup,
+                caller_lifetime,
                 mut connection,
                 mut work,
                 mut outcome,
@@ -2932,43 +2999,54 @@ impl AsyncRuntimeSessionActor {
                 if matches!(
                     work.kind,
                     crate::runtime::RuntimeSnapshotControlAsyncWorkKind::ConfigReload { .. }
-                ) && let super::RuntimeSnapshotControlAsyncOutcome::ConfigReload(Ok(prepared)) =
+                ) && let super::RuntimeSnapshotControlAsyncOutcome::ConfigReload(prepared) =
                     outcome.as_ref()
                 {
-                    if let Some(body) = self
-                        .service
-                        .runtime_reload_early_reply(&work.request, &work.caller_client_id)
-                    {
-                        *outcome =
-                            super::RuntimeSnapshotControlAsyncOutcome::AuditRestoreReply(body);
-                    } else {
-                        let staged = if self.audit_restore.is_some() {
+                    let staged = crate::control::authorize_control_request(
+                        self.service.session(),
+                        &work.caller_client_id,
+                        &work.request,
+                    )
+                    .and_then(|()| {
+                        if self.audit_restore.is_some() {
                             Err(MezError::conflict("audit restoration already pending"))
-                        } else if reply.is_closed() {
-                            return false;
-                        } else {
+                        } else if reply.is_closed()
+                            || caller_lifetime
+                                .as_ref()
+                                .is_some_and(|lifetime| lifetime.has_changed().is_err())
+                        {
+                            Err(MezError::conflict(
+                                "audit restoration caller or runtime has closed",
+                            ))
+                        } else if let Ok(prepared) = prepared {
                             self.service.stage_required_audit_restore(&work, prepared)
-                        };
-                        match staged {
-                            Ok(Some((staged, effect))) => {
-                                let RuntimeSideEffect::PersistTrackedAuditLog { work: append } =
-                                    &effect
-                                else {
-                                    unreachable!("audit restoration requires tracked persistence");
-                                };
-                                let append = append.clone();
-                                let prior = self.service.drain_audit_persistence_transition();
-                                let queued = self
-                                    .admit_committed_side_effects(prior.side_effects)
-                                    .and_then(|()| self.queue_runtime_side_effects(vec![effect]));
-                                match queued {
-                                    Ok(()) => {
-                                        self.side_effect_routes
-                                            .retain_audit_restore(staged.receipt());
-                                        self.audit_restore =
-                                        Some(Box::new(super::audit_restore::PendingAuditRestore {
-                                            staged,
-                                            append,
+                        } else {
+                            Ok(None)
+                        }
+                    });
+                    match staged {
+                        Ok(Some((staged, effect))) => {
+                            let RuntimeSideEffect::PersistTrackedAuditLog { work: append } =
+                                &effect
+                            else {
+                                unreachable!("audit restoration requires tracked persistence");
+                            };
+                            let append = append.clone();
+                            let prior = self.service.drain_audit_persistence_transition();
+                            let queued = self
+                                .admit_committed_side_effects(prior.side_effects)
+                                .and_then(|()| self.queue_runtime_side_effects(vec![effect]));
+                            match queued {
+                                Ok(()) => {
+                                    self.side_effect_routes
+                                        .retain_audit_restore(staged.receipt());
+                                    self.audit_restore = Some(Box::new(
+                                        super::audit_restore::PendingAuditRestore {
+                                            appends: [(staged.receipt().clone(), append)].into(),
+                                            staged:
+                                                super::audit_restore::AuditReloadSettlement::Restore(
+                                                    staged,
+                                                ),
                                             continuation:
                                                 AsyncRuntimeRequest::CompleteSnapshotControlInput {
                                                     message_restore_drained,
@@ -2977,44 +3055,132 @@ impl AsyncRuntimeSessionActor {
                                                     remaining_input,
                                                     max_content_length,
                                                     snapshots,
+                                                    retain_connection_cleanup,
+                                                    caller_lifetime,
                                                     connection,
                                                     work,
                                                     outcome,
                                                     reply,
                                                 },
-                                        }));
-                                        return false;
-                                    }
-                                    Err(error) => {
-                                        let super::RuntimeSnapshotControlAsyncOutcome::ConfigReload(
-                                            Ok(prepared),
-                                        ) = *outcome
-                                        else {
-                                            unreachable!(
-                                                "audit restoration retains the original candidate"
-                                            );
-                                        };
-                                        let body = self.service.complete_required_audit_restore(
-                                            &work,
-                                            prepared,
-                                            staged,
-                                            Err(error),
+                                        },
+                                    ));
+                                    return false;
+                                }
+                                Err(error) => {
+                                    let super::RuntimeSnapshotControlAsyncOutcome::ConfigReload(
+                                        Ok(prepared),
+                                    ) = *outcome
+                                    else {
+                                        unreachable!(
+                                            "audit restoration retains the original candidate"
                                         );
-                                        outcome = Box::new(super::RuntimeSnapshotControlAsyncOutcome::AuditRestoreReply(body));
-                                    }
+                                    };
+                                    let body = self.service.complete_required_audit_restore(
+                                        &work,
+                                        prepared,
+                                        staged,
+                                        Err(error),
+                                    );
+                                    outcome = Box::new(super::RuntimeSnapshotControlAsyncOutcome::AuditRestoreReply(body));
                                 }
                             }
-                            Ok(None) => {}
-                            Err(error) => {
-                                *outcome =
+                        }
+                        Ok(None) => {
+                            let super::RuntimeSnapshotControlAsyncOutcome::ConfigReload(prepared) =
+                                std::mem::replace(
+                                    outcome.as_mut(),
                                     super::RuntimeSnapshotControlAsyncOutcome::AuditRestoreReply(
-                                        self.service.remember_runtime_reload_refusal(
-                                            &work.request,
-                                            &work.caller_client_id,
-                                            error,
-                                        ),
-                                    );
-                            }
+                                        String::new(),
+                                    ),
+                                )
+                            else {
+                                unreachable!("ordinary reload retains the original candidate");
+                            };
+                            let body = match self
+                                .service
+                                .stage_projected_config_reload(&work, prepared)
+                            {
+                                Ok(projected) => {
+                                    let prior = self.service.drain_audit_persistence_transition();
+                                    let appends = prior
+                                        .side_effects
+                                        .iter()
+                                        .filter_map(|effect| {
+                                            let RuntimeSideEffect::PersistTrackedAuditLog { work } =
+                                                effect
+                                            else {
+                                                return None;
+                                            };
+                                            let receipt = work.receipt().ok()?;
+                                            projected
+                                                .required_audit()
+                                                .contains(&receipt)
+                                                .then(|| (receipt, work.clone()))
+                                        })
+                                        .collect::<std::collections::VecDeque<_>>();
+                                    let complete =
+                                        projected.required_audit().iter().all(|receipt| {
+                                            receipt.worker_joined()
+                                                || appends.iter().any(|(found, _)| found == receipt)
+                                        });
+                                    let disposition = self
+                                        .admit_committed_side_effects(prior.side_effects)
+                                        .and_then(|()| {
+                                            if complete {
+                                                Ok(())
+                                            } else {
+                                                Err(MezError::invalid_state(
+                                                    "required reload audit work was not retained",
+                                                ))
+                                            }
+                                        });
+                                    if disposition.is_ok() && !appends.is_empty() {
+                                        for (receipt, _) in &appends {
+                                            self.side_effect_routes.retain_audit_restore(receipt);
+                                        }
+                                        self.audit_restore = Some(Box::new(super::audit_restore::PendingAuditRestore {
+                                                staged: super::audit_restore::AuditReloadSettlement::Publish(Box::new(projected)),
+                                                appends,
+                                                continuation: AsyncRuntimeRequest::CompleteSnapshotControlInput {
+                                                    message_restore_drained,
+                                                    consumed_prefix,
+                                                    output_prefix,
+                                                    remaining_input,
+                                                    max_content_length,
+                                                    snapshots,
+                                                    retain_connection_cleanup,
+                                                    caller_lifetime,
+                                                    connection,
+                                                    work,
+                                                    outcome,
+                                                    reply,
+                                                },
+                                            }));
+                                        return false;
+                                    }
+                                    self.service.finish_projected_config_reload(
+                                        &work,
+                                        projected,
+                                        disposition,
+                                    )
+                                }
+                                Err(error) => self.service.remember_runtime_reload_refusal(
+                                    &work.request,
+                                    &work.caller_client_id,
+                                    error,
+                                ),
+                            };
+                            *outcome =
+                                super::RuntimeSnapshotControlAsyncOutcome::AuditRestoreReply(body);
+                        }
+                        Err(error) => {
+                            *outcome = super::RuntimeSnapshotControlAsyncOutcome::AuditRestoreReply(
+                                self.service.remember_runtime_reload_refusal(
+                                    &work.request,
+                                    &work.caller_client_id,
+                                    error,
+                                ),
+                            );
                         }
                     }
                 }
@@ -3058,6 +3224,8 @@ impl AsyncRuntimeSessionActor {
                                         remaining_input,
                                         max_content_length,
                                         snapshots,
+                                        retain_connection_cleanup,
+                                        caller_lifetime,
                                         connection,
                                         work,
                                         outcome,
@@ -3084,6 +3252,95 @@ impl AsyncRuntimeSessionActor {
                         &mut connection,
                     );
                 output_prefix.extend_from_slice(&encode_control_body(&body));
+                if snapshots.is_none() {
+                    let connection_cleanup = retain_connection_cleanup.then(|| {
+                        Box::new(
+                            crate::host::async_runtime::config::ControlConnectionCleanupLease {
+                                cleanup_tx: self.client_clipboard_route_cleanup_tx.clone(),
+                                connection: Some(Box::new(connection.clone())),
+                            },
+                        )
+                    });
+                    self.dispatch_queued_agent_history_preparations();
+                    let mut result = self
+                        .settle_control_frame_effects(false, transition, &connection)
+                        .map(|()| AsyncControlInputResult {
+                            output: output_prefix,
+                            consumed: consumed_prefix,
+                            connection,
+                            connection_cleanup,
+                            terminal_lifecycle_flush: None,
+                        });
+                    let lifecycle_deferred = self.defer_terminal_lifecycle_until_response_flush(
+                        previous_lifecycle_state,
+                        &mut result,
+                    );
+                    let reply = if !remaining_input.is_empty()
+                        && result.is_ok()
+                        && !lifecycle_deferred
+                    {
+                        let (frame_reply, frame_result) = tokio::sync::oneshot::channel::<
+                            crate::Result<AsyncControlInputResult>,
+                        >();
+                        let sender = self.sender.clone();
+                        tokio::spawn(async move {
+                            let aggregate = async {
+                                let mut first = frame_result.await.map_err(|_| {
+                                    MezError::invalid_state("control frame lost its receipt reply")
+                                })??;
+                                if reply.is_closed() {
+                                    return Err(MezError::conflict("control caller closed"));
+                                }
+                                let (next_reply, next_result) = tokio::sync::oneshot::channel();
+                                sender
+                                    .send(AsyncRuntimeRequestEnvelope::new(
+                                        AsyncRuntimeRequest::HandleControlInput {
+                                            input: remaining_input,
+                                            max_content_length,
+                                            connection: first.connection.clone(),
+                                            retain_connection_cleanup: false,
+                                            caller_lifetime,
+                                            reply: next_reply,
+                                        },
+                                    ))
+                                    .await
+                                    .map_err(|_| {
+                                        MezError::invalid_state(
+                                            "control continuation lost its actor",
+                                        )
+                                    })?;
+                                let mut next = next_result.await.map_err(|_| {
+                                    MezError::invalid_state("control continuation lost its reply")
+                                })??;
+                                first.output.extend_from_slice(&next.output);
+                                next.output = first.output;
+                                next.consumed = first.consumed.saturating_add(next.consumed);
+                                if next.connection_cleanup.is_none() {
+                                    next.connection_cleanup = first.connection_cleanup.take();
+                                }
+                                Ok(next)
+                            }
+                            .await;
+                            let _ = reply.send(aggregate);
+                        });
+                        frame_reply
+                    } else {
+                        reply
+                    };
+                    if let Some(TranscriptReceiptReply::Control(reply, result)) = self
+                        .start_transcript_receipt_admission(
+                            previous_id,
+                            TranscriptReceiptReply::Control(reply, Box::new(result)),
+                        )
+                    {
+                        let _ = reply.send(*result);
+                    }
+                    self.notify_event_delivery();
+                    if !lifecycle_deferred {
+                        self.notify_lifecycle_state_if_changed(previous_lifecycle_state);
+                    }
+                    return false;
+                }
                 let queued = self
                     .queue_deferred_pane_io_side_effects_from_service()
                     .and_then(|_| self.queue_runtime_side_effects(transition.side_effects));
@@ -3127,7 +3384,7 @@ impl AsyncRuntimeSessionActor {
                         record_metrics: false,
                         max_content_length,
                         connection,
-                        snapshots,
+                        snapshots: snapshots.expect("plain completion handled above"),
                         reply,
                     };
                     if let Some(TranscriptReceiptReply::ControlContinuation(continuation)) = self

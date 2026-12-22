@@ -16,6 +16,7 @@ pub mod platform;
 pub mod provider_models;
 pub mod schema;
 pub mod schema_version;
+pub mod search;
 pub mod skills;
 pub mod types;
 pub mod validation_values;

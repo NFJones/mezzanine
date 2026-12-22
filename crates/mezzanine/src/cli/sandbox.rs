@@ -20,8 +20,8 @@ use super::{
 };
 use crate::config::{
     ConfigFormat, ConfigLayer, ConfigMutation, ConfigMutationOperation, ConfigMutationValue,
-    ConfigScope, DEFAULT_CONFIG_TOML, compose_effective_config, persist_config_text,
-    plan_config_mutations,
+    ConfigScope, DEFAULT_CONFIG_TOML, compose_effective_config, ensure_private_dir,
+    persist_config_text_from_preimage, plan_config_mutations, publish_private_config_file,
 };
 use crate::runtime::{runtime_configured_permissions_from_config, runtime_effective_config_value};
 use crate::security::project::{
@@ -824,18 +824,26 @@ fn run_sandbox_setup_for_platform<W: Write>(
         return Ok(if force_read_only || dry_run { 0 } else { 1 });
     }
 
-    if !original_exists {
-        paths.ensure_default_config()?;
-    }
     let _transaction_lock = acquire_sandbox_setup_lock(paths.root())?;
-    let current_text = fs::read_to_string(&config_path)?;
-    if current_text != original_text {
+    if original_exists && fs::read_to_string(&config_path)? != original_text {
         return Err(MezError::conflict(
             "sandbox setup configuration changed after planning; rerun the command",
         ));
     }
-    if batch.changed {
-        persist_config_text(&config_path, ConfigScope::Primary, &batch.text)?;
+    let published_text = if batch.changed {
+        Some(batch.text.as_str())
+    } else if !original_exists {
+        Some(original_text.as_str())
+    } else {
+        None
+    };
+    if let Some(text) = published_text {
+        persist_config_text_from_preimage(
+            &config_path,
+            ConfigScope::Primary,
+            text,
+            original_exists.then_some(original_text.as_str()),
+        )?;
     }
     if trust_current_project {
         let trust_path = default_trust_database_path(paths.root());
@@ -856,11 +864,13 @@ fn run_sandbox_setup_for_platform<W: Write>(
             Ok(())
         })();
         if let Err(error) = trust_result {
-            let rollback = if original_exists {
-                persist_config_text(&config_path, ConfigScope::Primary, &original_text)
-            } else {
-                fs::remove_file(&config_path).map_err(MezError::from)
-            };
+            let rollback = published_text.map_or(Ok(()), |published| {
+                publish_private_config_file(
+                    &config_path,
+                    Some(Some(published)),
+                    original_exists.then_some(original_text.as_str()),
+                )
+            });
             return match rollback {
                 Ok(()) => Err(error),
                 Err(rollback_error) => Err(MezError::invalid_state(format!(
@@ -881,6 +891,7 @@ struct SandboxSetupTransactionLock {
 }
 
 fn acquire_sandbox_setup_lock(config_root: &Path) -> Result<SandboxSetupTransactionLock> {
+    ensure_private_dir(config_root)?;
     let lock_path = config_root.join(".sandbox-setup.lock");
     let file = fs::OpenOptions::new()
         .read(true)

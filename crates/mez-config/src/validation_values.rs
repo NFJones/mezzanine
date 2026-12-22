@@ -251,7 +251,9 @@ pub fn validate_config_syntax(format: ConfigFormat, text: &str) -> Vec<ConfigDia
         },
         ConfigFormat::Yaml => match serde_norway::from_str::<serde_norway::Value>(text) {
             Ok(serde_norway::Value::Mapping(_)) => Vec::new(),
-            Ok(serde_norway::Value::Null) if text.trim().is_empty() => Vec::new(),
+            Ok(serde_norway::Value::Null) if crate::parsers::yaml_document_is_blank(text) => {
+                Vec::new()
+            }
             Ok(_) => vec![ConfigDiagnostic {
                 path: "$".to_string(),
                 message: "YAML configuration root must be a mapping".to_string(),

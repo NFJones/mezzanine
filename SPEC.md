@@ -6839,13 +6839,14 @@ The top-level configuration object MUST support the following keys:
 - `subagents`
 - `mcp_servers`
 - `auth`
+- `search`
 - `instructions`
 - `hooks`
 - `audit`
 - `extensions`
 
 The `version` key MUST identify the configuration schema version. Mezzanine
-schema version 107 is the current implemented configuration schema version for this
+schema version 108 is the current implemented configuration schema version for this
 specification revision. Implementations MUST reject a configuration file whose
 declared schema version is greater than the newest schema version understood by
 the binary.
@@ -6872,6 +6873,27 @@ settings without adding a `providers.<name>.access_support` table.
 The `106 -> 107` migration MUST advance only the version. An omitted
 `terminal.agent_log_timestamps` MUST inherit `true`; an authored `false`
 remains an opt-out. Authored formats and neighboring settings MUST be preserved.
+
+The `107 -> 108` migration MUST materialize an absent
+`search.default_profile = "duckduckgo"`, including in inline TOML tables.
+It MUST preserve authored selectors, profiles, unrelated values and malformed
+values for validation. It MUST NOT inspect environment or credential stores.
+
+`search` MUST be primary-user-owned and independent of inference provider and
+model selection. Project and live override layers MUST reject the namespace
+even when empty or trusted. Generic mutation and model `config_change` MUST NOT
+modify it. The reserved `duckduckgo` profile MUST NOT be redefined; missing
+selection MUST resolve to it. Credential presence or import MUST NOT select a
+backend. Paid declarations MUST use explicit non-secret references, and
+DuckDuckGo MUST reject credential references. Local `mez config search` commands
+MUST NOT probe vendors or load credential values. A selected profile without
+an executable binding MUST fail explicitly with no HTTP or fallback.
+
+Search inspection, no-op edits, and refused edits MUST NOT publish a config
+migration. A validated edit MUST compare the primary file against the bytes
+or absence observed when planning before publishing. A running session MUST
+keep its installed search registry until configuration is successfully applied;
+a failed or stale reload MUST NOT install its candidate registry.
 
 The `91 -> 92` migration MUST remove every authored
 `frames.window.pills.<name>.style` leaf while preserving all other window-pill

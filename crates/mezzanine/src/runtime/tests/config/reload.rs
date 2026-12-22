@@ -3,6 +3,282 @@
 use super::*;
 use crate::config::CURRENT_CONFIG_SCHEMA_VERSION;
 
+/// A pending project trust decision must not let a non-applied primary reload
+/// replace the installed search selection or advance its generation.
+#[tokio::test(flavor = "current_thread")]
+async fn runtime_reload_with_pending_overlay_preserves_search_selection() {
+    use crate::runtime::{RuntimeSnapshotControlAsyncOutcome, RuntimeSnapshotControlAsyncWorkKind};
+
+    for prepared_path in [false, true] {
+        let mut service = test_runtime_service();
+        let primary = service
+            .attach_primary("primary", true, Size::new(100, 40).unwrap(), 120)
+            .unwrap();
+        let root = temp_root("runtime-reload-search-pending-trust");
+        let path = root.join("config.toml");
+        let initial =
+            "[search]\ndefault_profile = 'work'\n[search.profiles.work]\nbackend = 'duckduckgo'\n";
+        service
+            .replace_config_layers(vec![
+                ConfigLayer {
+                    name: "primary".into(),
+                    path: Some(path.clone()),
+                    format: ConfigFormat::Toml,
+                    scope: ConfigScope::Primary,
+                    trusted: true,
+                    text: initial.into(),
+                },
+                ConfigLayer {
+                    name: "pending-project".into(),
+                    path: None,
+                    format: ConfigFormat::Toml,
+                    scope: ConfigScope::ProjectOverlay,
+                    trusted: false,
+                    text: format!("version = {CURRENT_CONFIG_SCHEMA_VERSION}\n"),
+                },
+            ])
+            .unwrap();
+        fs::write(&path, "[search]\ndefault_profile = 'duckduckgo'\n").unwrap();
+        let generation = service.session.config_generation;
+        let body = r#"{"jsonrpc":"2.0","id":"reload","method":"config/reload","params":{"idempotency_key":"pending-overlay-search"}}"#;
+        let mut connection =
+            crate::control::ControlConnectionState::trusted_existing_client(primary.clone());
+        let reply = if prepared_path {
+            let work = service
+                .prepare_runtime_snapshot_control_async_work(body, &connection)
+                .unwrap()
+                .unwrap();
+            let RuntimeSnapshotControlAsyncWorkKind::ConfigReload { layers, .. } = &work.kind
+            else {
+                panic!("expected configuration reload work");
+            };
+            let prepared = RuntimeSessionService::prepare_runtime_config_reload_async(
+                &work.request,
+                layers.clone(),
+            )
+            .await;
+            service.complete_runtime_snapshot_control_async_work(
+                work,
+                RuntimeSnapshotControlAsyncOutcome::ConfigReload(prepared),
+                &mut connection,
+            )
+        } else {
+            service.dispatch_runtime_control_body(body, &primary)
+        };
+        let response: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(response["result"]["applied"], false, "{reply}");
+        assert!(reply.contains("pending trust"), "{reply}");
+        assert_eq!(service.session.config_generation, generation);
+        assert_eq!(service.config_layers()[0].text, initial);
+        assert!(!service.integration.legacy_search_available());
+
+        fs::remove_file(&path).unwrap();
+        assert_eq!(service.dispatch_runtime_control_body(body, &primary), reply);
+        assert_eq!(service.session.config_generation, generation);
+        assert!(!service.integration.legacy_search_available());
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+/// An idempotent replay returns the original terminal reply without reading or
+/// applying a different on-disk selection.
+#[test]
+fn runtime_direct_reload_replays_only_the_final_search_outcome() {
+    let mut service = test_runtime_service();
+    let primary = service
+        .attach_primary("primary", true, Size::new(100, 40).unwrap(), 120)
+        .unwrap();
+    let root = temp_root("runtime-config-direct-search-replay");
+    let path = root.join("config.toml");
+    let blocked = root.join("blocked.jsonl");
+    let old_audit = "[audit]\nenabled = true\nrequired = true\npath = 'old.jsonl'\n";
+    service.set_config_root(root.clone());
+    service
+        .replace_config_layers(vec![ConfigLayer {
+            name: "primary".into(),
+            path: Some(path.clone()),
+            format: ConfigFormat::Toml,
+            scope: ConfigScope::Primary,
+            trusted: true,
+            text: old_audit.into(),
+        }])
+        .unwrap();
+    let reload = |service: &mut RuntimeSessionService, key: &str| {
+        service.dispatch_runtime_control_body(
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":"{key}","method":"config/reload","params":{{"idempotency_key":"{key}"}}}}"#,
+            ),
+            &primary,
+        )
+    };
+
+    assert!(service.integration.legacy_search_available());
+    fs::write(
+        &path,
+        format!(
+            "{old_audit}[search]\ndefault_profile = 'work'\n[search.profiles.work]\nbackend = 'duckduckgo'\n"
+        ),
+    )
+    .unwrap();
+    let accepted = reload(&mut service, "accepted");
+    assert!(accepted.contains(r#""applied":true"#), "{accepted}");
+    assert!(!service.integration.legacy_search_available());
+    let generation = service.session.config_generation;
+
+    fs::create_dir(&blocked).unwrap();
+    let updated =
+        "[history]\nlines = 11\n[audit]\nenabled = true\nrequired = true\npath = 'blocked.jsonl'\n";
+    fs::write(&path, updated).unwrap();
+    assert_eq!(reload(&mut service, "accepted"), accepted);
+    assert_eq!(service.session.config_generation, generation);
+    assert!(!service.integration.legacy_search_available());
+
+    let refused = reload(&mut service, "refused");
+    let error: serde_json::Value = serde_json::from_str(&refused).unwrap();
+    assert!(error["error"].is_object(), "{refused}");
+    assert_eq!(service.terminal_history_limit(), 11);
+    assert!(!service.integration.legacy_search_available());
+    fs::remove_dir(&blocked).unwrap();
+    service.apply_runtime_config_layers().unwrap();
+    assert!(!service.integration.legacy_search_available());
+    assert_eq!(reload(&mut service, "refused"), refused);
+    assert!(!service.integration.legacy_search_available());
+
+    let recovered = reload(&mut service, "recovered");
+    assert!(recovered.contains(r#""applied":true"#), "{recovered}");
+    assert!(service.integration.legacy_search_available());
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// A refused completion audit cannot publish search selection, even if the
+/// general configuration layers were already projected by the reload.
+#[tokio::test(flavor = "current_thread")]
+async fn runtime_prepared_reload_keeps_search_selection_until_audit_succeeds() {
+    use crate::runtime::{RuntimeSnapshotControlAsyncOutcome, RuntimeSnapshotControlAsyncWorkKind};
+
+    let mut service = test_runtime_service();
+    let primary = service
+        .attach_primary("primary", true, Size::new(100, 40).unwrap(), 120)
+        .unwrap();
+    let root = temp_root("runtime-config-reload-search-audit");
+    let path = root.join("config.toml");
+    let blocked = root.join("new-audit.jsonl");
+    fs::create_dir(&blocked).unwrap();
+    service.set_config_root(root.clone());
+    service
+        .replace_config_layers(vec![ConfigLayer {
+            name: "primary".to_string(),
+            path: Some(path.clone()),
+            format: ConfigFormat::Toml,
+            scope: ConfigScope::Primary,
+            trusted: true,
+            text: "[search]\ndefault_profile = 'work'\n[search.profiles.work]\nbackend = 'duckduckgo'\n[audit]\nenabled = true\nrequired = true\npath = 'old-audit.jsonl'\n".into(),
+        }])
+        .unwrap();
+    fs::write(
+        &path,
+        "[search]\ndefault_profile = 'duckduckgo'\n[audit]\nenabled = true\nrequired = true\npath = 'new-audit.jsonl'\n",
+    )
+    .unwrap();
+    assert!(!service.integration.legacy_search_available());
+
+    let mut connection = crate::control::ControlConnectionState::trusted_existing_client(primary);
+    for (key, accepted) in [("first", false), ("repaired", true)] {
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","id":"{key}","method":"config/reload","params":{{"idempotency_key":"{key}"}}}}"#
+        );
+        let work = service
+            .prepare_runtime_snapshot_control_async_work(&body, &connection)
+            .unwrap()
+            .unwrap();
+        let RuntimeSnapshotControlAsyncWorkKind::ConfigReload { layers, .. } = &work.kind else {
+            panic!("expected configuration reload work");
+        };
+        let prepared = RuntimeSessionService::prepare_runtime_config_reload_async(
+            &work.request,
+            layers.clone(),
+        )
+        .await
+        .unwrap();
+        let reply = service.complete_runtime_snapshot_control_async_work(
+            work,
+            RuntimeSnapshotControlAsyncOutcome::ConfigReload(Ok(prepared)),
+            &mut connection,
+        );
+        assert_eq!(reply.contains(r#""result":"#), accepted, "{reply}");
+        assert_eq!(service.integration.legacy_search_available(), accepted);
+        if !accepted {
+            let original_audit = fs::read_to_string(root.join("old-audit.jsonl")).unwrap();
+            assert!(original_audit.contains(r#""outcome":"started""#));
+            fs::remove_dir(&blocked).unwrap();
+        }
+    }
+    let audit = fs::read_to_string(blocked).unwrap();
+    assert!(audit.contains(r#""outcome":"projected""#), "{audit}");
+    assert!(!audit.contains(r#""outcome":"applied""#), "{audit}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn runtime_prepared_reload_rejects_same_generation_search_layer_change() {
+    use crate::runtime::{RuntimeSnapshotControlAsyncOutcome, RuntimeSnapshotControlAsyncWorkKind};
+
+    let mut service = test_runtime_service();
+    let primary = service
+        .attach_primary("primary", true, Size::new(100, 40).unwrap(), 120)
+        .unwrap();
+    let root = temp_root("runtime-config-reload-search-drift");
+    let path = root.join("config.toml");
+    let layer = |text: &str| ConfigLayer {
+        name: "primary".to_string(),
+        path: Some(path.clone()),
+        format: ConfigFormat::Toml,
+        scope: ConfigScope::Primary,
+        trusted: true,
+        text: text.to_string(),
+    };
+    service
+        .replace_config_layers(vec![layer("[history]\nlines = 4\n")])
+        .unwrap();
+    fs::write(&path, "[history]\nlines = 2\n").unwrap();
+    let generation = service.session.config_generation;
+    let mut connection = crate::control::ControlConnectionState::trusted_existing_client(primary);
+    let work = service
+        .prepare_runtime_snapshot_control_async_work(
+            r#"{"jsonrpc":"2.0","id":"reload","method":"config/reload","params":{"idempotency_key":"same-generation-search"}}"#,
+            &connection,
+        )
+        .unwrap()
+        .unwrap();
+    let RuntimeSnapshotControlAsyncWorkKind::ConfigReload { layers, .. } = &work.kind else {
+        panic!("expected configuration reload work");
+    };
+    let prepared =
+        RuntimeSessionService::prepare_runtime_config_reload_async(&work.request, layers.clone())
+            .await
+            .unwrap();
+
+    let installed = layer(
+        "[history]\nlines = 9\n[search]\ndefault_profile = 'work'\n[search.profiles.work]\nbackend = 'duckduckgo'\n",
+    );
+    service
+        .replace_config_layers(vec![installed.clone()])
+        .unwrap();
+    assert_eq!(service.session.config_generation, generation);
+    assert!(!service.integration.legacy_search_available());
+    let reply = service.complete_runtime_snapshot_control_async_work(
+        work,
+        RuntimeSnapshotControlAsyncOutcome::ConfigReload(Ok(prepared)),
+        &mut connection,
+    );
+    assert!(reply.contains("source layers changed"), "{reply}");
+    assert_eq!(service.config_layers(), &[installed]);
+    assert_eq!(service.terminal_history_limit(), 9);
+    assert!(!service.integration.legacy_search_available());
+    assert_eq!(service.session.config_generation, generation);
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// Verifies runtime config reload reloads layers and applies live policy.
 ///
 /// This regression scenario documents the behavior being protected so a
@@ -65,7 +341,8 @@ fn runtime_config_reload_reloads_layers_and_applies_live_policy() {
     assert!(audit.contains(r#""event_type":"configuration""#), "{audit}");
     assert!(audit.contains(r#""action":"reload""#), "{audit}");
     assert!(audit.contains(r#""outcome":"started""#), "{audit}");
-    assert!(audit.contains(r#""outcome":"applied""#), "{audit}");
+    assert!(audit.contains(r#""outcome":"projected""#), "{audit}");
+    assert!(!audit.contains(r#""outcome":"applied""#), "{audit}");
     assert!(audit.contains(r#""event_type":"permission""#), "{audit}");
     assert!(
         audit.contains(r#""permission_id":"permissions.approval_policy""#),

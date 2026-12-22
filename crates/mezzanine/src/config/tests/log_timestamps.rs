@@ -26,6 +26,7 @@ fn log_timestamp_format_migration_keeps_true_neighbors_and_invalid_authored_valu
                 let plan = migrate_config_text(format, &text).unwrap();
                 let mut expected = original;
                 expected["version"] = serde_json::json!(CURRENT_CONFIG_SCHEMA_VERSION);
+                expected["search"] = serde_json::json!({"default_profile": "duckduckgo"});
                 assert_eq!(
                     parse_config_json_value(format, &plan.text).unwrap(),
                     expected
@@ -415,6 +416,7 @@ fn log_timestamps_default_change_migration_preserves_presence_in_all_formats() {
             assert_eq!(plan.from_version, 106);
             assert!(plan.changed);
             original["version"] = serde_json::json!(CURRENT_CONFIG_SCHEMA_VERSION);
+            original["search"] = serde_json::json!({"default_profile": "duckduckgo"});
             assert_eq!(
                 parse_config_json_value(format, &plan.text).unwrap(),
                 original

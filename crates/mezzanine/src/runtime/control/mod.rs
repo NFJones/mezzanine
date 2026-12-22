@@ -15,7 +15,7 @@ pub(crate) mod agent_lifecycle;
 mod approval;
 mod component;
 mod configuration;
-pub(crate) use configuration::StagedAuditRestore;
+pub(crate) use configuration::{ProjectedConfigReload, StagedAuditRestore};
 mod context;
 mod context_records;
 mod copilot_paired_wire;

@@ -1088,6 +1088,8 @@ pub(crate) struct RuntimePreparedConfigReload {
     pub effective: crate::config::EffectiveConfig,
     /// Structured configuration prepared for runtime subsystem projection.
     pub structured: serde_json::Value,
+    /// The protocol permits applying these layers, not merely reporting diagnostics.
+    pub apply: bool,
     /// JSON result payload produced from the refreshed layers.
     pub result: String,
     /// No layer changed settings outside the primary audit enablement/destination.

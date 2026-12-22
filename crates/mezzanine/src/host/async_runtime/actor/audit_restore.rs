@@ -2,8 +2,9 @@
 
 use super::{AsyncRuntimeRequest, AsyncRuntimeSessionActor, RuntimeSnapshotControlAsyncOutcome};
 use crate::error::MezError;
-use crate::runtime::StagedAuditRestore;
+use crate::runtime::{ProjectedConfigReload, StagedAuditRestore};
 use crate::security::audit::{AuditAppendReceipt, AuditAppendWork};
+use std::collections::VecDeque;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -52,15 +53,20 @@ impl Drop for AuditBatchObservation {
 }
 
 pub(in crate::host::async_runtime) struct PendingAuditRestore {
-    pub(super) staged: StagedAuditRestore,
-    pub(super) append: AuditAppendWork,
+    pub(super) staged: AuditReloadSettlement,
+    pub(super) appends: VecDeque<(AuditAppendReceipt, AuditAppendWork)>,
     pub(super) continuation: AsyncRuntimeRequest,
+}
+
+pub(super) enum AuditReloadSettlement {
+    Restore(StagedAuditRestore),
+    Publish(Box<ProjectedConfigReload>),
 }
 
 impl std::fmt::Debug for PendingAuditRestore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PendingAuditRestore")
-            .field("receipt", self.staged.receipt())
+            .field("pending_appends", &self.appends.len())
             .finish_non_exhaustive()
     }
 }
@@ -69,7 +75,8 @@ impl AsyncRuntimeSessionActor {
     pub(super) fn audit_restore_receipt(&self) -> Option<AuditAppendReceipt> {
         self.audit_restore
             .as_ref()
-            .map(|pending| pending.staged.receipt().clone())
+            .and_then(|pending| pending.appends.front())
+            .map(|(receipt, _)| receipt.clone())
     }
 
     pub(super) fn poll_audit_restore(&mut self) -> Option<AsyncRuntimeRequest> {
@@ -80,14 +87,13 @@ impl AsyncRuntimeSessionActor {
                 "an earlier audit write has no proven outcome; restoration refused",
             )));
         }
-        if !self
-            .audit_restore
-            .as_ref()?
-            .staged
-            .receipt()
-            .worker_joined()
-        {
-            return None;
+        let pending = self.audit_restore.as_mut()?;
+        while let Some((receipt, _)) = pending.appends.front() {
+            if !receipt.worker_joined() {
+                return None;
+            }
+            self.side_effect_routes.remove_audit_restore(receipt);
+            pending.appends.pop_front();
         }
         self.finish_audit_restore(Ok(()))
     }
@@ -99,26 +105,31 @@ impl AsyncRuntimeSessionActor {
         let PendingAuditRestore {
             staged,
             mut continuation,
-            ..
+            appends,
         } = *self.audit_restore.take()?;
-        self.side_effect_routes.remove_audit_restore();
+        for (receipt, append) in appends {
+            self.side_effect_routes.remove_audit_restore(&receipt);
+            if let Err(error) = &disposition {
+                append.fail_unstarted_delivery(error.clone());
+            }
+        }
         let AsyncRuntimeRequest::CompleteSnapshotControlInput {
             work,
             outcome,
             reply,
+            caller_lifetime,
             ..
         } = &mut continuation
         else {
             unreachable!("audit restoration retains a reload continuation");
         };
-        let RuntimeSnapshotControlAsyncOutcome::ConfigReload(Ok(prepared)) = std::mem::replace(
-            outcome.as_mut(),
-            RuntimeSnapshotControlAsyncOutcome::AuditRestoreReply(String::new()),
-        ) else {
-            unreachable!("audit restoration retains the original candidate");
-        };
         let disposition = disposition.and_then(|()| {
-            if reply.is_closed() || self.message_custody_shutdown_pending() {
+            if reply.is_closed()
+                || caller_lifetime
+                    .as_ref()
+                    .is_some_and(|lifetime| lifetime.has_changed().is_err())
+                || self.message_custody_shutdown_pending()
+            {
                 Err(MezError::conflict(
                     "audit restoration caller or runtime has closed",
                 ))
@@ -126,9 +137,23 @@ impl AsyncRuntimeSessionActor {
                 Ok(())
             }
         });
-        let body =
-            self.service
-                .complete_required_audit_restore(work, prepared, staged, disposition);
+        let body = match staged {
+            AuditReloadSettlement::Restore(staged) => {
+                let RuntimeSnapshotControlAsyncOutcome::ConfigReload(Ok(prepared)) =
+                    std::mem::replace(
+                        outcome.as_mut(),
+                        RuntimeSnapshotControlAsyncOutcome::AuditRestoreReply(String::new()),
+                    )
+                else {
+                    unreachable!("audit restoration retains the original candidate");
+                };
+                self.service
+                    .complete_required_audit_restore(work, prepared, staged, disposition)
+            }
+            AuditReloadSettlement::Publish(projected) => self
+                .service
+                .finish_projected_config_reload(work, *projected, disposition),
+        };
         **outcome = RuntimeSnapshotControlAsyncOutcome::AuditRestoreReply(body);
         Some(continuation)
     }
@@ -137,14 +162,15 @@ impl AsyncRuntimeSessionActor {
         let Some(pending) = &self.audit_restore else {
             return;
         };
-        let error = pending
-            .append
-            .retire_audit_restore()
-            .await
-            .err()
-            .unwrap_or_else(|| {
-                MezError::conflict("runtime stopped before audit restoration could be installed")
-            });
+        let mut physical_error = None;
+        for (_, append) in &pending.appends {
+            if let Err(error) = append.retire_audit_restore().await {
+                physical_error.get_or_insert(error);
+            }
+        }
+        let error = physical_error.unwrap_or_else(|| {
+            MezError::conflict("runtime stopped before audit restoration could be installed")
+        });
         if let Some(AsyncRuntimeRequest::CompleteSnapshotControlInput { reply, .. }) =
             self.finish_audit_restore(Err(error.clone()))
         {

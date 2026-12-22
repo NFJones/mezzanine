@@ -172,6 +172,12 @@ async fn run_host_serve<W: Write>(
     let iroh_policy = crate::runtime::runtime_iroh_transport_policy_from_config(&structured)?;
     let mut iroh = HostIrohRuntime::bind(paths.root(), iroh_policy).await?;
     let audit_log = crate::runtime::runtime_audit_log_from_config(&structured, Some(paths.root()))?;
+    if let Some(audit) = &audit_log {
+        audit.validate_config_destinations(
+            Some(paths.root()),
+            layers.iter().filter_map(|layer| layer.path.as_deref()),
+        )?;
+    }
     let server = HostServer::bind_with_ownership(
         HostServerConfig {
             runtime_root,

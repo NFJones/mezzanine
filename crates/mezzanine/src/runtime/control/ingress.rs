@@ -316,6 +316,13 @@ impl RuntimeSessionService {
             }));
         }
         let kind = if is_config_reload {
+            if let Err(error) = self.reserve_runtime_reload(&request, &caller_client_id) {
+                return Some(Err(runtime_json_rpc_error(
+                    &request.id,
+                    error.kind(),
+                    error.message(),
+                )));
+            }
             #[cfg(test)]
             let (preparation_started, preparation_release) =
                 self.integration.config_reload_preparation_probe();
@@ -395,7 +402,9 @@ impl RuntimeSessionService {
             );
         }
         if let RuntimeSnapshotControlAsyncWorkKind::ConfigReload {
-            config_generation, ..
+            config_generation,
+            layers,
+            ..
         } = &work.kind
         {
             if let RuntimeSnapshotControlAsyncOutcome::AuditRestoreReply(body) = outcome {
@@ -410,15 +419,20 @@ impl RuntimeSessionService {
             };
             // Preparation runs off-actor; the requesting client may no longer
             // be attached when its candidate comes back for adoption.
-            if let Some(reply) =
-                self.runtime_reload_early_reply(&work.request, &work.caller_client_id)
+            if let Err(error) =
+                authorize_control_request(&self.session, &work.caller_client_id, &work.request)
             {
-                return reply;
+                return self.remember_runtime_reload_refusal(
+                    &work.request,
+                    &work.caller_client_id,
+                    error,
+                );
             }
-            return self.complete_runtime_config_reload_async_work(
+            return self.complete_runtime_config_reload(
                 &work.request,
                 &work.caller_client_id,
                 *config_generation,
+                layers,
                 outcome,
             );
         }
