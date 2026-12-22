@@ -2,8 +2,8 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import test from "node:test";
-import { createPiStreamExtension } from "../crates/mezzanine/src/integrations/bootstrap/pi_extension.mjs";
-import { registerInheritedObserver, acquireProcessObserverChannel } from "../crates/mezzanine/src/integrations/bootstrap/pi_entry.mjs";
+import { createPiStreamExtension } from "../crates/mez-harness-adapters/src/pi_extension.mjs";
+import { registerInheritedObserver, acquireProcessObserverChannel } from "../crates/mez-harness-adapters/src/pi_entry.mjs";
 
 test("same-session reload retains a process channel and fences the old observer", () => {
   const stream = new EventEmitter();

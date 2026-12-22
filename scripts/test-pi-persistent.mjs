@@ -2,7 +2,7 @@
  * is fabricated: injectable clients test only neutral projection/queue ownership. */
 import assert from "node:assert/strict";
 import test from "node:test";
-import { registerOrdinaryPiObserver } from "../crates/mezzanine/src/integrations/bootstrap/pi_persistent.mjs";
+import { registerOrdinaryPiObserver } from "../crates/mez-harness-adapters/src/pi_persistent.mjs";
 
 const env = { MEZ: "/tmp/fixture.sock\x1fsession=a\x1fwindow=@1\x1fpane=%1\x1fprotocol=mez-control/1", MEZ_PANE: "%1" };
 
@@ -10,12 +10,14 @@ const env = { MEZ: "/tmp/fixture.sock\x1fsession=a\x1fwindow=@1\x1fpane=%1\x1fpr
 function clients() {
   const records = [];
   const create = options => {
-    const record = { options, events: [], opens: 0, detached: false };
+    const record = { options, events: [], opens: 0, disconnected: false, detached: false };
     records.push(record);
     return {
-      async start() { record.opens++; return true; },
+      async start() { record.opens++; record.disconnected = false; return true; },
+      status() { return { phase: record.opens && !record.disconnected ? "enrolled" : "connection-lost" }; },
       async piObservation(event) { record.events.push({ ...event }); return { delivered: true }; },
       successor(instance) { return create({ ...options, instance, predecessor: "fixture" }); },
+      disconnect() { record.disconnected = true; },
       detach() { record.detached = true; },
     };
   };
@@ -86,6 +88,49 @@ test("reload successor and new/resume/fork handoffs are ordered and old closures
     assert.equal(records.at(-1).options.session, next);
     assert.deepEqual(records.at(-1).events, [{ type: "session_start", reason }]);
     session = next;
+  }
+});
+
+test("reload disconnects without a successor and never enrolls a mismatched session", async () => {
+  const owner = {};
+  const { records, create } = clients();
+  const old = load(owner, create);
+  old({ type: "session_start", reason: "startup" });
+  await owner.tail;
+  old({ type: "session_shutdown", reason: "reload" });
+  await owner.tail;
+  assert.equal(records[0].disconnected, true);
+  assert.equal(records[0].detached, false, "exact predecessor must remain recoverable");
+  const successor = load(owner, create);
+  successor({ type: "session_start", reason: "reload" }, "unrelated");
+  await owner.tail;
+  assert.equal(records.length, 1);
+  assert.equal(owner.lease, undefined);
+  assert.equal(records[0].opens, 1);
+  successor({ type: "session_start", reason: "reload" });
+  await owner.tail;
+  assert.equal(records[0].opens, 1, "known predecessor was unnecessarily re-enrolled");
+  assert.equal(records[0].detached, true);
+  old({ type: "session_shutdown", reason: "quit" });
+  successor({ type: "agent_start" });
+  await owner.tail;
+  assert.deepEqual(records[1].events, [{ type: "session_start", reason: "reload" }, { type: "agent_start" }]);
+});
+
+test("fresh Pi presentations do not inherit a previous session's usage gap", async () => {
+  for (const [reason, next] of [["new", "session-b"], ["resume", "session-a"], ["fork", "branch"]]) {
+    const owner = {};
+    const { records, create } = clients();
+    const emit = load(owner, create);
+    emit({ type: "session_start", reason: "startup" });
+    await owner.tail;
+    emit({ type: "session_compact", compactionEntry: { usage: {} } });
+    await owner.tail;
+    assert.deepEqual(records[0].events.at(-1), { type: "usage_gap", reason: "response-correlation" });
+    emit({ type: "session_shutdown", reason });
+    emit({ type: "session_start", reason }, next);
+    await owner.tail;
+    assert.deepEqual(records[1].events, [{ type: "session_start", reason }]);
   }
 });
 
@@ -162,6 +207,72 @@ test("lost replacement reply retains exact attempted instance for next genuine r
   assert.equal(records[2].options.from, records[1].options.instance);
   assert.equal(records[1].detached, true);
   assert.deepEqual(records[2].facts, [{ type: "session_start", reason: "reload" }]);
+});
+
+for (const gapAt of ["startup", "failed-retry"]) test(`two failed reloads retain the exact source and ${gapAt} gap`, async () => {
+  const owner = {};
+  const records = [];
+  const create = options => {
+    const record = { options, attempts: 0, facts: [], disposed: false };
+    records.push(record);
+    return {
+      async start() { return ++record.attempts > 2 || records.indexOf(record) !== 1; },
+      async piObservation(fact) { record.facts.push(fact); return { delivered: true }; },
+      successor(instance) { return create({ ...options, instance, predecessor: options.instance }); },
+      disconnect() {}, detach() { record.disposed = true; },
+    };
+  };
+  let emit = load(owner, create);
+  emit({ type: "session_start", reason: "startup" });
+  await owner.tail;
+  const gap = { type: "session_compact", compactionEntry: { usage: {} } };
+  if (gapAt === "startup") { emit(gap); await owner.tail; }
+  for (const [expectedClients, failed, retry] of [[2, true, false], [2, true, true], [3, false, false]]) {
+    emit({ type: "session_shutdown", reason: "reload" });
+    emit = load(owner, create);
+    emit({ type: "session_start", reason: "reload" });
+    if (retry && gapAt === "failed-retry") emit(gap);
+    await owner.tail;
+    assert.equal(records.length, expectedClients);
+    assert.equal(owner.lease.failed, failed);
+  }
+  assert.equal(records[1].attempts, 3);
+  assert.equal(records[1].disposed, true);
+  assert.equal(records[2].options.predecessor, records[1].options.instance);
+  assert.deepEqual(records[2].facts, [{ type: "session_start", reason: "reload" },
+    { type: "usage_gap", reason: "response-correlation" }]);
+});
+
+test("reload recovers a pending reconnect even after the first enrollment was acknowledged", async () => {
+  const owner = {};
+  const records = [];
+  const create = options => {
+    const record = { starts: 0, pending: false, generation: 1, options };
+    records.push(record);
+    return {
+      async start() { if (record.pending) record.generation++; record.pending = false; record.starts++; return true; },
+      hasPendingEnrollment() { return record.pending; },
+      async piObservation(fact) {
+        if (fact.type === "agent_start") { record.pending = true; return { delivered: false }; }
+        return { delivered: true };
+      },
+      successor(instance) { return create({ ...options, instance, predecessor: record.generation }); },
+      disconnect() {}, detach() {},
+    };
+  };
+  const original = load(owner, create);
+  original({ type: "session_start", reason: "startup" });
+  await owner.tail;
+  original({ type: "agent_start" }); // The reconnect committed but its reply was lost.
+  await owner.tail;
+  assert.equal(records[0].pending, true);
+  original({ type: "session_shutdown", reason: "reload" });
+  const next = load(owner, create);
+  next({ type: "session_start", reason: "reload" });
+  await owner.tail;
+  assert.equal(records[0].starts, 2);
+  assert.equal(records[1].options.predecessor, 2);
+  assert.equal(owner.lease.failed, false);
 });
 
 test("bounded callback queue loses telemetry without vendor mutation or unbounded facts", async () => {

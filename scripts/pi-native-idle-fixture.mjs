@@ -16,7 +16,8 @@ for (const key of ["PI_CODING_AGENT_DIR", "MEZ_HARNESS_SESSION", "MEZ_HARNESS_OB
   assert(process.env[key] === undefined, "activation input supplied");
 const home = process.env.HOME;
 const mode = readFileSync(join(home, "idle-mode"), "utf8");
-assert(["eof", "exit"].includes(mode));
+assert(["eof", "exit", "reload", "reload-mismatch"].includes(mode));
+const reload = mode.startsWith("reload");
 const root = join(home, ".pi", "agent", "extensions");
 const factories = [];
 for (const child of readdirSync(root, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
@@ -30,18 +31,21 @@ for (const child of readdirSync(root, { withFileTypes: true }).sort((a, b) => a.
   }
 }
 assert(factories.length === 1, "installed package entry unavailable");
-const handlers = new Map();
-for (const factory of factories) factory(new Proxy({ on(type, callback) { handlers.set(type, callback); } }, {
-  get(target, key) { assert(key === "on", "vendor mutation API accessed"); return target[key]; },
-}));
-assert(globalThis[ownerKey] === undefined, "factory opened resources");
 let callbacks = 0;
-const emit = event => {
-  callbacks++;
-  const before = JSON.stringify(event);
-  assert.equal(handlers.get(event.type)?.(event, { sessionManager: { getSessionId: () => "idle-session" } }), undefined);
-  assert.equal(JSON.stringify(event), before);
+const load = () => {
+  const handlers = new Map();
+  for (const factory of factories) factory(new Proxy({ on(type, callback) { handlers.set(type, callback); } }, {
+    get(target, key) { assert(key === "on", "vendor mutation API accessed"); return target[key]; },
+  }));
+  return (event, session = "idle-session") => {
+    callbacks++;
+    const before = JSON.stringify(event);
+    assert.equal(handlers.get(event.type)?.(event, { sessionManager: { getSessionId: () => session } }), undefined);
+    assert.equal(JSON.stringify(event), before);
+  };
 };
+const emit = load();
+assert(globalThis[ownerKey] === undefined, "factory opened resources");
 const settle = async () => {
   const owner = globalThis[ownerKey];
   assert(owner?.tail);
@@ -89,7 +93,16 @@ try {
   assert.equal(owner.client.status().epoch, initial.epoch);
   assert.equal(owner.client.status().usage, "unavailable-source-continuity");
   await checkpoint("renewed");
-  if (mode === "eof") {
+  if (reload) {
+    const previous = owner.client;
+    emit({ type: "session_shutdown", reason: "reload" });
+    if (mode === "reload-mismatch") load()({ type: "session_start", reason: "reload" }, "unrelated-session");
+    await settle();
+    assert.equal(owner.client, previous);
+    assert.equal(owner.lease, undefined);
+    assert.equal(previous.status().phase, "connection-lost");
+    await checkpoint("disconnected");
+  } else if (mode === "eof") {
     const deadline = Date.now() + 5000;
     while (owner.client.status().phase !== "connection-lost") {
       assert(Date.now() < deadline, "real observer EOF was not observed");
@@ -99,10 +112,10 @@ try {
     await checkpoint("disconnected");
     assert.equal(owner.client.status().phase, "connection-lost");
   }
-  assert.equal(callbacks, initialCallbacks);
+  assert.equal(callbacks, initialCallbacks + (reload ? (mode === "reload-mismatch" ? 2 : 1) : 0));
   publish("idle-result", JSON.stringify({ complete: true, mode, callbacks,
     run: initial.run, epoch: initial.epoch, phase: owner.client.status().phase,
-    usage: owner.client.status().usage, sdk_shutdown: false }));
+    usage: owner.client.status().usage, sdk_shutdown: reload }));
   process.stdout.write("PI_IDLE_OFFLINE_COMPLETE\n");
 } catch {
   // Failure is explicit without private callback/transport values in output.

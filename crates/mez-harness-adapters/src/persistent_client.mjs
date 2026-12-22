@@ -571,6 +571,8 @@ export function createPersistentTelemetryClient(options) {
     return unavailable(reason);
   };
   return Object.freeze({ start: () => closing ? Promise.resolve(false) : start(), ...accounting,
+    // Only the fact of an unsettled exact enrollment is visible to Pi reload.
+    hasPendingEnrollment() { return pendingEnrollment !== undefined; },
     status() { return Object.freeze({ phase, usage: opencodeReported
         ? "completed-message-external-reported" : accounting.accountingStatus(),
       run: handle?.run, epoch: handle?.epoch, sourceEnd: endState }); },

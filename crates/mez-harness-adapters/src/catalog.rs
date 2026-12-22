@@ -247,15 +247,18 @@ pub fn compiled_history(manifest: &installer::Manifest) -> Vec<installer::Manife
     {
         return Vec::new();
     }
-    let current_pi = manifest.harness == "pi"
-        && (*manifest == pi_artifact::candidate_manifest()
-            || *manifest == pi_artifact::historical_client_manifest()
-            || *manifest == pi_artifact::historical_redisclosure_manifest()
-            || *manifest == pi_artifact::historical_auxiliary_manifest()
-            || *manifest == pi_artifact::historical_receipt_manifest()
-            || *manifest == pi_artifact::historical_bounded_end_manifest()
-            || *manifest == pi_artifact::historical_one_shot_end_manifest()
-            || *manifest == pi_artifact::historical_end_manifest());
+    let latest_pi = manifest.harness == "pi" && *manifest == pi_artifact::candidate_manifest();
+    let pi_reload_history = latest_pi
+        || (manifest.harness == "pi" && *manifest == pi_artifact::historical_reload_manifest());
+    let current_pi = pi_reload_history
+        || (manifest.harness == "pi"
+            && (*manifest == pi_artifact::historical_client_manifest()
+                || *manifest == pi_artifact::historical_redisclosure_manifest()
+                || *manifest == pi_artifact::historical_auxiliary_manifest()
+                || *manifest == pi_artifact::historical_receipt_manifest()
+                || *manifest == pi_artifact::historical_bounded_end_manifest()
+                || *manifest == pi_artifact::historical_one_shot_end_manifest()
+                || *manifest == pi_artifact::historical_end_manifest()));
     let revision10_pi =
         manifest.harness == "pi" && *manifest == pi_artifact::historical_usage_manifest();
     let revision11_pi =
@@ -390,59 +393,29 @@ pub fn compiled_history(manifest: &installer::Manifest) -> Vec<installer::Manife
         if current_pi {
             history.insert(0, pi_artifact::historical_resume_manifest());
         }
-        if manifest.harness == "pi"
-            && (*manifest == pi_artifact::candidate_manifest()
-                || *manifest == pi_artifact::historical_client_manifest()
-                || *manifest == pi_artifact::historical_redisclosure_manifest()
-                || *manifest == pi_artifact::historical_auxiliary_manifest()
-                || *manifest == pi_artifact::historical_receipt_manifest()
-                || *manifest == pi_artifact::historical_bounded_end_manifest()
-                || *manifest == pi_artifact::historical_one_shot_end_manifest())
-        {
+        if current_pi && manifest.revision > 13 {
             history.insert(0, pi_artifact::historical_end_manifest());
         }
-        if manifest.harness == "pi"
-            && (*manifest == pi_artifact::candidate_manifest()
-                || *manifest == pi_artifact::historical_client_manifest()
-                || *manifest == pi_artifact::historical_redisclosure_manifest()
-                || *manifest == pi_artifact::historical_auxiliary_manifest()
-                || *manifest == pi_artifact::historical_receipt_manifest()
-                || *manifest == pi_artifact::historical_bounded_end_manifest())
-        {
+        if current_pi && manifest.revision > 14 {
             history.insert(0, pi_artifact::historical_one_shot_end_manifest());
         }
-        if manifest.harness == "pi"
-            && (*manifest == pi_artifact::candidate_manifest()
-                || *manifest == pi_artifact::historical_client_manifest()
-                || *manifest == pi_artifact::historical_redisclosure_manifest()
-                || *manifest == pi_artifact::historical_auxiliary_manifest()
-                || *manifest == pi_artifact::historical_receipt_manifest())
-        {
+        if current_pi && manifest.revision > 15 {
             history.insert(0, pi_artifact::historical_bounded_end_manifest());
         }
-        if manifest.harness == "pi"
-            && (*manifest == pi_artifact::candidate_manifest()
-                || *manifest == pi_artifact::historical_client_manifest()
-                || *manifest == pi_artifact::historical_redisclosure_manifest()
-                || *manifest == pi_artifact::historical_auxiliary_manifest())
-        {
+        if current_pi && manifest.revision > 16 {
             history.insert(0, pi_artifact::historical_receipt_manifest());
         }
-        if manifest.harness == "pi"
-            && (*manifest == pi_artifact::candidate_manifest()
-                || *manifest == pi_artifact::historical_client_manifest()
-                || *manifest == pi_artifact::historical_redisclosure_manifest())
-        {
+        if current_pi && manifest.revision > 17 {
             history.insert(0, pi_artifact::historical_auxiliary_manifest());
         }
-        if manifest.harness == "pi"
-            && (*manifest == pi_artifact::candidate_manifest()
-                || *manifest == pi_artifact::historical_client_manifest())
-        {
+        if current_pi && manifest.revision > 18 {
             history.insert(0, pi_artifact::historical_redisclosure_manifest());
         }
-        if manifest.harness == "pi" && *manifest == pi_artifact::candidate_manifest() {
+        if pi_reload_history {
             history.insert(0, pi_artifact::historical_client_manifest());
+        }
+        if latest_pi {
+            history.insert(0, pi_artifact::historical_reload_manifest());
         }
         if opencode_history {
             history.insert(

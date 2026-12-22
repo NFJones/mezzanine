@@ -2,9 +2,9 @@
  * no transcripts, credentials, vendor execution or provider requests. */
 import assert from "node:assert/strict";
 import test from "node:test";
-import { normalizePiUsage, projectPiUsage, createPiUsageObserver } from "../crates/mezzanine/src/integrations/bootstrap/pi_usage.mjs";
-import { createRequestAccountingClient } from "../crates/mezzanine/src/integrations/bootstrap/request_accounting.mjs";
-import { registerOrdinaryPiObserver } from "../crates/mezzanine/src/integrations/bootstrap/pi_persistent.mjs";
+import { normalizePiUsage, projectPiUsage, createPiUsageObserver } from "../crates/mez-harness-adapters/src/pi_usage.mjs";
+import { createRequestAccountingClient } from "../crates/mez-harness-adapters/src/request_accounting.mjs";
+import { registerOrdinaryPiObserver } from "../crates/mez-harness-adapters/src/pi_persistent.mjs";
 
 const usage = () => ({ input: 5, output: 7, cacheRead: 2, cacheWrite: 3 });
 const message = () => ({ role: "assistant", provider: "provider", model: "requested", responseModel: "actual", stopReason: "stop", usage: usage() });

@@ -49,6 +49,14 @@ pub fn manifest() -> Manifest {
     manifest
         .entries
         .extend(super::persistent_client::entries("plugins/mezzanine"));
+    // Preserve the shipped OpenCode transport independently of Pi reload changes.
+    for entry in &mut manifest.entries {
+        if entry.path == "plugins/mezzanine/persistent_client.mjs" {
+            entry.artifact = Artifact::File {
+                bytes: include_bytes!("history/persistent_client_v16.mjs").to_vec(),
+            };
+        }
+    }
     manifest
 }
 

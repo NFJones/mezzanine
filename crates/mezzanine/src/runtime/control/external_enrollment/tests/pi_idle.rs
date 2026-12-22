@@ -355,9 +355,10 @@ fn bootstrap(helper: &std::path::Path, home: &std::path::Path) {
 
 /// Composes CLI, native callback delivery, exact timer ownership and lifetime
 /// changes while retaining one concrete observer adapter until the tested EOF.
-async fn qualify(eof: bool) {
+async fn qualify(mode: &str) {
     use std::os::unix::fs::PermissionsExt;
-    let mode = if eof { "eof" } else { "exit" };
+    let eof = mode != "exit";
+    let reload = matches!(mode, "reload" | "reload-mismatch");
     let node = std::path::PathBuf::from(
         std::env::var_os("MEZ_TEST_NODE_BINARY").expect("explicit already-installed Node path"),
     );
@@ -564,12 +565,48 @@ async fn qualify(eof: bool) {
         "silent producer queued traffic or closed before the intentional boundary"
     );
     if eof {
-        // Actual adapter drop/transport shutdown: a retained origin is NOT an
-        // observer. Keep producer/root alive to isolate this lifetime boundary.
-        io.shutdown().await.unwrap();
+        if reload {
+            // Serve the real shutdown on the same adapter; the producer closes it.
+            let (handle, actor) =
+                AsyncRuntimeSessionActor::new(service, AsyncRuntimeActorConfig::default()).unwrap();
+            let task = tokio::spawn(actor.run());
+            release(&home, "renewed");
+            let served = tokio::time::timeout(
+                Duration::from_secs(10),
+                serve_authenticated_async_runtime_control_connection_loop_with_snapshots(
+                    &mut io,
+                    AuthenticatedPeer::unix_user(uid),
+                    &handle,
+                    &mut connection,
+                    AsyncRuntimeControlConnectionConfig::new(8192, uid).unwrap(),
+                    None,
+                    |_, _| false,
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(served, 1);
+            assert!(!origin.observer_connected());
+            {
+                let recorded = wire.lock().unwrap();
+                assert!(frames(&recorded.requests).last().is_some_and(|row| {
+                    row["params"]["event"]
+                        == serde_json::json!({"type":"session_shutdown","reason":"reload"})
+                }));
+                assert!(frames(&recorded.replies).last().is_some_and(|row| {
+                    row["result"]["accepted"] == true && row["result"]["retired"] == false
+                }));
+            }
+            handle.shutdown().await.unwrap();
+            service = task.await.unwrap().service;
+        } else {
+            // Deliberate server-side EOF control; keep the producer alive.
+            io.shutdown().await.unwrap();
+            release(&home, "renewed");
+        }
         drop(io);
         drop(socket);
-        release(&home, "renewed");
         wait_file(&home, "idle-phase", Some("disconnected")).await;
         assert!(origin.is_live());
         assert!(!origin.observer_connected());
@@ -661,8 +698,15 @@ async fn qualify(eof: bool) {
         serde_json::from_str(&wait_file(&home, "idle-result", None).await).unwrap();
     assert_eq!(result["complete"], true);
     assert_eq!(result["mode"], mode);
-    assert_eq!(result["callbacks"], if eof { 1 } else { 3 });
-    assert_eq!(result["sdk_shutdown"], false);
+    assert_eq!(
+        result["callbacks"],
+        match mode {
+            "eof" => 1,
+            "reload" => 2,
+            _ => 3,
+        }
+    );
+    assert_eq!(result["sdk_shutdown"], reload);
     assert_eq!(result["usage"], "unavailable-source-continuity");
     assert_eq!(service.session().clients().len(), clients);
     assert_eq!(
@@ -680,7 +724,11 @@ async fn qualify(eof: bool) {
     );
     let recorded = wire.lock().unwrap();
     assert!(
-        recorded.requests == initial_wire,
+        if reload {
+            recorded.requests.starts_with(&initial_wire)
+        } else {
+            recorded.requests == initial_wire
+        },
         "unexpected producer traffic must not dump private protocol bytes"
     );
     let requests = frames(&recorded.requests);
@@ -697,7 +745,7 @@ async fn qualify(eof: bool) {
             .iter()
             .filter(|row| row["method"] == "agent/external/pi-observation")
             .count(),
-        if eof { 1 } else { 2 }
+        if mode == "eof" { 1 } else { 2 }
     );
     assert!(
         !requests
@@ -729,9 +777,21 @@ async fn qualify(eof: bool) {
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "explicit already-installed Node and fresh sibling mez required; actual native installed idle/EOF acceptance"]
 async fn external_pi_installed_idle_timer_renews_and_real_eof_expires() {
-    tokio::time::timeout(Duration::from_secs(60), qualify(true))
+    tokio::time::timeout(Duration::from_secs(60), Box::pin(qualify("eof")))
         .await
         .unwrap();
+}
+
+/// Reload without a successor, or with the wrong session, stops real idle
+/// renewal while the original Pi process and pane shell remain live.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "explicit already-installed Node and fresh sibling mez required; native installed reload acceptance"]
+async fn external_pi_installed_abandoned_reload_stops_idle_renewal() {
+    for mode in ["reload", "reload-mismatch"] {
+        tokio::time::timeout(Duration::from_secs(60), Box::pin(qualify(mode)))
+            .await
+            .unwrap();
+    }
 }
 
 /// A silent installed producer with an unfinished native request exits without
@@ -741,7 +801,7 @@ async fn external_pi_installed_idle_timer_renews_and_real_eof_expires() {
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "explicit already-installed Node and fresh sibling mez required; actual native installed producer-exit acceptance"]
 async fn external_pi_installed_producer_exit_without_sdk_end_retires_under_live_shell() {
-    tokio::time::timeout(Duration::from_secs(60), qualify(false))
+    tokio::time::timeout(Duration::from_secs(60), Box::pin(qualify("exit")))
         .await
         .unwrap();
 }

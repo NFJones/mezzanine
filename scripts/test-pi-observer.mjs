@@ -1,9 +1,9 @@
 /** Package-independent offline observer tests: no credentials or provider work. */
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createPiObserver } from "../crates/mezzanine/src/integrations/bootstrap/pi_observer.mjs";
+import { createPiObserver } from "../crates/mez-harness-adapters/src/pi_observer.mjs";
 import { EventEmitter } from "node:events";
-import { createObserverStreamSink } from "../crates/mezzanine/src/integrations/bootstrap/pi_observer_stream.mjs";
+import { createObserverStreamSink } from "../crates/mez-harness-adapters/src/pi_observer_stream.mjs";
 
 test("stream sink forwards only facts and disables writes after backpressure", () => {
   const stream = new EventEmitter();

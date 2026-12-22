@@ -65,34 +65,43 @@ export function registerOrdinaryPiObserver(pi, options = {}) {
       const session = ctx.sessionManager.getSessionId();
       if (!sessionId(session)) return;
       const state = owner();
-      if (state.lease || state.closed || (state.transition && state.transition !== reason)) return;
-      const owned = { session, instance: randomUUID(), failed: false, cancelled: false };
+      const transition = state.transition;
+      if (state.lease || state.closed || (transition && (transition.reason !== reason
+          || (reason === "reload" && transition.session !== session)))) return;
+      // Carry the fixed diagnostic even if this callback lease never gets a
+      // transport. Only a later successful exact reload can disclose it.
+      const owned = { session, instance: randomUUID(), failed: false, cancelled: false,
+        inheritedUsageGap: reason === "reload" ? transition?.usageGap : undefined };
       state.lease = owned;
       state.transition = undefined;
       lease = owned;
       projected = new Map();
       createPiObserver(session, forward)({ on(type, callback) { projected.set(type, callback); } });
       state.usageRecent ??= new Map();
-      usage = createPiUsageObserver(owned, operation => queue(owned, operation), state.usageRecent, options.now, reason => { state.usageGap = reason; }, {
+      usage = createPiUsageObserver(owned, operation => queue(owned, operation), state.usageRecent, options.now, reason => { owned.usageGap = reason; }, {
         retryScheduler: options.retryScheduler,
         isCurrent: () => owner().lease === owned && !owner().closed,
       });
       owned.cancelUsageRetries = usage.cancelRetries;
       queue(owned, async () => {
         if (owned.cancelled) return;
-        let previous = state.client;
+        const previous = state.client;
         let client;
-        if (reason === "reload" && previous && state.session === session) {
-          // Recover a lost enrollment reply under the exact old instance before
-          // requesting a new epoch; never guess a predecessor or reuse old IDs.
-          const recovered = await previous.start();
-          if (owned.cancelled) { disconnect(previous); return; }
-          if (!recovered) { fail(owned); return; }
+        if (reason === "reload" && previous) {
+          // Failed reloads can leave the exact transport with an older lease.
+          const predecessor = state.clientOwner;
+          if (predecessor?.client !== previous || predecessor.session !== session) { fail(owned); return; }
+          // An acknowledged handle can create an exact successor after EOF.
+          // A lost reconnect reply can supersede even an acknowledged handle.
+          if (previous.hasPendingEnrollment?.() ?? !predecessor.started) {
+            const recovered = await previous.start();
+            if (owned.cancelled || !recovered) { disconnect(previous); fail(owned); return; }
+          }
           client = previous.successor(owned.instance);
-        } else if (reason === "reload" && previous) {
-          fail(owned);
-          return;
+          if (!client) { disconnect(previous); fail(owned); return; }
         } else {
+          // A bare enrollment has no exact native predecessor to inherit from.
+          owned.inheritedUsageGap = undefined;
           const peerHelper = options.peerHelper ?? (await import("./peer_helper.mjs")).peerHelper;
           if (owned.cancelled) return;
           client = (options.createClient ?? createPersistentTelemetryClient)({ harness: "pi",
@@ -106,20 +115,22 @@ export function registerOrdinaryPiObserver(pi, options = {}) {
         // guessing from an old handle which may already have been replaced.
         owned.client = client;
         state.client = client;
-        state.session = session;
+        state.clientOwner = owned;
         if (previous && previous !== client) previous.detach();
         const started = await client.start();
         if (owned.cancelled) { disconnect(client); return; }
         if (!started) { fail(owned); return; }
+        owned.started = true;
         const result = await client.piObservation({ type: "session_start", reason });
         if (!result?.delivered) fail(owned);
         // An actual pre-readiness callback already queued its own disclosure.
-        // Only replay an inherited gap here; do not publish that same current
-        // obligation twice or treat queue custody as a durable acknowledgment.
-        if (!owned.failed && state.usageGap && owned.lastUsageGap !== state.usageGap) {
-          const gap = await client.piObservation({ type: "usage_gap", reason: state.usageGap });
+        // Only the same qualified source can replay an inherited gap. A fresh
+        // current disclosure supersedes it and must not be published twice.
+        if (!owned.failed && owned.inheritedUsageGap && !owned.usageGap) {
+          const reason = owned.inheritedUsageGap;
+          owned.lastUsageGap = reason;
+          const gap = await client.piObservation({ type: "usage_gap", reason });
           if (!gap?.delivered) fail(owned);
-          owned.lastUsageGap = state.usageGap;
         }
       });
     } catch { /* invalid/stale context does not alter Pi */ }
@@ -162,12 +173,15 @@ export function registerOrdinaryPiObserver(pi, options = {}) {
         if (type === "session_shutdown") {
           const reason = event.reason;
           queue(owned, async () => {
-            // Keep reload predecessor ownership until its successor is admitted.
-            // Other shutdown facts retire this exact session in the daemon.
-            if (reason !== "reload") owned.client?.detach();
+            // The daemon renews a connected observer even when Pi is idle.
+            // Reload retains the exact metadata, never the old socket. Other
+            // shutdown facts retire this exact session in the daemon.
+            if (reason === "reload") disconnect(owned.client);
+            else owned.client?.detach();
           });
           owner().lease = undefined;
-          owner().transition = reason;
+          owner().transition = { reason, session: owned.session,
+            usageGap: reason === "reload" ? owned.usageGap ?? owned.inheritedUsageGap : undefined };
           if (reason === "quit") owner().closed = true;
           lease = undefined;
           projected = undefined;

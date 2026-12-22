@@ -66,7 +66,7 @@ fn pi_usage_revision9_upgrade_and_repair_preserve_exact_owned_history() {
     let previous = historical_manifest();
     let current = candidate_manifest();
     assert_eq!(previous.revision, 9);
-    assert_eq!(current.revision, 20);
+    assert_eq!(current.revision, 21);
     assert_eq!(previous.entries.len(), 10);
     let revision10 = historical_usage_manifest();
     assert_eq!(revision10.revision, 10);
@@ -218,10 +218,10 @@ fn pi_revision13_history_preserves_frozen_slots_and_rejects_tampered_authority()
         }
     }
     let history = super::super::compiled_history(&current);
-    assert_eq!(history.len(), 18);
+    assert_eq!(history.len(), 19);
     assert_eq!(
         history.iter().map(|item| item.revision).collect::<Vec<_>>(),
-        (2..=19).rev().collect::<Vec<_>>()
+        (2..=20).rev().collect::<Vec<_>>()
     );
     for manifest in std::iter::once(current).chain(history) {
         for index in 0..manifest.entries.len() {
@@ -312,7 +312,7 @@ fn pi_redisclosure_revision19_preserves_frozen_revision18_ownership() {
         .map(|entry| entry.path.as_str())
         .collect::<Vec<_>>();
     assert_eq!(changed, ["extensions/mezzanine/pi_usage.mjs"]);
-    let latest = candidate_manifest();
+    let latest = historical_reload_manifest();
     assert_eq!(latest.revision, 20);
     assert!(super::super::compiled_history(&latest).contains(&current));
     let changed = latest
@@ -322,4 +322,49 @@ fn pi_redisclosure_revision19_preserves_frozen_revision18_ownership() {
         .map(|entry| entry.path.as_str())
         .collect::<Vec<_>>();
     assert_eq!(changed, ["extensions/mezzanine/persistent_client.mjs"]);
+}
+
+/// Only the exact preceding installed layout is recognized as revision 20.
+#[test]
+fn pi_reload_revision21_recognizes_exact_revision20_bytes() {
+    use sha2::Digest;
+    let previous = historical_reload_manifest();
+    let current = candidate_manifest();
+    assert_eq!(
+        super::super::compiled_history(&current).first(),
+        Some(&previous)
+    );
+    assert!(super::super::compiled_history(&previous).contains(&historical_client_manifest()));
+    let changed = current
+        .entries
+        .iter()
+        .filter(|entry| !previous.entries.contains(entry))
+        .map(|entry| entry.path.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        changed,
+        [
+            "extensions/mezzanine/pi_persistent.mjs",
+            "extensions/mezzanine/persistent_client.mjs"
+        ]
+    );
+    let digest = sha2::Sha256::digest(include_bytes!("../history/pi_persistent_v20.mjs"))
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    assert_eq!(
+        digest,
+        "b9dc6e557b3a97cc899d980de401659feff8b40b01f925e4c0cad3280102c28c"
+    );
+    let mut edited = previous;
+    let entry = edited
+        .entries
+        .iter_mut()
+        .find(|entry| entry.path.ends_with("/pi_persistent.mjs"))
+        .unwrap();
+    let Artifact::File { bytes } = &mut entry.artifact else {
+        panic!("Pi persistent module must remain an owned file");
+    };
+    bytes.push(b'\n');
+    assert!(super::super::compiled_history(&edited).is_empty());
 }

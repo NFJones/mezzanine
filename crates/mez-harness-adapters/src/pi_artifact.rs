@@ -42,16 +42,39 @@ pub fn candidate_manifest() -> Manifest {
     entries.extend(super::persistent_client::entries("extensions/mezzanine"));
     Manifest {
         harness: "pi".into(),
-        revision: 20,
+        revision: 21,
         vendor_version: super::pi::RELEASE.into(),
         entries,
     }
 }
 
+/// Exact revision 20 before Pi reload disconnects its suspended observer.
+pub fn historical_reload_manifest() -> Manifest {
+    let mut manifest = candidate_manifest();
+    manifest.revision = 20;
+    for entry in &mut manifest.entries {
+        let bytes = match entry.path.as_str() {
+            "extensions/mezzanine/pi_persistent.mjs" => {
+                Some(include_bytes!("history/pi_persistent_v20.mjs").as_slice())
+            }
+            "extensions/mezzanine/persistent_client.mjs" => {
+                Some(include_bytes!("history/persistent_client_v16.mjs").as_slice())
+            }
+            _ => None,
+        };
+        if let Some(bytes) = bytes {
+            entry.artifact = Artifact::File {
+                bytes: bytes.to_vec(),
+            };
+        }
+    }
+    manifest
+}
+
 /// Exact revision19 shared transport before ordinary OpenCode completed-message
 /// delivery was added. Only the shared client changes in revision20.
 pub fn historical_client_manifest() -> Manifest {
-    let mut manifest = candidate_manifest();
+    let mut manifest = historical_reload_manifest();
     manifest.revision = 19;
     super::history::freeze_shared_client_pre_usage(&mut manifest);
     manifest
@@ -61,7 +84,7 @@ pub fn historical_client_manifest() -> Manifest {
 /// Only the usage producer changes in revision19; every other owned slot stays
 /// byte-identical, including the ordinary wiring and shared client transport.
 pub fn historical_redisclosure_manifest() -> Manifest {
-    let mut manifest = candidate_manifest();
+    let mut manifest = historical_reload_manifest();
     manifest.revision = 18;
     super::history::freeze_shared_client_pre_usage(&mut manifest);
     for entry in &mut manifest.entries {

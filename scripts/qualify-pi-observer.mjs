@@ -10,7 +10,7 @@ import { readFile } from "node:fs/promises";
 import { resolve, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { EventEmitter } from "node:events";
-import { createPiStreamExtension } from "../crates/mezzanine/src/integrations/bootstrap/pi_extension.mjs";
+import { createPiStreamExtension } from "../crates/mez-harness-adapters/src/pi_extension.mjs";
 
 assert.equal(process.argv.length, 3, "explicit trusted Pi package root required");
 const root = resolve(process.argv[2]);

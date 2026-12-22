@@ -618,15 +618,16 @@ rebind sessions or certify live usage. Sources are the installed
 `@earendil-works/pi-coding-agent` `1.0.2` extension declarations and agent-session
 producer. Pi work is independent of the retired Gemini harness, not its replacement.
 
-Ordinary `mez bootstrap pi` now also installs finalized assistant request
-accounting. Run normal `pi` in the Mez pane; no `mez pi`, fd3, preselected session,
-`--apply`, version/root gate or separate accounting enable step is required.
-Pi revision 20 recognizes independently frozen revision-19 and all earlier
-compiled owned bytes for upgrade/repair/repeat; disabled vendor policy, authored
-entries and trust remain unchanged. Revision 20 changes only the shared client
-to add ordinary OpenCode completed-message durable-ACK delivery; Pi producer
-bytes remain unchanged. OpenCode revision 16 likewise preserves all prior TUI,
-client and JSONC loader layouts as independently frozen history.
+Ordinary `mez bootstrap pi` installs lifecycle telemetry and supported finalized
+assistant request accounting. Run normal `pi` in the Mez pane; no `mez pi`, fd3,
+preselected session, `--apply`, version/root gate or separate accounting enable
+step is required. Pi revision 21 recognizes the exact compiled revision-20 and
+earlier owned layouts for upgrade/repair/repeat. It closes the suspended observer
+connection on reload, while an exact same-session replacement can use the original
+native source. A fresh new/resume/fork presentation does not inherit the old
+source's usage gap. Disabled vendor policy, authored entries and trust are not
+changed. OpenCode revision 16 separately preserves prior TUI, client and JSONC
+loader layouts as independently frozen history.
 
 The producer observes genuine `turn_start` readiness, then persisted `turn_end`
 assistant entries. `message_end` is not charged: other extensions may still
@@ -898,15 +899,18 @@ semantics. Errors and cancellation preserve pending reducer evidence without
 automatic reconnect or vendor replay. Production authorization and replacement
 session ownership remain separate and require the normal-path enrollment owner.
 
-An internal compiled artifact candidate owns six files under
-`extensions/mezzanine/` in an explicit agent-directory root. A package manifest
-selects one entry point; private `.mjs` siblings are not independently discovered
-as extensions. The entry is registration-only during loading and opens descriptor
-3 only at matching session start with explicit observation markers and a socket
-check. These markers carry no daemon capability. Temporary-root repeat, conflict
-and uninstall checks and an offline Pi 1.0.2 discovery/runner fixture qualify the
-artifact ownership. Public bootstrap installs these same compiled files, without
-an exact vendor-version gate or a universal compatibility claim.
+Public Pi bootstrap owns the compiled package under `extensions/mezzanine/` in
+the effective agent directory. The manifest selects one entry point; its private
+siblings are not standalone extensions. Loading only registers callbacks, and a
+genuine session start attempts native local Unix enrollment. `bootstrap pi --check`
+checks installation, not vendor loading, enrollment or usage; installation reports
+leave lifecycle and usage `unverified`. In a qualified live pane, `/status` and
+`list-agents` distinguish runtime telemetry from installation; a connected
+observer need not have any attributable usage. Unqualified shared/remote daemon
+or detached topologies remain unavailable rather than borrowing another pane.
+The [public Pi extension documentation](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/extensions.md)
+and the 1.0.2 declarations in this reference are source evidence, not a version
+gate. The inherited-descriptor test fixture above is not the ordinary entry path.
 
 The common engine owns exact whole files or compiled exact entries in shared JSON.
 Edited ownership conflicts rather than overwriting user changes. Repeat is

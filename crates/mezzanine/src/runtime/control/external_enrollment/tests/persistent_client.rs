@@ -235,7 +235,7 @@ async fn external_enrollment_installed_persistent_node_client_owns_native_sender
     .await;
 }
 
-/// The actual installed Pi default factory activates ordinary callbacks with no
+/// Bare public bootstrap and normal package discovery activate callbacks with no
 /// vendor observer descriptor, wrapper markers or injected session binding.
 /// Reload keeps one run while new/resume/fork metadata select never-retired
 /// targets; historical same-ID source continuity is not qualified here.
@@ -477,42 +477,51 @@ async fn qualify_installed_node_entry_result(
     crate::runtime::enable_unix_writer_credentials(listener.as_raw_fd()).unwrap();
     let opencode = entry_name == "opencode_tui.mjs";
     let helper_callback = script_name == "persistent-helper-ordinary-fixture.mjs";
+    let pi_source_end = script_name == "pi-persistent-ordinary-fixture.mjs";
+    let pi_home = directory.join("ordinary-pi-home");
     let root = directory.join(if opencode {
         "opencode-config"
     } else {
         "pi-config"
     });
-    std::fs::create_dir(&root).unwrap();
-    let mut manifest = if opencode {
-        crate::integrations::bootstrap::opencode_artifact::manifest()
-    } else {
-        crate::integrations::bootstrap::pi_artifact::candidate_manifest()
-    };
-    // This fixture selects the already-built product as the installing executable
-    // instead of libtest itself; no runtime admission evidence is supplied here.
-    let entry = manifest
-        .entries
-        .iter_mut()
-        .find(|entry| entry.path.ends_with("/peer_helper.mjs"))
-        .unwrap();
-    entry.artifact = crate::integrations::bootstrap::reconciliation::Artifact::File {
-        bytes: format!(
-            "export const peerHelper = {};\n",
-            serde_json::json!(helper.to_str().unwrap())
-        )
-        .into_bytes(),
-    };
-    // Current OpenCode owns multiple config arrays and requires production
-    // private publication. The unique fixture directory is its isolated HOME.
-    let install = || {
-        if opencode {
-            plan_private(&root, &directory, &manifest, Operation::Install)
-        } else {
-            plan(&root, &manifest, Operation::Install)
+    if pi_source_end {
+        std::fs::create_dir(&pi_home).unwrap();
+        for expected in ["installed", "unchanged"] {
+            let report = super::pi_assembled::bare_bootstrap(&helper, &pi_home, false);
+            assert_eq!(report["result"], expected);
         }
-    };
-    install().unwrap().apply().unwrap();
-    assert!(install().unwrap().changed_paths().is_empty());
+    } else {
+        std::fs::create_dir(&root).unwrap();
+        let mut manifest = if opencode {
+            crate::integrations::bootstrap::opencode_artifact::manifest()
+        } else {
+            crate::integrations::bootstrap::pi_artifact::candidate_manifest()
+        };
+        // Select the already-built executable instead of libtest; this supplies no
+        // runtime admission evidence.
+        let entry = manifest
+            .entries
+            .iter_mut()
+            .find(|entry| entry.path.ends_with("/peer_helper.mjs"))
+            .unwrap();
+        entry.artifact = crate::integrations::bootstrap::reconciliation::Artifact::File {
+            bytes: format!(
+                "export const peerHelper = {};\n",
+                serde_json::json!(helper.to_str().unwrap())
+            )
+            .into_bytes(),
+        };
+        // OpenCode uses private publication in the fixture's isolated HOME.
+        let install = || {
+            if opencode {
+                plan_private(&root, &directory, &manifest, Operation::Install)
+            } else {
+                plan(&root, &manifest, Operation::Install)
+            }
+        };
+        install().unwrap().apply().unwrap();
+        assert!(install().unwrap().changed_paths().is_empty());
+    }
     eprintln!("installed qualification stage=installed");
     let mut service = RuntimeServiceFixture::new().control_socket(&path).build();
     eprintln!("installed qualification stage=service-built");
@@ -524,7 +533,6 @@ async fn qualify_installed_node_entry_result(
     let request_accounting = request_handoff || request_ack_loss || pi_usage;
     let end_ack_loss = script_name == "source-end-lost-ack-ordinary-fixture.mjs";
     let source_end = script_name == "persistent-client-ordinary-fixture.mjs" || end_ack_loss;
-    let pi_source_end = script_name == "pi-persistent-ordinary-fixture.mjs";
     let pi_loss = script_name == "pi-loss-ordinary-fixture.mjs";
     let pi_retired = script_name == "pi-retired-source-ordinary-fixture.mjs";
     let retired_rejected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -547,38 +555,63 @@ async fn qualify_installed_node_entry_result(
     let child_result = directory.join("child-result");
     let child_result_pending = directory.join("child-result-pending");
     let eof_stage = directory.join("native-eof-stage");
+    let launch = if pi_source_end {
+        let bin = directory.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let shim = bin.join("pi");
+        std::fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\nexec {} {}\n",
+                shlex::try_quote(node.to_str().unwrap()).unwrap(),
+                shlex::try_quote(script.to_str().unwrap()).unwrap(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&shim, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        format!(
+            "unset PI_CODING_AGENT_DIR; HOME={} PATH={}:$PATH pi",
+            shlex::try_quote(pi_home.to_str().unwrap()).unwrap(),
+            shlex::try_quote(bin.to_str().unwrap()).unwrap(),
+        )
+    } else {
+        format!(
+            "{}{} {} {} {} {} {} {}",
+            if opencode { "BUN_BE_BUN=1 " } else { "" },
+            shlex::try_quote(node.to_str().unwrap()).unwrap(),
+            shlex::try_quote(script.to_str().unwrap()).unwrap(),
+            shlex::try_quote(
+                (if opencode {
+                    root.join("tui.json")
+                } else {
+                    root.join("extensions/mezzanine").join(entry_name)
+                })
+                .to_str()
+                .unwrap()
+            )
+            .unwrap(),
+            shlex::try_quote(
+                root.join(if opencode {
+                    "plugins/mezzanine/peer_helper.mjs"
+                } else {
+                    "extensions/mezzanine/peer_helper.mjs"
+                })
+                .to_str()
+                .unwrap()
+            )
+            .unwrap(),
+            shlex::try_quote(harness.unwrap_or("pi")).unwrap(),
+            if fail_child {
+                "assertion-failure"
+            } else {
+                "success"
+            },
+            shlex::try_quote(eof_stage.to_str().unwrap()).unwrap(),
+        )
+    };
     let command = format!(
-        "({}{} {} {} {} {} {} {}); result=$?; printf '%s\\n' \"$result\" > {}; mv {} {}\n",
-        if opencode { "BUN_BE_BUN=1 " } else { "" },
-        shlex::try_quote(node.to_str().unwrap()).unwrap(),
-        shlex::try_quote(script.to_str().unwrap()).unwrap(),
-        shlex::try_quote(
-            (if opencode {
-                root.join("tui.json")
-            } else {
-                root.join("extensions/mezzanine").join(entry_name)
-            })
-            .to_str()
-            .unwrap()
-        )
-        .unwrap(),
-        shlex::try_quote(
-            root.join(if opencode {
-                "plugins/mezzanine/peer_helper.mjs"
-            } else {
-                "extensions/mezzanine/peer_helper.mjs"
-            })
-            .to_str()
-            .unwrap()
-        )
-        .unwrap(),
-        shlex::try_quote(harness.unwrap_or("pi")).unwrap(),
-        if fail_child {
-            "assertion-failure"
-        } else {
-            "success"
-        },
-        shlex::try_quote(eof_stage.to_str().unwrap()).unwrap(),
+        "({launch}); result=$?; printf '%s\\n' \"$result\" > {}; mv {} {}\n",
         shlex::try_quote(child_result_pending.to_str().unwrap()).unwrap(),
         shlex::try_quote(child_result_pending.to_str().unwrap()).unwrap(),
         shlex::try_quote(child_result.to_str().unwrap()).unwrap(),

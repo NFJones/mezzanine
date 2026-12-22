@@ -2,8 +2,8 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import test from "node:test";
-import { createPiBindingExtension } from "../crates/mezzanine/src/integrations/bootstrap/pi_binding.mjs";
-import { acquireProcessObserverChannel } from "../crates/mezzanine/src/integrations/bootstrap/pi_entry.mjs";
+import { createPiBindingExtension } from "../crates/mez-harness-adapters/src/pi_binding.mjs";
+import { acquireProcessObserverChannel } from "../crates/mez-harness-adapters/src/pi_entry.mjs";
 
 function fixture() {
   const stream = new EventEmitter();

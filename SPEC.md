@@ -1649,6 +1649,10 @@ bounded process-owned lease/queue MUST serialize same-session reload and genuine
 new/resume/fork teardown/start handoff; duplicate loads and old/child callbacks
 MUST NOT borrow the active lease. A lost replacement reply MUST retain the exact
 attempted instance for recovery, never guess an old predecessor or revive it.
+After draining accepted callback work, reload MUST close the suspended observer's
+socket even if the producer and pane shell survive and no new observer arrives.
+Only an exact same-session reload may carry the old qualified source's usage gap;
+fresh new/resume/fork presentations MUST NOT inherit it.
 `agent/external/pi-observation` MUST require ordinary Pi producer-bound authority,
 exact session/generation, a positive contiguous observation sequence and the
 strict existing Pi Event enum. Raw nested duplicate fields MUST remain available
@@ -1673,6 +1677,11 @@ pane root MUST preserve original accounting and distinguish lost health from
 process death. Finite worker delivery and control-component replacement fixtures
 MUST NOT be presented as full daemon restart, real vendor loading, uninterrupted
 renewal or complete spend coverage.
+Installation, vendor loading, native enrollment and available usage are distinct.
+An installed package or a loaded factory MUST NOT imply enrollment. Where a
+shared/remote daemon or a detached process lacks an exact local requesting-pane
+association, telemetry MUST remain unavailable rather than infer authority from
+environment hints, focus, reported PIDs or session labels.
 Separate two-pane ordinary Pi qualification MUST retain distinct native pane
 roots and distinct installed user/project module paths. Equal vendor session and
 persisted-message labels MUST preserve separate source owners and expenses;
@@ -1877,12 +1886,12 @@ accepted facts through an ordered end fence, then stop renewal without inventing
 deregistration or process death. Invalid input, cancellation and delivery failure
 MUST preserve caller-owned reducer evidence without reconnecting or replaying
 vendor work. Reload orchestration and authorization remain separate boundaries.
-The compiled Pi artifact candidate MUST own only its directory-package entry and
-private sibling modules under an explicitly supplied agent-directory root. Its
-factory MUST remain inert without explicit observer markers; markers are not
-daemon authority. Only matching session start may validate and open descriptor 3
-as an observation socket. Duplicate loads MUST NOT wrap that descriptor twice.
-Temporary-root ownership and released-loader fixtures MUST NOT imply universal
+The compiled Pi artifact MUST own only its directory package under the effective
+agent-directory root. Ordinary loading only registers callbacks; a genuine
+session start attempts native local enrollment without inherited descriptors or
+explicit observer markers. The separate inherited-stream fixture validates its
+descriptor only at matching session start, and duplicate loads MUST NOT wrap it
+twice. Temporary-root and released-loader evidence MUST NOT imply universal
 vendor-version, reload or platform acceptance. Public bootstrap MAY install the
 compiled Pi artifact without an exact release pin.
 The Mez CLI MUST NOT expose vendor-launch wrappers, including aliases, hidden

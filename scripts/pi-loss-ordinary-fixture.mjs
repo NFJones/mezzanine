@@ -16,12 +16,14 @@ try {
   emit({ type: "session_start", reason: "startup" }); await settle();
   emit({ type: "agent_start" }); emit({ type: "turn_start", turnIndex: 0 }); await settle();
   // The request has native readiness but deliberately no finalized outcome.
+  const original = globalThis[ownerKey].lease;
   emit({ type: "session_shutdown", reason: "new" }); await settle();
-  assert.equal(globalThis[ownerKey].usageGap, "finalized-counters");
+  assert.equal(original.usageGap, "finalized-counters");
   assert.equal(globalThis[ownerKey].client.status().phase, "connection-lost");
   session = "loss-b";
   emit({ type: "session_start", reason: "new" }); await settle();
   assert.equal(globalThis[ownerKey].lease.failed, false, "gap was sent after retirement");
+  assert.equal(globalThis[ownerKey].lease.usageGap, undefined, "new native source inherited the old gap");
   emit({ type: "agent_start" }); emit({ type: "turn_start", turnIndex: 0 }); await settle();
   emit({ type: "session_shutdown", reason: "quit" }); await settle();
   assert.equal(globalThis[ownerKey].closed, true);
