@@ -275,11 +275,14 @@ fn bootstrap_private_receipts_upgrade_all_history_after_original_v2_recovery() {
     for harness in ["pi", "opencode"] {
         let current = crate::integrations::bootstrap::compiled_manifest(harness, None).unwrap();
         let history = crate::integrations::bootstrap::compiled_history(&current);
-        assert_eq!(history.len(), if harness == "pi" { 18 } else { 42 });
         if harness == "pi" {
-            assert!(history.iter().any(|target| target.revision == 12));
+            let mut revisions: Vec<_> = history.iter().map(|target| target.revision).collect();
+            revisions.sort_unstable();
+            assert_eq!(revisions, (2..=20).collect::<Vec<_>>());
+        } else {
+            assert_eq!(history.len(), 42);
+            assert!(history.iter().any(|target| target.revision == 9));
         }
-        assert!(history.iter().any(|target| target.revision == 9));
         for old in history {
             let fixture = Fixture::new();
             fixture_seed_nested_layout(&fixture.root, &old);
