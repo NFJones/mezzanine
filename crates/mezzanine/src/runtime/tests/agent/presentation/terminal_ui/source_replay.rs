@@ -508,7 +508,7 @@ fn runtime_agent_thinking_persists_raw_source_for_replay() {
 /// through the macro renderer at a narrower destination geometry.
 #[test]
 fn runtime_agent_macro_lifecycle_persists_source_for_replay() {
-    let mut service = test_runtime_service();
+    let mut service = test_runtime_service_without_log_timestamps();
     let transcript_store = AgentTranscriptStore::new(temp_root("agent-macro-lifecycle-source"));
     service
         .attach_primary("primary", true, Size::new(28, 12).unwrap(), 120)

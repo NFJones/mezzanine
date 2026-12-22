@@ -579,6 +579,28 @@ context_window_tokens = 128000
             }])
             .unwrap();
     }
+    let mut layers = service.config_layers().to_vec();
+    if let Some(layer) = layers.first_mut() {
+        layer
+            .text
+            .push_str("\n[terminal]\nagent_log_timestamps = false\n");
+    } else {
+        layers.push(ConfigLayer {
+            name: "held-prompt-layout-fixture".into(),
+            path: None,
+            format: ConfigFormat::Toml,
+            scope: ConfigScope::Primary,
+            trusted: true,
+            text: "[terminal]\nagent_log_timestamps = false\n".into(),
+        });
+    }
+    // Config mutations must target the same authored fixture that reload sees.
+    if change == HeldPromptChange::Config {
+        let path = transcript_root.join("held-prompt-primary.toml");
+        std::fs::write(&path, &layers[0].text).unwrap();
+        layers[0].path = Some(path);
+    }
+    service.replace_config_layers(layers).unwrap();
     let typed = typed_warm.map(|_| Fixture::new());
     let transcript_store = AgentTranscriptStore::new(
         typed

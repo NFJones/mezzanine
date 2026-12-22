@@ -106,7 +106,7 @@ fn runtime_resume_replays_colon_bearing_peer_receipt_identity() {
 /// changing line text or wrapping.
 #[test]
 fn runtime_agent_peer_and_parent_lines_colorize_name_markers() {
-    let mut service = test_runtime_service();
+    let mut service = test_runtime_service_without_log_timestamps();
     service
         .attach_primary("primary", true, Size::new(40, 12).unwrap(), 120)
         .unwrap();
@@ -224,7 +224,7 @@ fn runtime_agent_peer_and_parent_lines_colorize_name_markers() {
 /// resurrect.
 #[test]
 fn runtime_agent_peer_message_persists_source_for_replay() {
-    let mut service = test_runtime_service();
+    let mut service = test_runtime_service_without_log_timestamps();
     let transcript_store = AgentTranscriptStore::new(temp_root("agent-peer-message-source"));
     service
         .attach_primary("primary", true, Size::new(40, 12).unwrap(), 120)
@@ -494,7 +494,7 @@ fn runtime_agent_peer_message_persists_source_for_replay() {
 /// mode while verbose replay preserves their bounded raw payloads.
 #[test]
 fn runtime_agent_legacy_peer_message_record_still_replays() {
-    let mut service = test_runtime_service();
+    let mut service = test_runtime_service_without_log_timestamps();
     set_agent_pane_screen_for_test(
         &mut service,
         "%1",
@@ -564,7 +564,11 @@ fn runtime_agent_legacy_peer_message_record_still_replays() {
             format: ConfigFormat::Toml,
             scope: ConfigScope::Primary,
             trusted: true,
-            text: "[agents]\npeer_message_log_mode = \"verbose\"\n".to_string(),
+            text: concat!(
+                "[agents]\npeer_message_log_mode = \"verbose\"\n",
+                "[terminal]\nagent_log_timestamps = false\n"
+            )
+            .to_string(),
         }])
         .unwrap();
     set_agent_pane_screen_for_test(

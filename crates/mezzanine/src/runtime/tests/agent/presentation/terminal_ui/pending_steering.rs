@@ -7,7 +7,7 @@ use super::*;
 #[test]
 fn runtime_pending_steering_rejects_stale_resize_and_rebound_candidates() {
     for rebound in [false, true] {
-        let mut service = test_runtime_service();
+        let mut service = test_runtime_service_without_log_timestamps();
         let primary = service
             .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
             .unwrap();
@@ -349,7 +349,7 @@ fn runtime_pending_steering_preserves_durable_rows_when_shell_preview_retires() 
 /// new geometry without incorporating its transient rows in provider baselines.
 #[test]
 fn runtime_pending_steering_resize_keeps_single_source_backed_tail() {
-    let mut service = test_runtime_service();
+    let mut service = test_runtime_service_without_log_timestamps();
     let primary = service
         .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
         .unwrap();
@@ -396,7 +396,7 @@ fn runtime_pending_steering_resize_keeps_single_source_backed_tail() {
 /// rollback cannot make it durable or erase independently owned shell output.
 #[test]
 fn runtime_pending_steering_composes_with_provider_and_shell_without_persistence() {
-    let mut service = test_runtime_service();
+    let mut service = test_runtime_service_without_log_timestamps();
     let primary = service
         .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
         .unwrap();

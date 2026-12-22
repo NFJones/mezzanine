@@ -13,7 +13,7 @@ use super::*;
 /// still-running shell preview.
 #[test]
 fn runtime_streaming_say_composes_with_active_shell_preview() {
-    let mut service = test_runtime_service();
+    let mut service = test_runtime_service_without_log_timestamps();
     service
         .agent_shell_store_mut()
         .enter_or_resume("%1")
@@ -128,7 +128,7 @@ fn runtime_streaming_say_composes_with_active_shell_preview() {
 /// stale terminal rows survive until later output overwrites them physically.
 #[test]
 fn runtime_streaming_say_retires_settled_shell_preview() {
-    let mut service = test_runtime_service();
+    let mut service = test_runtime_service_without_log_timestamps();
     service
         .agent_shell_store_mut()
         .enter_or_resume("%1")
@@ -375,7 +375,7 @@ fn runtime_streaming_say_after_settled_tail_preserves_visible_rows() {
 /// cleanup without resurrecting or duplicating either owner.
 #[test]
 fn runtime_streaming_say_rebases_mixed_shell_preview_owners_in_full_pane() {
-    let mut service = test_runtime_service();
+    let mut service = test_runtime_service_without_log_timestamps();
     service
         .agent_shell_store_mut()
         .enter_or_resume("%1")
@@ -506,7 +506,7 @@ fn runtime_streaming_say_rebases_mixed_shell_preview_owners_in_full_pane() {
 /// append only the validated replacement.
 #[test]
 fn runtime_streaming_say_is_untruncated_and_mismatch_restores_baseline() {
-    let mut service = test_runtime_service();
+    let mut service = test_runtime_service_without_log_timestamps();
     service
         .attach_primary("primary", true, Size::new(32, 8).unwrap(), 120)
         .unwrap();

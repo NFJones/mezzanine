@@ -1,4 +1,4 @@
-//! Presence-preserving schema migration for default-off log decoration.
+//! Defaults, validation and presence-preserving migrations for log timestamps.
 
 use super::*;
 use crate::config::parse_config_json_value;
@@ -93,11 +93,9 @@ fn log_timestamp_format_all_encodings_reject_wrong_types_and_controls() {
     }
 }
 
-/// The default remains eight cells and format-only changes never opt into
-/// decoration. Custom formats must survive the ordinary mutation planner,
-/// rather than merely being accepted by a formatter hidden from configuration.
+/// Generated defaults enable the eight-cell UTC clock.
 #[test]
-fn log_timestamp_format_default_and_custom_mutation_remain_default_off() {
+fn log_timestamp_generated_defaults_enable_eight_cell_clock() {
     let defaults = extract_config_values(ConfigFormat::Toml, DEFAULT_CONFIG_TOML);
     assert_eq!(
         defaults.get("terminal.agent_log_timestamp_format"),
@@ -105,33 +103,37 @@ fn log_timestamp_format_default_and_custom_mutation_remain_default_off() {
     );
     assert_eq!(
         defaults.get("terminal.agent_log_timestamps"),
-        Some(&"false".to_string())
+        Some(&"true".to_string())
     );
 }
 
-/// Valid custom formats independently exercise the supported mutation surface;
-/// a missing generated default cannot short-circuit this acceptance regression.
-/// Format selection alone must preserve the existing disabled boolean.
+/// Format selection alone preserves both the generated enabled setting and
+/// an explicitly disabled setting, through the ordinary mutation planner.
 #[test]
-fn log_timestamp_format_custom_mutation_is_supported_without_enabling() {
-    for value in ["%H:%M", "[%S-%M-%H]", "%%", "UTC %H%M%S", "literal"] {
-        let plan = plan_config_mutation(
-            ConfigFormat::Toml,
-            DEFAULT_CONFIG_TOML,
-            ConfigScope::Primary,
-            set_string("terminal.agent_log_timestamp_format", value),
-        )
-        .unwrap();
-        assert!(plan.validation.valid, "{:?}", plan.validation.diagnostics);
-        let values = extract_config_values(ConfigFormat::Toml, &plan.text);
-        assert_eq!(
-            values.get("terminal.agent_log_timestamp_format"),
-            Some(&value.to_string())
-        );
-        assert_eq!(
-            values.get("terminal.agent_log_timestamps"),
-            Some(&"false".to_string())
-        );
+fn log_timestamp_format_custom_mutation_preserves_enablement() {
+    for (source, enabled) in [
+        (DEFAULT_CONFIG_TOML, true),
+        ("[terminal]\nagent_log_timestamps = false\n", false),
+    ] {
+        for value in ["%H:%M", "[%S-%M-%H]", "%%", "UTC %H%M%S", "literal"] {
+            let plan = plan_config_mutation(
+                ConfigFormat::Toml,
+                source,
+                ConfigScope::Primary,
+                set_string("terminal.agent_log_timestamp_format", value),
+            )
+            .unwrap();
+            assert!(plan.validation.valid, "{:?}", plan.validation.diagnostics);
+            let values = extract_config_values(ConfigFormat::Toml, &plan.text);
+            assert_eq!(
+                values.get("terminal.agent_log_timestamp_format"),
+                Some(&value.to_string())
+            );
+            assert_eq!(
+                values.get("terminal.agent_log_timestamps"),
+                Some(&enabled.to_string())
+            );
+        }
     }
     assert!(
         crate::config::config_change_setting_path_description()
@@ -273,7 +275,7 @@ fn log_timestamp_format_migration_preserves_all_authored_formats() {
     }
 }
 
-/// The setting is a supported boolean mutation path with a generated false
+/// The setting is a supported boolean mutation path with a generated true
 /// default. Invalid types fail validation before persistence; annotations expose
 /// the same path so model-selected configuration actions cannot guess a knob.
 #[test]
@@ -281,7 +283,7 @@ fn log_timestamps_boolean_schema_and_mutation_path_are_supported() {
     assert_eq!(
         extract_config_values(ConfigFormat::Toml, DEFAULT_CONFIG_TOML)
             .get("terminal.agent_log_timestamps"),
-        Some(&"false".to_string())
+        Some(&"true".to_string())
     );
     for value in [false, true] {
         let plan = plan_config_mutation(
@@ -384,5 +386,42 @@ fn log_timestamps_migration_preserves_authored_choices_in_all_formats() {
         let repeated = migrate_config_text(format, &plan.text).unwrap();
         assert!(!repeated.changed);
         assert_eq!(repeated.text, plan.text);
+    }
+}
+
+/// The v107 default changes how omissions resolve, not what the migration
+/// writes. An old generated false is indistinguishable from an explicit opt-out.
+#[test]
+fn log_timestamps_default_change_migration_preserves_presence_in_all_formats() {
+    for enabled in [None, Some(false), Some(true)] {
+        for format in [ConfigFormat::Toml, ConfigFormat::Yaml, ConfigFormat::Json] {
+            let mut original = serde_json::json!({"version": 106, "terminal": {
+                "agent_log_timestamp_format": "%H:%M", "agent_wrap_column_cap": 80
+            }, "history": {"lines": 321}});
+            if let Some(value) = enabled {
+                original["terminal"]["agent_log_timestamps"] = serde_json::json!(value);
+            }
+            let text = match format {
+                ConfigFormat::Toml => format!(
+                    "version = 106\nterminal = {{ agent_log_timestamp_format = '%H:%M', agent_wrap_column_cap = 80{} }}\n[history]\nlines = 321\n",
+                    enabled
+                        .map(|value| format!(", agent_log_timestamps = {value}"))
+                        .unwrap_or_default()
+                ),
+                ConfigFormat::Yaml => serde_norway::to_string(&original).unwrap(),
+                ConfigFormat::Json => serde_json::to_string(&original).unwrap(),
+            };
+            let plan = migrate_config_text(format, &text).unwrap();
+            assert_eq!(plan.from_version, 106);
+            assert!(plan.changed);
+            original["version"] = serde_json::json!(CURRENT_CONFIG_SCHEMA_VERSION);
+            assert_eq!(
+                parse_config_json_value(format, &plan.text).unwrap(),
+                original
+            );
+            let repeated = migrate_config_text(format, &plan.text).unwrap();
+            assert!(!repeated.changed);
+            assert_eq!(repeated.text, plan.text);
+        }
     }
 }

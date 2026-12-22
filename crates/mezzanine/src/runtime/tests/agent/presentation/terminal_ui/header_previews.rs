@@ -22,7 +22,8 @@ fn runtime_streaming_summary_and_web_header_match_static_projection_and_restore(
                 format: ConfigFormat::Toml,
                 scope: ConfigScope::Primary,
                 trusted: true,
-                text: "[terminal]\nagent_wrap_column_cap = 24\n".to_string(),
+                text: "[terminal]\nagent_wrap_column_cap = 24\nagent_log_timestamps = false\n"
+                    .to_string(),
             }])
             .unwrap();
         service

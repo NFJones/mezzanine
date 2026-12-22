@@ -782,6 +782,7 @@ fn runtime_alternate_screen_exit_recovers_adapter_owned_pane_readiness() {
 #[test]
 fn runtime_pane_not_ready_stops_shell_batch_after_first_failure() {
     let mut service = test_runtime_service();
+    service.disable_agent_log_timestamps_for_tests();
     service
         .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
         .unwrap();

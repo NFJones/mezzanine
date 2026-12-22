@@ -226,6 +226,7 @@ fn runtime_provider_reprojection_keeps_confirmed_prefix_across_resize() {
         "resize-marker",
         "# __MEZ_APPLY_PATCH_WRITE_PHASE__",
     );
+    service.disable_agent_log_timestamps_for_tests();
     start_provider(&mut service, &turn.turn_id);
     let progress = transaction_progress(
         &turn.turn_id,

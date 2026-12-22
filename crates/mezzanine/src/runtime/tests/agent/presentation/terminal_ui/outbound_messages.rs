@@ -656,7 +656,7 @@ fn runtime_streaming_outbound_message_renders_verbose_json_until_settlement() {
 /// replays through the outbound renderer without becoming a receiver receipt.
 #[test]
 fn runtime_accepted_outbound_message_persists_sent_source_for_replay() {
-    let mut service = test_runtime_service();
+    let mut service = test_runtime_service_without_log_timestamps();
     service.set_subagent_lineage(
         "agent-%1",
         RuntimeSubagentLineage {
@@ -769,7 +769,7 @@ fn runtime_accepted_outbound_message_persists_sent_source_for_replay() {
 /// even if the sender's lineage becomes fenced before message acceptance.
 #[test]
 fn runtime_streamed_outbound_parent_label_persists_after_lineage_fence() {
-    let mut service = test_runtime_service();
+    let mut service = test_runtime_service_without_log_timestamps();
     service.set_subagent_lineage(
         "agent-%1",
         RuntimeSubagentLineage {

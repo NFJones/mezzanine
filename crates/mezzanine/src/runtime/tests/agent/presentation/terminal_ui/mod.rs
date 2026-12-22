@@ -8,6 +8,13 @@
 use super::*;
 use crate::runtime::{RenderInvalidationReason, RuntimeTransition};
 
+/// Builds a fixture whose legacy wrapping or copy columns require no timestamp margin.
+fn test_runtime_service_without_log_timestamps() -> RuntimeSessionService {
+    let mut service = test_runtime_service();
+    service.disable_agent_log_timestamps_for_tests();
+    service
+}
+
 /// Compares rendered text/style/copy parity separately from immutable producer
 /// provenance. Independent static and streamed occurrences intentionally differ
 /// in identity and clock basis; occurrence tests assert those fields directly.
@@ -79,7 +86,8 @@ fn runtime_structured_pane_log_rows_honor_configured_column_cap() {
             format: ConfigFormat::Toml,
             scope: ConfigScope::Primary,
             trusted: true,
-            text: "[terminal]\nagent_wrap_column_cap = 24\n".to_string(),
+            text: "[terminal]\nagent_wrap_column_cap = 24\nagent_log_timestamps = false\n"
+                .to_string(),
         }])
         .unwrap();
     // Another runtime must not reset this service's configured wrap policy.
@@ -238,7 +246,8 @@ fn runtime_structured_pane_log_replay_fallback_honors_configured_column_cap() {
             format: ConfigFormat::Toml,
             scope: ConfigScope::Primary,
             trusted: true,
-            text: "[terminal]\nagent_wrap_column_cap = 24\n".to_string(),
+            text: "[terminal]\nagent_wrap_column_cap = 24\nagent_log_timestamps = false\n"
+                .to_string(),
         }])
         .unwrap();
     set_agent_pane_screen_for_test(
@@ -704,7 +713,7 @@ fn runtime_attached_split_error_is_presentational_and_not_replayed_on_dismiss() 
 /// on terminal soft wrapping, whose continuation starts too far left.
 #[test]
 fn runtime_agent_plain_say_wraps_under_agent_indicator() {
-    let mut service = test_runtime_service();
+    let mut service = test_runtime_service_without_log_timestamps();
     service
         .attach_primary("primary", true, Size::new(28, 12).unwrap(), 120)
         .unwrap();

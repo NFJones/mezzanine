@@ -158,7 +158,7 @@ pub const DEFAULT_CONFIG_TOML: &str = r##"# Mezzanine default configuration.
 # Provider connections, model profiles, and provider presets are intentionally
 # absent from first-launch output; `mez auth login` adds those after login.
 # Schema version used for migrations. Change only through a supported migration.
-version = 106
+version = 107
 
 # Model-selected skills remain default-off when policy is absent. Explicit false
 # is a global veto; omission permits individual document/operator opt-ins.
@@ -285,9 +285,9 @@ shell_output_preview_lines = 5
 # rows. Legacy ANSI-only replay remains byte-preserving.
 agent_wrap_column_cap = 120
 # Display captured UTC HH:MM:SS once per structured log entry; content copy is unchanged.
-agent_log_timestamps = false
+agent_log_timestamps = true
 # Fixed ASCII clock format: %H, %M, %S, %% and printable literals; 1..32 cells.
-# Selecting a format never enables timestamps.
+# Selecting a format does not change whether timestamps are enabled.
 agent_log_timestamp_format = "%H:%M:%S"
 # Cursor shape: "block", "underline", or "bar".
 cursor_style = "block"

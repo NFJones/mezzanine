@@ -1283,6 +1283,7 @@ fn runtime_blocked_action_preserves_final_say_after_approval() {
 #[test]
 fn runtime_blocked_outcome_then_failure_publishes_each_once() {
     let mut service = test_runtime_service();
+    service.disable_agent_log_timestamps_for_tests();
     service
         .agent_shell_store_mut()
         .enter_or_resume("%1")
@@ -1860,6 +1861,7 @@ fn runtime_progress_say_chronology_reaches_provider_continuation_without_ledger(
 #[test]
 fn runtime_agent_keeps_redundant_progress_say_updates_visible() {
     let mut service = test_runtime_service();
+    service.disable_agent_log_timestamps_for_tests();
     let primary = service
         .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
         .unwrap();

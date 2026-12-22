@@ -1267,6 +1267,7 @@ async fn async_attached_terminal_loop_routes_agent_shell_input_non_modally() {
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn async_attached_terminal_loop_clears_agent_prompt_on_submit() {
     let mut service = test_service();
+    service.disable_agent_log_timestamps_for_tests();
     let primary = service
         .attach_primary("primary", true, Size::new(80, 24).unwrap(), 10)
         .unwrap();
@@ -1456,6 +1457,7 @@ async fn async_attached_terminal_loop_clears_agent_prompt_on_submit() {
 #[test]
 fn attached_agent_prompt_redraw_after_history_settles() {
     let mut service = test_service();
+    service.disable_agent_log_timestamps_for_tests();
     let primary = service
         .attach_primary("primary", true, Size::new(80, 24).unwrap(), 10)
         .unwrap();

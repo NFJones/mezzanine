@@ -4239,6 +4239,7 @@ fn runtime_agent_prompt_and_say_response_are_interleaved_in_pane_buffer() {
 #[test]
 fn runtime_user_prompt_logs_wrap_with_sixth_column_hanging_indent() {
     let mut service = test_runtime_service();
+    service.disable_agent_log_timestamps_for_tests();
     service
         .attach_primary("primary", true, Size::new(24, 24).unwrap(), 120)
         .unwrap();

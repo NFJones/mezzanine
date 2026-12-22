@@ -796,7 +796,9 @@ fn runtime_provider_output_limit_error_guides_then_escalates_without_compaction(
             format: ConfigFormat::Toml,
             scope: ConfigScope::Primary,
             trusted: true,
-            text: r#"[agents]
+            text: r#"[terminal]
+agent_log_timestamps = false
+[agents]
 default_provider = "runtime-batch"
 default_model_profile = "provider-output-limit-test"
 [providers.runtime-batch]

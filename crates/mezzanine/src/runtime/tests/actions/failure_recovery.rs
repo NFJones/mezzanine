@@ -401,6 +401,7 @@ fn runtime_non_shell_settlement_does_not_recreate_missing_pane_session() {
 #[test]
 fn runtime_unrecovered_failure_with_pending_sibling_explains_blocker() {
     let mut service = test_runtime_service();
+    service.disable_agent_log_timestamps_for_tests();
     service
         .attach_primary("primary", true, Size::new(90, 30).unwrap(), 120)
         .unwrap();
@@ -523,6 +524,7 @@ fn runtime_unrecovered_failure_with_pending_sibling_explains_blocker() {
 #[test]
 fn runtime_unrecovered_non_correctable_failure_explains_boundary() {
     let mut service = test_runtime_service();
+    service.disable_agent_log_timestamps_for_tests();
     service
         .attach_primary("primary", true, Size::new(90, 30).unwrap(), 120)
         .unwrap();

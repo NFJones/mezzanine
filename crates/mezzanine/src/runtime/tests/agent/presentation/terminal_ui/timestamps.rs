@@ -272,7 +272,9 @@ fn runtime_log_timestamps_copy_search_and_authored_clock_are_distinct() {
 #[test]
 fn runtime_log_timestamps_first_multiline_and_softwrap_are_visual_only() {
     let mut service = test_runtime_service_with_size(Size::new(80, 32).unwrap());
-    service.presentation.settings.terminal_agent_log_timestamps = true;
+    assert!(service.presentation.settings.terminal_agent_log_timestamps);
+    service.replace_config_layers(Vec::new()).unwrap();
+    assert!(service.presentation.settings.terminal_agent_log_timestamps);
     service.presentation.occurrence_clock_millis = Some(Some(3_723_000));
     service
         .agent_shell_store_mut()

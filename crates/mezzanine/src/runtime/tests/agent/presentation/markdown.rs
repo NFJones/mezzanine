@@ -445,6 +445,7 @@ fn runtime_agent_markdown_copy_omits_synthetic_frame_row() {
 #[test]
 fn runtime_agent_markdown_partial_and_continuation_copy_matches_rendered_selection() {
     let mut service = test_runtime_service();
+    service.disable_agent_log_timestamps_for_tests();
     service
         .attach_primary("primary", true, Size::new(24, 12).unwrap(), 120)
         .unwrap();
@@ -865,6 +866,7 @@ fn runtime_agent_markdown_wraps_to_120_cells_and_indents_continuations() {
 #[test]
 fn runtime_agent_markdown_thematic_break_expands_to_capped_divider_width() {
     let mut service = test_runtime_service();
+    service.disable_agent_log_timestamps_for_tests();
     service
         .attach_primary("primary", true, Size::new(200, 40).unwrap(), 120)
         .unwrap();

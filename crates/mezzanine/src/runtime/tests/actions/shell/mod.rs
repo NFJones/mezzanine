@@ -501,6 +501,7 @@ fn runtime_agent_shell_command_without_output_keeps_mez_framing_out_of_logs() {
 #[test]
 fn runtime_agent_shell_command_preview_is_wrapped_and_capped() {
     let mut service = test_runtime_service();
+    service.disable_agent_log_timestamps_for_tests();
     let primary = service
         .attach_primary("primary", true, Size::new(24, 8).unwrap(), 120)
         .unwrap();

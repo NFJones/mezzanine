@@ -121,7 +121,7 @@ fn runtime_occurrence_transcript_only_fork_keeps_original_record_evidence() {
             catalog_time
         );
         for width in [30, 48] {
-            let mut service = test_runtime_service();
+            let mut service = test_runtime_service_without_log_timestamps();
             service
                 .agent_shell_store_mut()
                 .enter_or_resume("%1")
@@ -174,7 +174,7 @@ fn runtime_occurrence_transcript_only_fork_keeps_original_record_evidence() {
                     .filter(|row| row.text.contains("Resumed Agent Session"))
                     .all(|row| row.presentation.is_none())
             );
-            let mut legacy = test_runtime_service();
+            let mut legacy = test_runtime_service_without_log_timestamps();
             legacy
                 .agent_shell_store_mut()
                 .enter_or_resume("%1")
@@ -942,8 +942,8 @@ fn runtime_occurrence_transcript_fallback_preserves_legacy_batch_framing() {
             "second record"
         }
         .into();
-        let mut legacy = test_runtime_service();
-        let mut typed = test_runtime_service();
+        let mut legacy = test_runtime_service_without_log_timestamps();
+        let mut typed = test_runtime_service_without_log_timestamps();
         for service in [&mut legacy, &mut typed] {
             service
                 .agent_shell_store_mut()

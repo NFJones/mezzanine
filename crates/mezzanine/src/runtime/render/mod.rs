@@ -188,7 +188,7 @@ impl Default for RuntimePresentationSettings {
             terminal_resize_debounce_ms: 200,
             terminal_render_rate_limit_fps: 30,
             terminal_agent_wrap_column_cap: crate::host::terminal::DEFAULT_AGENT_WRAP_COLUMN_CAP,
-            terminal_agent_log_timestamps: false,
+            terminal_agent_log_timestamps: true,
             terminal_agent_log_timestamp_format:
                 mez_core::presentation::LogTimestampFormat::default(),
             terminal_reduced_motion: false,

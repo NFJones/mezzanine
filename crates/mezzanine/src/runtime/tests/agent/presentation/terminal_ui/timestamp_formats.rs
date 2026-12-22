@@ -619,6 +619,7 @@ fn runtime_log_timestamp_format_reload_preserves_frozen_copy_and_source() {
 #[test]
 fn runtime_log_timestamp_format_off_and_invalid_reload_are_atomic() {
     let mut service = test_runtime_service_with_size(Size::new(80, 32).unwrap());
+    replace_format(&mut service, false, 80, "%H:%M:%S");
     service
         .agent_shell_store_mut()
         .enter_or_resume("%1")

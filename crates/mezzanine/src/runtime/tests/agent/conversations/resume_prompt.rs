@@ -311,6 +311,7 @@ fn runtime_agent_prompt_resume_completion_uses_cached_saved_sessions() {
 #[test]
 fn runtime_agent_prompt_resume_displays_saved_transcript_context() {
     let mut service = test_runtime_service();
+    service.disable_agent_log_timestamps_for_tests();
     let root = temp_root("runtime-agent-resume-display");
     let transcript_store = AgentTranscriptStore::new(root.clone());
     let cwd = format!("cwd={}", root.join("missing-directory").display());

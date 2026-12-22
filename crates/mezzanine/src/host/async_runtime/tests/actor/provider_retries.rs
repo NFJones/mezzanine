@@ -597,7 +597,9 @@ async fn async_actor_recovers_output_limit_failure_before_provider_retry() {
             format: ConfigFormat::Toml,
             scope: ConfigScope::Primary,
             trusted: true,
-            text: r#"[agents]
+            text: r#"[terminal]
+agent_log_timestamps = false
+[agents]
 default_provider = "openai"
 default_model_profile = "default"
 [providers.openai]

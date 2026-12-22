@@ -77,6 +77,7 @@ fn runtime_peer_message_endpoint_labels_use_agent_identity_not_pane_titles() {
 #[test]
 fn runtime_peer_message_echo_logs_sender_prefix_without_user_trust_domain() {
     let mut service = test_runtime_service();
+    service.disable_agent_log_timestamps_for_tests();
     service
         .attach_primary("primary", true, Size::new(24, 24).unwrap(), 120)
         .unwrap();
@@ -822,6 +823,7 @@ fn runtime_model_peer_mail_without_bridge_provenance_logs_at_sender_and_receiver
 #[test]
 fn runtime_direct_parent_peer_message_uses_stable_label_only_for_valid_exact_lineage() {
     let mut service = test_runtime_service();
+    service.disable_agent_log_timestamps_for_tests();
     service
         .attach_primary(
             "parent before rename",

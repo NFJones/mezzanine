@@ -18,7 +18,8 @@ fn runtime_peer_message_wraps_with_source_copy_payload() {
             format: ConfigFormat::Toml,
             scope: ConfigScope::Primary,
             trusted: true,
-            text: "[terminal]\nagent_wrap_column_cap = 24\n".to_string(),
+            text: "[terminal]\nagent_wrap_column_cap = 24\nagent_log_timestamps = false\n"
+                .to_string(),
         }])
         .unwrap();
     set_agent_pane_screen_for_test(
@@ -77,7 +78,7 @@ fn runtime_peer_message_wraps_with_source_copy_payload() {
 /// copy preserves the original multiline payload without display-only spacing.
 #[test]
 fn runtime_peer_message_authored_newlines_match_wrap_indentation() {
-    let mut service = test_runtime_service();
+    let mut service = test_runtime_service_without_log_timestamps();
     set_agent_pane_screen_for_test(
         &mut service,
         "%1",
@@ -213,7 +214,7 @@ fn runtime_peer_message_markdown_content_type_renders_markdown() {
 /// every physical row remains inside a narrow pane's transcript frame.
 #[test]
 fn runtime_peer_message_markdown_long_label_honors_narrow_frame_width() {
-    let mut service = test_runtime_service();
+    let mut service = test_runtime_service_without_log_timestamps();
     set_agent_pane_screen_for_test(
         &mut service,
         "%1",
@@ -256,7 +257,8 @@ fn runtime_peer_message_markdown_honors_configured_wrap_cap() {
             format: ConfigFormat::Toml,
             scope: ConfigScope::Primary,
             trusted: true,
-            text: "[terminal]\nagent_wrap_column_cap = 24\n".to_string(),
+            text: "[terminal]\nagent_wrap_column_cap = 24\nagent_log_timestamps = false\n"
+                .to_string(),
         }])
         .unwrap();
     set_agent_pane_screen_for_test(
@@ -306,7 +308,8 @@ fn runtime_peer_message_copy_keeps_adjacent_message_payloads() {
             format: ConfigFormat::Toml,
             scope: ConfigScope::Primary,
             trusted: true,
-            text: "[terminal]\nagent_wrap_column_cap = 24\n".to_string(),
+            text: "[terminal]\nagent_wrap_column_cap = 24\nagent_log_timestamps = false\n"
+                .to_string(),
         }])
         .unwrap();
     set_agent_pane_screen_for_test(

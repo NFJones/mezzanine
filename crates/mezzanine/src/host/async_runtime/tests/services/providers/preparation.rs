@@ -155,6 +155,7 @@ async fn exercise_live_preparation_failure(missing_profile: bool) {
         "missing-provider"
     };
     let (mut service, primary, root) = preparation_service(label);
+    service.disable_agent_log_timestamps_for_tests();
     service
         .execute_agent_shell_command(&primary, "broken task")
         .unwrap();

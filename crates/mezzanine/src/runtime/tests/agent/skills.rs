@@ -849,6 +849,7 @@ fn runtime_agent_context_omits_persisted_skill_payloads_from_replay() {
 #[test]
 fn runtime_explicit_skill_prompt_rejects_redundant_call_skill_loop() {
     let mut service = test_runtime_service();
+    service.disable_agent_log_timestamps_for_tests();
     service
         .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
         .unwrap();

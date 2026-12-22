@@ -448,7 +448,7 @@ fn runtime_missing_pane_presentation_does_not_recreate_agent_session() {
 /// layers after new durable presentation source is appended.
 #[test]
 fn runtime_agent_resize_projection_reuses_bounded_canonical_cache() {
-    let mut service = test_runtime_service();
+    let mut service = test_runtime_service_without_log_timestamps();
     let transcript_store = AgentTranscriptStore::new(temp_root("agent-resize-replay-cache"));
     service.set_agent_transcript_store(transcript_store);
     service

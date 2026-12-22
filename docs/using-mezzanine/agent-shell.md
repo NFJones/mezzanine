@@ -469,10 +469,11 @@ Structured agent output wraps at the smaller of the pane width and
 recovers logical text rather than inserting presentation-only wrap boundaries.
 Older ANSI-only saved records are replayed unchanged and may wrap differently.
 
-### Optional log occurrence timestamps
+### Log occurrence timestamps
 
-`terminal.agent_log_timestamps` defaults to `false`. Enabling it shows default
-**UTC HH:MM:SS** (eight cells and one separator) left of the two-cell log gutter,
+`terminal.agent_log_timestamps` defaults to `true`. Set it to `false` to hide
+timestamps. The default **UTC HH:MM:SS** format uses eight cells and one separator
+left of the two-cell log gutter,
 once at the original first row of each structured user/parent/peer message,
 thinking/rationale/say component, action header/preview/result, status/error/macro
 or structured shell-output entry. Authored newlines, tables and wrapped rows
@@ -492,7 +493,7 @@ and `%%` (literal percent), 1–32 decoded cells and at most 64 source bytes.
 `%H:%M` gives five cells; `[%S-%M-%H]` gives ten. This is not arbitrary
 chrono/strftime formatting: empty/malformed, non-ASCII/control, date, fraction,
 locale, flag, width and unknown directives reject before mutation. Selecting
-a format never enables timestamps; literal-only formats still blank completely
+a format does not change enablement; literal-only formats still blank completely
 for unavailable/cropped instants. Clock-only formats do not restrict the year.
 There is no timezone setting. Rendering never reads the current
 clock or timezone files, and there is no periodic timestamp repaint.

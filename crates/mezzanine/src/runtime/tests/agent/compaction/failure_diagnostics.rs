@@ -468,6 +468,11 @@ async fn qualify_retained_trust_wake(
     use crate::security::audit::{AuditConfig, AuditLog};
 
     let (mut service, store, _) = queued_source(true);
+    let mut layers = service.config_layers().to_vec();
+    layers[0]
+        .text
+        .push_str("\n[terminal]\nagent_log_timestamps = false\n");
+    service.replace_config_layers(layers).unwrap();
     let primary = service.session.layout_owner_client_id().unwrap().clone();
     let accepted = service
         .execute_agent_shell_command(&primary, "wait for this trust decision")

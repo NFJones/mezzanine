@@ -78,6 +78,13 @@ impl RuntimeSessionService {
         self.set_host_clipboard(host_clipboard);
     }
 
+    /// Pins timestamp-free presentation geometry without replacing config layers.
+    #[cfg(test)]
+    pub(crate) fn disable_agent_log_timestamps_for_tests(&mut self) {
+        self.presentation.settings.terminal_agent_log_timestamps = false;
+        self.refresh_agent_log_frame_settings().unwrap();
+    }
+
     /// Runs the from parts operation for this subsystem.
     ///
     /// The function keeps parsing, state changes, and error propagation in

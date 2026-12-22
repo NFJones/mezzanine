@@ -5469,10 +5469,11 @@ two-cell footprint and source-copy offsets. Editable input remains gutter-free;
 legacy ANSI-only records MUST NOT be heuristically
 rewritten to adopt current styling. Structured agent-mode log rows and rendered transcript
 presentation MAY display captured occurrence times when
-`terminal.agent_log_timestamps = true`; the default MUST be false. The default
+`terminal.agent_log_timestamps` is true (the default). An authored `false`
+MUST disable the timestamp margin. The default
 `terminal.agent_log_timestamp_format = "%H:%M:%S"` MUST preserve eight ASCII UTC
 `HH:MM:SS` cells followed by one separator LEFT of the existing two-cell gutter.
-Format selection alone MUST NOT enable timestamps. Accepted formats MUST contain
+Format selection alone MUST NOT change timestamp enablement. Accepted formats MUST contain
 only printable ASCII literals (0x20 through 0x7e), zero-padded numeric `%H`, `%M`,
 `%S`, and `%%` for a literal percent. The decoded width MUST be 1 through 32 cells
 and source length at most 64 bytes. Empty/malformed, non-ASCII/control-bearing,
@@ -5504,7 +5505,7 @@ margin MUST be suppressed when `min(pane content width, configured cap)` is
 less than `format width + 13` cells (21 by default), preserving room for the longest fixed thinking label and
 wide graphemes. Timestamp styling MUST reuse the passive agent framing's dim,
 foreground-only `agent_transcript_status` semantic rendition and MUST NOT bleed
-into independent gutter/category/body styles. Default-off rows MUST retain their
+into independent gutter/category/body styles. With timestamps disabled, rows MUST retain their
 existing cells, styles and wrapping, including legacy pane-width soft wrapping
 of unbroken Markdown tokens. Ordinary PTY chunks without semantic entry proof
 MUST remain untagged and retain the physical pane width. Editable composer,
@@ -6835,14 +6836,14 @@ The top-level configuration object MUST support the following keys:
 - `extensions`
 
 The `version` key MUST identify the configuration schema version. Mezzanine
-schema version 106 is the current implemented configuration schema version for this
+schema version 107 is the current implemented configuration schema version for this
 specification revision. Implementations MUST reject a configuration file whose
 declared schema version is greater than the newest schema version understood by
 the binary.
 
 The `101 -> 102` migration MUST preserve every authored
 `terminal.agent_log_timestamps` value and neighboring terminal setting in TOML,
-YAML and JSON. Absent values inherit false; migration MUST NOT enable display.
+YAML and JSON. Migration MUST NOT materialize an enablement choice for absent values.
 
 The `102 -> 103` migration MUST preserve every authored
 `terminal.agent_log_timestamp_format`, enablement choice and neighboring setting
@@ -6858,6 +6859,10 @@ settings. An omitted `agents.maap_repair_attempt_limit` MUST inherit `5`.
 
 The `105 -> 106` migration MUST advance only the version, preserving authored
 settings without adding a `providers.<name>.access_support` table.
+
+The `106 -> 107` migration MUST advance only the version. An omitted
+`terminal.agent_log_timestamps` MUST inherit `true`; an authored `false`
+remains an opt-out. Authored formats and neighboring settings MUST be preserved.
 
 The `91 -> 92` migration MUST remove every authored
 `frames.window.pills.<name>.style` leaf while preserving all other window-pill

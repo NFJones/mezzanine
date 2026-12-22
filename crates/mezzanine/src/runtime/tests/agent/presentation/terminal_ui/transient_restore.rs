@@ -14,7 +14,7 @@ use super::*;
 /// the active shell preview once after that provider projection.
 #[test]
 fn runtime_agent_resize_reprojects_provider_and_shell_preview() {
-    let mut service = test_runtime_service();
+    let mut service = test_runtime_service_without_log_timestamps();
     let transcript_store = AgentTranscriptStore::new(temp_root("agent-transient-resize"));
     service
         .attach_primary("primary", true, Size::new(40, 12).unwrap(), 120)

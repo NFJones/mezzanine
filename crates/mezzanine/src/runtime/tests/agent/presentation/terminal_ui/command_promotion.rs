@@ -80,7 +80,7 @@ fn assert_attached_command_frame_matches_full_draw(
 #[tokio::test]
 async fn runtime_streaming_command_completion_promotes_without_full_redraw() {
     for log_level in [AgentLogLevel::Normal, AgentLogLevel::Verbose] {
-        let mut service = test_runtime_service();
+        let mut service = test_runtime_service_without_log_timestamps();
         let transcript_store = AgentTranscriptStore::new(temp_root("streaming-command-promotion"));
         service.set_agent_transcript_store(transcript_store.clone());
         let primary = service

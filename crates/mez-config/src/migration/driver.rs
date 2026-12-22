@@ -554,6 +554,10 @@ pub fn migrate_config_text(
                 current_text = advance_version(format, &current_text, 106)?;
                 current_version = 106;
             }
+            106 => {
+                current_text = advance_version(format, &current_text, 107)?;
+                current_version = 107;
+            }
             unsupported => {
                 return Err(MezError::config(format!(
                     "no migration path is available from configuration schema version {unsupported}"

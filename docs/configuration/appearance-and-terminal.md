@@ -52,14 +52,16 @@ at grapheme boundaries. Legacy ANSI-only presentation
 records remain byte-preserving and can therefore wrap at the physical pane
 width instead.
 
-Set `terminal.agent_log_timestamps = true` to show captured occurrence times in
-**UTC HH:MM:SS** by default, once per proven structured log entry. It defaults off.
+By default, captured occurrence times appear as **UTC HH:MM:SS** once per
+proven structured log entry. Set `terminal.agent_log_timestamps = false` to
+hide them.
 `terminal.agent_log_timestamp_format` defaults to `%H:%M:%S`. It accepts printable
 ASCII literals and only `%H`, `%M`, `%S` (two zero-padded numeric cells) and `%%`
 (one literal percent), with 1–32 decoded cells and at most 64 source bytes.
 For example `%H:%M` is five cells and `[%S-%M-%H]` is ten. Empty/malformed formats,
 controls/non-ASCII, dates, fractions, locale, flags and explicit widths reject;
-this is not arbitrary chrono/strftime formatting. A format never enables display.
+this is not arbitrary chrono/strftime formatting. Changing the format does not
+change enablement.
 The selected clock width and one separator precede the existing two-cell gutter;
 continuations (including a cropped first visible row) reserve blank width-plus-one
 padding. Unknown/unrepresentable times are blank, opaque PTY/ANSI rows remain

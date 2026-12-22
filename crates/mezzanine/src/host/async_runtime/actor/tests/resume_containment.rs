@@ -255,7 +255,7 @@ fn resume_containment_freshness_and_duplicate_generation() {
                 let mut layers = service.config_layers().to_vec();
                 layers[0]
                     .text
-                    .push_str("\n[terminal]\nagent_log_timestamps=true\n");
+                    .push_str("\n[terminal]\nagent_log_timestamps=false\n");
                 service.replace_config_layers(layers).unwrap();
             }
             _ => unreachable!(),

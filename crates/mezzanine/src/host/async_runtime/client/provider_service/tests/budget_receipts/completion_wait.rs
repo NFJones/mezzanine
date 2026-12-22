@@ -2626,6 +2626,9 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
             let _ = extra.shutdown().await;
         }
     });
+    if mode == CompletionCase::Release || late_draining {
+        service.disable_agent_log_timestamps_for_tests();
+    }
     let (handle, actor) = spawn_completion_actor(service);
     let drains = ProviderObservationDrains::default();
     let native_finished = Arc::new(std::sync::atomic::AtomicBool::new(false));

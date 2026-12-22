@@ -1590,6 +1590,7 @@ fn runtime_group_fanout_receipts_are_scoped_to_each_committing_recipient() {
     let root = temp_root("runtime-group-fanout-receipts");
     let store = AgentTranscriptStore::new(root.clone());
     let mut service = test_runtime_service();
+    service.disable_agent_log_timestamps_for_tests();
     service.set_agent_transcript_store(store.clone());
     let primary = service
         .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
