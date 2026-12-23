@@ -13,7 +13,7 @@ use crate::{Result, TranscriptStoreError};
 use mez_agent::{
     ContextBlockOccurrenceId, ContextBlockRecord, ContextSourceKind, ReplayEpochContext,
     TranscriptEntry, TranscriptRole,
-    transcript::{TranscriptContextEvent, TranscriptContextRecord},
+    transcript::{TranscriptContextEvent, TranscriptContextRecord, TranscriptSettlementAudit},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1330,6 +1330,13 @@ pub(super) fn qualify_controls(
         let Some(record) = TranscriptContextRecord::from_transcript_content(&row.content)? else {
             continue;
         };
+        if TranscriptSettlementAudit::is_legacy_row(row, &record) {
+            let id = record.record().occurrence_id();
+            if members.remove(&id).is_some() || !seen.insert(id) {
+                return Err(invalid("settlement audit conflicts with execution source"));
+            }
+            continue;
+        }
         let TranscriptContextEvent::ExecutionBlock {
             execution_group_id: Some(group),
             ordinal: Some(ordinal),
@@ -1548,6 +1555,18 @@ pub(super) fn qualify_rows(
             events.push(None);
             continue;
         }
+        if let Some(audit) = TranscriptSettlementAudit::decode(&row.content)? {
+            audit.validate_row(row)?;
+            let id = audit.record().occurrence_id();
+            if !seen.insert(id) || index.contains_key(&id) || indexed.contains_key(&id) {
+                return Err(invalid(
+                    "settlement audit conflicts with original replay source",
+                ));
+            }
+            audit_slots.insert(row.sequence);
+            events.push(None);
+            continue;
+        }
         if mez_agent::transcript::TranscriptPeerStateRecord::from_transcript_content(&row.content)?
             .is_some()
         {
@@ -1577,6 +1596,17 @@ pub(super) fn qualify_rows(
         };
         if !seen.insert(authored.record().occurrence_id()) {
             return Err(invalid("replay row repeats an original source occurrence"));
+        }
+        if TranscriptSettlementAudit::is_legacy_row(row, &authored) {
+            let id = authored.record().occurrence_id();
+            if index.contains_key(&id) || indexed.contains_key(&id) {
+                return Err(invalid(
+                    "settlement audit conflicts with original replay source",
+                ));
+            }
+            audit_slots.insert(row.sequence);
+            events.push(None);
+            continue;
         }
         if audit_rows.is_original(row, authored.record().occurrence_id())? {
             if index.contains_key(&authored.record().occurrence_id()) {

@@ -5847,6 +5847,19 @@ impl AgentTranscriptStore {
         if current_revision != expected_revision {
             return Ok(CompareAndSwapTranscriptEntryResult::Stale { current_revision });
         }
+        if entry.role == mez_agent::TranscriptRole::System {
+            use mez_agent::transcript::TranscriptSettlementAudit as Audit;
+            if Audit::is_audit_row(entry)?
+                || Audit::is_audit_row(&TranscriptEntry {
+                    content: content.clone(),
+                    ..entry.clone()
+                })?
+            {
+                return Err(TranscriptStoreError::invalid_state(
+                    "cannot edit original completion settlement audit records",
+                ));
+            }
+        }
         if entry.role == mez_agent::TranscriptRole::System
             && (mez_agent::transcript::TranscriptPeerStateRecord::from_transcript_content(
                 &entry.content,

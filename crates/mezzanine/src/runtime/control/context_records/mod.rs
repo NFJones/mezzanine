@@ -514,6 +514,21 @@ impl RuntimeContextRecords {
                 stable: None,
             };
         }
+        match mez_agent::transcript::TranscriptSettlementAudit::decode(&entry.content) {
+            Ok(None) => {}
+            result => {
+                if !result
+                    .is_ok_and(|audit| audit.is_some_and(|audit| audit.validate_row(entry).is_ok()))
+                {
+                    self.invalid = true;
+                }
+                return DecodedContextRow {
+                    event: None,
+                    record: None,
+                    stable: None,
+                };
+            }
+        }
         match mez_agent::transcript::TranscriptPeerStateRecord::from_transcript_content(
             &entry.content,
         ) {
@@ -558,6 +573,13 @@ impl RuntimeContextRecords {
         }
         match TranscriptContextRecord::from_transcript_content(&entry.content) {
             Ok(Some(record)) => {
+                if mez_agent::transcript::TranscriptSettlementAudit::is_legacy_row(entry, &record) {
+                    return DecodedContextRow {
+                        event: None,
+                        record: None,
+                        stable: None,
+                    };
+                }
                 let (event, record, stable) = record.into_parts();
                 if observe_stable {
                     self.observe_stable(entry.sequence, stable.as_deref());

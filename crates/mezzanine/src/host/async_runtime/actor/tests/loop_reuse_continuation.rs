@@ -719,14 +719,9 @@ async fn loop_reuse_resumes_once_after_exact_terminal_append() {
     .await;
     assert_eq!(actor.service.agent_turn_ledger().turns().len(), 2);
     let saved = store.inspect(batch.conversation_id()).unwrap();
+    assert_eq!(saved.len(), batch.entries().len());
     for row in batch.entries() {
-        assert_eq!(
-            saved
-                .iter()
-                .filter(|saved| saved.sequence == row.sequence)
-                .count(),
-            1
-        );
+        assert_eq!(saved.iter().filter(|saved| *saved == row).count(), 1);
     }
     let next = actor
         .service

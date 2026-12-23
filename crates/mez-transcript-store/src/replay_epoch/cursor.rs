@@ -301,14 +301,9 @@ impl ArchiveCut {
         row: &TranscriptEntry,
     ) -> Result<()> {
         if self.through_sequence > 0
-            && row.role == TranscriptRole::System
-            && let Some(authored) = TranscriptContextRecord::from_transcript_content(&row.content)?
+            && let Some(origin) = crate::row_origins::authored_origin(row)?
             && store
-                .indexed_occurrence_reference_locked(
-                    cid,
-                    authored.record().occurrence_id(),
-                    self.through_sequence,
-                )?
+                .indexed_occurrence_reference_locked(cid, origin, self.through_sequence)?
                 .is_some_and(|old| old.sequence <= self.through_sequence)
         {
             return Err(invalid(

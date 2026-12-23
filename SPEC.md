@@ -11626,6 +11626,12 @@ their original canonical context with an original occurrence and cost. Archive
 projection MUST reuse that occurrence rather than allocate an archive-only copy.
 An observation owns no action or append receipt and MUST NOT retire its original
 action group. Repeated staging of unchanged facts MUST retain the same occurrence.
+Completion settlement evidence written without a canonical observation MUST use
+an archive-only record with stable retry identity in the existing append. It MUST
+NOT allocate a canonical sequence, participate in execution membership, or grant
+lifecycle authority. Replay MAY recognize the exact legacy archive-only producer
+format without rewriting its original row; conflicting canonical claims MUST
+refuse rather than renumber or drop authored history.
 Product loader/migration adoption follows storage qualification: legacy authority
 requires an explicit transition, and legacy readers/writers MUST refuse the
 one-head formats rather than silently treating them as raw-history absence.

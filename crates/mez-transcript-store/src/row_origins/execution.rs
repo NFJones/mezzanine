@@ -30,6 +30,9 @@ pub struct IndexedExecutionSource {
     /// Original peer sequence; absent for existing execution descriptors.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_sequence: Option<u64>,
+    /// Older descriptors predate the settlement-audit classification.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    checked_settlement_audit: bool,
 }
 
 impl IndexedExecutionSource {
@@ -107,6 +110,9 @@ impl AgentTranscriptStore {
             else {
                 continue;
             };
+            if mez_agent::transcript::TranscriptSettlementAudit::is_legacy_row(row, &record) {
+                continue;
+            }
             let (group, ordinal, peer_sequence) = match record.event() {
                 TranscriptContextEvent::ExecutionBlock {
                     execution_group_id: Some(group),
@@ -137,6 +143,7 @@ impl AgentTranscriptStore {
                 agent_id: row.agent_id.clone(),
                 pane_id: row.pane_id.clone(),
                 peer_sequence,
+                checked_settlement_audit: true,
             };
             source.validate()?;
             sources.push(source);
@@ -260,6 +267,59 @@ impl AgentTranscriptStore {
             }
             if source.image.sequence <= through {
                 found.insert(id, source);
+            }
+        }
+        // Old descriptors did not distinguish settlement audit rows. Verify
+        // only the original rows that a current control actually references.
+        let legacy = found
+            .iter()
+            .filter(|(_, source)| {
+                !source.checked_settlement_audit
+                    && source.peer_sequence.is_none()
+                    && source
+                        .group
+                        .starts_with(&format!("{}:provider-response:", source.turn_id))
+            })
+            .map(|(id, source)| (*id, source.image.sequence))
+            .collect::<BTreeMap<_, _>>();
+        if !legacy.is_empty() {
+            let mut originals = if let Some(rows) =
+                self.sealed_occurrences(conversation, &legacy.keys().copied().collect())?
+            {
+                rows.into_iter()
+                    .map(|row| (row.sequence, row))
+                    .collect::<BTreeMap<_, _>>()
+            } else {
+                // Pre-frame archives have no authenticated point read. Use one
+                // checked pass for all requested old references, not one per ID.
+                let sequences = legacy
+                    .values()
+                    .copied()
+                    .collect::<std::collections::BTreeSet<_>>();
+                let mut originals = BTreeMap::new();
+                Self::visit_validated_transcript(
+                    conversation,
+                    self.history_reader(conversation)?,
+                    |row| {
+                        if sequences.contains(&row.sequence) {
+                            originals.insert(row.sequence, row);
+                        }
+                    },
+                )?;
+                originals
+            };
+            for (id, sequence) in legacy {
+                let row = originals
+                    .remove(&sequence)
+                    .ok_or_else(|| invalid("original execution row is missing"))?;
+                if self.transcript_entry_revision(&row)? != found[&id].image.digest {
+                    return Err(invalid("original execution row image changed"));
+                }
+                if mez_agent::transcript::TranscriptSettlementAudit::is_audit_row(&row)? {
+                    return Err(invalid(
+                        "execution control cannot claim settlement audit evidence",
+                    ));
+                }
             }
         }
         Ok(found)

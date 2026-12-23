@@ -1105,7 +1105,9 @@ fn assert_budget_external_audit_refusal_archive(
     mcp: bool,
 ) {
     use mez_agent::ContextSourceKind;
-    use mez_agent::transcript::{TranscriptContextEvent, TranscriptContextRecord};
+    use mez_agent::transcript::{
+        TranscriptContextEvent, TranscriptContextRecord, TranscriptSettlementAudit,
+    };
 
     let rows = store.inspect(&conversation).unwrap();
     let records = rows
@@ -1144,7 +1146,7 @@ fn assert_budget_external_audit_refusal_archive(
     assert!(content.lines().any(|line| line == body));
     let exact_attempt = serde_json::json!([action, attempt]);
     let mut refusal_records = 0;
-    for record in &records {
+    let canonical = records.iter().filter_map(|record| {
         let TranscriptContextEvent::ExecutionBlock {
             source: ContextSourceKind::CommittedEvidence,
             label,
@@ -1152,12 +1154,24 @@ fn assert_budget_external_audit_refusal_archive(
             ..
         } = record.event()
         else {
-            continue;
+            return None;
         };
-        if label != "completion settlement evidence v1" {
-            continue;
+        (label == "completion settlement evidence v1")
+            .then(|| serde_json::from_str::<serde_json::Value>(content).unwrap())
+    });
+    let audit = rows.iter().filter_map(|row| {
+        if row.conversation_id != conversation
+            || row.turn_id != *turn
+            || row.agent_id != agent
+            || row.pane_id != pane
+        {
+            return None;
         }
-        let evidence: serde_json::Value = serde_json::from_str(content).unwrap();
+        let audit = TranscriptSettlementAudit::decode(&row.content).unwrap()?;
+        audit.validate_row(row).unwrap();
+        Some(serde_json::from_str::<serde_json::Value>(audit.evidence()).unwrap())
+    });
+    for evidence in canonical.chain(audit) {
         let settlement = &evidence["completion_settlement"];
         if settlement["group"] != group.as_str() {
             continue;

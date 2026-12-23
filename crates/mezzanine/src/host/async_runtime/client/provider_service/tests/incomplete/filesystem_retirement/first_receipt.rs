@@ -242,7 +242,16 @@ async fn qualify_first_archive_receipt_refusal(count: usize, late: bool) {
         })
         .expect("original archive proposal must remain queued");
     let frozen = proposal.entries().iter().rev().find_map(|row| {
-        use mez_agent::transcript::{TranscriptContextEvent, TranscriptContextRecord};
+        use mez_agent::transcript::{
+            TranscriptContextEvent, TranscriptContextRecord, TranscriptSettlementAudit,
+        };
+        if let Some(audit) = TranscriptSettlementAudit::decode(&row.content).unwrap() {
+            audit.validate_row(row).unwrap();
+            return serde_json::from_str::<serde_json::Value>(audit.evidence())
+                .unwrap()
+                .get("completion_settlement")
+                .cloned();
+        }
         let record = TranscriptContextRecord::from_transcript_content(&row.content).unwrap()?;
         match record.event() {
             TranscriptContextEvent::ExecutionBlock {

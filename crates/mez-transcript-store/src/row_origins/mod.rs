@@ -690,9 +690,13 @@ fn insert_origins(
 
 /// Only actual system records own typed metadata. A literal user marker remains
 /// ordinary source and cannot replace the row's imported identity or role.
-fn authored_origin(row: &TranscriptEntry) -> Result<Option<ContextBlockOccurrenceId>> {
+pub(super) fn authored_origin(row: &TranscriptEntry) -> Result<Option<ContextBlockOccurrenceId>> {
     if row.role != TranscriptRole::System {
         return Ok(None);
+    }
+    if let Some(audit) = mez_agent::transcript::TranscriptSettlementAudit::decode(&row.content)? {
+        audit.validate_row(row)?;
+        return Ok(Some(audit.record().occurrence_id()));
     }
     Ok(
         TranscriptContextRecord::from_transcript_content(&row.content)?

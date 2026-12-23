@@ -145,6 +145,9 @@ impl TranscriptContextRecord {
         if super::TranscriptExecutionStateRecord::from_transcript_content(content)?.is_some() {
             return Ok(None);
         }
+        if super::TranscriptSettlementAudit::decode(content)?.is_some() {
+            return Ok(None);
+        }
         if !is_accounted_context_record(content) {
             return Ok(None);
         }
@@ -186,6 +189,9 @@ impl TranscriptContextRecord {
             return Ok(false);
         }
         if super::TranscriptExecutionStateRecord::from_transcript_content(content)?.is_some() {
+            return Ok(false);
+        }
+        if super::TranscriptSettlementAudit::decode(content)?.is_some() {
             return Ok(false);
         }
         if !is_accounted_context_record(content) {

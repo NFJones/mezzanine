@@ -29,18 +29,30 @@ impl RuntimeContextRecords {
             return Ok(None);
         }
         let mut authored = BTreeMap::new();
+        let mut seen = std::collections::BTreeSet::new();
         for row in rows {
             if row.conversation_id != conversation {
                 return Err(invalid());
             }
-            if row.role == mez_agent::transcript::TranscriptRole::System
-                && let Some(record) =
-                    TranscriptContextRecord::from_transcript_content(&row.content)?
-                && authored
-                    .insert(record.record().occurrence_id(), row)
-                    .is_some()
+            if row.role != mez_agent::transcript::TranscriptRole::System {
+                continue;
+            }
+            use mez_agent::transcript::TranscriptSettlementAudit;
+            if let Some(audit) = TranscriptSettlementAudit::decode(&row.content)? {
+                audit.validate_row(row)?;
+                if !seen.insert(audit.record().occurrence_id()) {
+                    return Err(invalid());
+                }
+            } else if let Some(record) =
+                TranscriptContextRecord::from_transcript_content(&row.content)?
             {
-                return Err(invalid());
+                let id = record.record().occurrence_id();
+                if !seen.insert(id) {
+                    return Err(invalid());
+                }
+                if !TranscriptSettlementAudit::is_legacy_row(row, &record) {
+                    authored.insert(id, row);
+                }
             }
         }
         for (root, start) in &self.task_admissions {

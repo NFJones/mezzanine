@@ -9,6 +9,116 @@ use crate::runtime::control::context::{
 };
 use crate::test_support::replay_epoch::{CONVERSATION, Fixture, OLD_PROMPT, SAVED_POLICY};
 
+/// Two old archive-only settlement rows used to allocate both chronology slots
+/// ahead of a real reservation. A typed audit row must be equally inert, and
+/// the physical archive must still expose every original row.
+#[test]
+fn replay_epoch_settlement_audit_does_not_spend_reserved_slots() {
+    use mez_agent::transcript::TranscriptSettlementAudit;
+
+    let fixture = Fixture::new();
+    let frontier = fixture.source.checkpoint().unwrap().next_event_sequence();
+    let row = |sequence, turn: &str, content| TranscriptEntry {
+        conversation_id: CONVERSATION.into(),
+        sequence,
+        created_at_unix_seconds: 123,
+        role: TranscriptRole::System,
+        turn_id: turn.into(),
+        agent_id: "original-agent".into(),
+        pane_id: "original-pane".into(),
+        content,
+    };
+    let evidence = |sequence, turn: &str, typed, canonical| {
+        let group = mez_agent::ContextExecutionGroupId::new(format!(
+            "{turn}:provider-response:{}",
+            "a".repeat(64)
+        ))
+        .unwrap();
+        let content = serde_json::json!({"completion_settlement": {
+            "version": 1, "turn_id": turn, "group": group.as_str(),
+            "admitted_actions": [], "issued_attempts": [], "retained_delivery_ids": [],
+            "context_committed_ids": [], "required_failures": [], "possible_effects": false,
+            "automatic_replay_allowed": false, "candidate_witness_is_gate_or_disk_acceptance": false,
+            "paint_revoked": false, "original_loop_role": {"iteration": 1},
+            "task_result_milestone": "NotEntered", "scheduler_milestone": "NotEntered"
+        }})
+        .to_string();
+        let block = ContextBlock::evidence_event(
+            ContextSourceKind::CommittedEvidence,
+            "completion settlement evidence v1",
+            content,
+        );
+        let record = ContextBlockRecord::allocate(&block).unwrap();
+        let encoded = if typed {
+            TranscriptSettlementAudit::encode(group, record, block.content).unwrap()
+        } else {
+            let group = if canonical {
+                mez_agent::ContextExecutionGroupId::new(format!(
+                    "{}/settlement/{}",
+                    group.as_str(),
+                    "b".repeat(64)
+                ))
+                .unwrap()
+            } else {
+                group
+            };
+            let event = TranscriptContextEvent::execution_block_with_metadata(
+                block.source,
+                block.label,
+                block.content,
+                group,
+                1,
+                None,
+            )
+            .unwrap();
+            TranscriptContextRecord::new(event, record, None)
+                .unwrap()
+                .to_transcript_content()
+                .unwrap()
+        };
+        (row(sequence, turn, encoded), record)
+    };
+    let prompt = ContextBlock::user_event("user prompt", "explicit follow-up");
+    let record = ContextBlockRecord::allocate(&prompt).unwrap();
+    let event = TranscriptContextEvent::task_admission(
+        frontier + 1024,
+        record.occurrence_id(),
+        prompt.label,
+        prompt.content,
+    )
+    .unwrap();
+    let (canonical_row, canonical) = evidence(4, "real-observation", false, true);
+    let rows = [
+        evidence(1, "old-joined", false, false).0,
+        evidence(2, "old-retirement", false, false).0,
+        evidence(3, "new-retirement", true, false).0,
+        canonical_row,
+        row(
+            5,
+            "followup-turn",
+            TranscriptContextRecord::new(event, record, None)
+                .unwrap()
+                .to_transcript_content()
+                .unwrap(),
+        ),
+    ];
+    let batch =
+        crate::storage::transcript::TranscriptAppendBatch::owned_rows(rows.to_vec()).unwrap();
+    fixture
+        .store
+        .commit_accounted_transcript_batch(&batch, 123)
+        .unwrap();
+    let reopened = execute_runtime_agent_history_epoch_work(work(&fixture, "other-pane")).unwrap();
+    let context = reopened.records.import_context(reopened.blocks).unwrap();
+    let tail = &context.chronology()[fixture.source.context().chronology().len()..];
+    assert_eq!(tail.len(), 2);
+    assert_eq!(tail[0].record(), canonical);
+    assert_eq!(tail[0].sequence().get(), frontier);
+    assert_eq!(tail[1].record(), record);
+    assert_eq!(tail[1].sequence().get(), frontier + 1024);
+    assert_eq!(fixture.store.inspect(CONVERSATION).unwrap(), rows);
+}
+
 /// A new stop marker stays in checkpoint replay with its original reservation.
 /// A follow-up that actually claims the same authored slot must still fail.
 #[test]

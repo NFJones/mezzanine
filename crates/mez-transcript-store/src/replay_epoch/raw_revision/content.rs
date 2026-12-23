@@ -3,7 +3,9 @@
 //! edited text. Literal projection uses the same privacy renderer as runtime.
 
 use super::*;
-use mez_agent::transcript::{TranscriptContextEvent as Event, TranscriptContextRecord as Record};
+use mez_agent::transcript::{
+    TranscriptContextEvent as Event, TranscriptContextRecord as Record, TranscriptSettlementAudit,
+};
 use mez_agent::{
     ContextBlock, ContextBlockRecord, ContextPlacement, ContextSourceKind, TranscriptEntry,
     TranscriptRole,
@@ -26,7 +28,14 @@ pub(super) fn semantic(row: &TranscriptEntry) -> Result<Option<(Event, Option<Re
         return Ok(None);
     }
     if let Some(record) = Record::from_transcript_content(&row.content)? {
+        if TranscriptSettlementAudit::is_legacy_row(row, &record) {
+            return Ok(None);
+        }
         return Ok(Some((record.event().clone(), Some(record))));
+    }
+    if let Some(audit) = TranscriptSettlementAudit::decode(&row.content)? {
+        audit.validate_row(row)?;
+        return Ok(None);
     }
     if let Some(event) = Event::from_transcript_content(&row.content) {
         return Ok(Some((event, None)));
@@ -47,6 +56,15 @@ pub(super) fn revise(
     canonical: Option<&ContextBlock>,
 ) -> Result<(Option<ContextBlock>, Option<ContextBlockRecord>)> {
     for row in [original, &*updated] {
+        if row.role == TranscriptRole::System
+            && (TranscriptSettlementAudit::decode(&row.content)?.is_some()
+                || Record::from_transcript_content(&row.content)?
+                    .is_some_and(|record| TranscriptSettlementAudit::is_legacy_row(row, &record)))
+        {
+            return Err(invalid(
+                "cannot edit original completion settlement audit records",
+            ));
+        }
         if row.role == TranscriptRole::System
             && mez_agent::transcript::TranscriptPeerStateRecord::from_transcript_content(
                 &row.content,

@@ -1675,23 +1675,6 @@ impl RuntimeSessionService {
         content: String,
         retained: Option<mez_agent::ContextBlockRecord>,
     ) -> Result<mez_agent::ContextBlockRecord> {
-        let ordinal = candidate
-            .entries
-            .iter()
-            .filter_map(|entry| {
-                match TranscriptContextEvent::from_transcript_content(&entry.content) {
-                    Some(TranscriptContextEvent::ExecutionBlock {
-                        execution_group_id: Some(owner),
-                        ordinal: Some(ordinal),
-                        ..
-                    }) if &owner == group => Some(ordinal),
-                    _ => None,
-                }
-            })
-            .max()
-            .unwrap_or(0)
-            .checked_add(1)
-            .ok_or_else(|| MezError::invalid_state("completion evidence ordinal exhausted"))?;
         let block = mez_agent::ContextBlock::evidence_event(
             ContextSourceKind::CommittedEvidence,
             "completion settlement evidence v1",
@@ -1701,15 +1684,6 @@ impl RuntimeSessionService {
             Some(record) => record.restored(&block)?,
             None => mez_agent::ContextBlockRecord::allocate(&block)?,
         };
-        let event = TranscriptContextEvent::execution_block_with_metadata(
-            ContextSourceKind::CommittedEvidence,
-            "completion settlement evidence v1",
-            content,
-            group.clone(),
-            ordinal,
-            None,
-        )
-        .ok_or_else(|| MezError::invalid_state("completion evidence cannot be safely encoded"))?;
         let sequence = u64::try_from(candidate.entries.len())
             .ok()
             .and_then(|count| count.checked_add(2))
@@ -1722,8 +1696,11 @@ impl RuntimeSessionService {
             turn_id: candidate.turn.turn_id.clone(),
             agent_id: candidate.turn.agent_id.clone(),
             pane_id: candidate.turn.pane_id.clone(),
-            content: mez_agent::transcript::TranscriptContextRecord::new(event, record, None)?
-                .to_transcript_content()?,
+            content: mez_agent::transcript::TranscriptSettlementAudit::encode(
+                group.clone(),
+                record,
+                content,
+            )?,
         };
         entry.validate()?;
         candidate.entries.push(entry);
