@@ -64,49 +64,38 @@ impl RuntimeSessionService {
                     "canonical recovery diagnostic lost its actual context owner",
                 )
             })?;
-        if Self::append_canonical_recovery_diagnostic(&mut candidate, imported, turn, execution)? {
+        if let Some(diagnostic) =
+            Self::new_canonical_recovery_diagnostic(&candidate, imported, turn, execution)?
+        {
+            candidate.append_conversation_events([diagnostic])?;
             self.agent_turn_contexts_mut()
                 .insert(turn.turn_id.clone(), candidate);
         }
         Ok(())
     }
 
-    /// Runtime observations own no action/native slots. A fresh occurrence and
-    /// cached cost enter the real body once; duplicates reuse the current-turn
-    /// group, while imported/coincidentally equal source cannot impersonate it.
-    fn append_canonical_recovery_diagnostic(
-        context: &mut mez_agent::AgentContext,
+    /// Prepares a diagnostic for the same atomic append as its response. It
+    /// carries no effect authority; an error-only observation remains standalone.
+    fn new_canonical_recovery_diagnostic(
+        context: &mez_agent::AgentContext,
         imported: u64,
         turn: &AgentTurnRecord,
         execution: &AgentTurnExecution,
-    ) -> Result<bool> {
-        let Some((group, block)) = canonical_recovery_diagnostic(turn, execution)? else {
-            return Ok(false);
+    ) -> Result<Option<ContextConversationAppend>> {
+        let Some(diagnostic) = canonical_recovery_diagnostic(turn, execution)? else {
+            return Ok(None);
         };
-        let mut existing = context
-            .chronology()
-            .iter()
-            .filter(|event| event.execution_group_id() == Some(&group));
-        if let Some(event) = existing.next() {
-            if existing.next().is_some()
-                || event.sequence().get() <= imported
-                || event.block() != &block
-            {
-                return Err(MezError::conflict(
-                    "canonical recovery diagnostic has a different original owner",
-                ));
-            }
-            return Ok(false);
+        if diagnostic.has_occurrence(context, imported)? {
+            return Ok(None);
         }
-        context.append_conversation_events([ContextConversationAppend::evidence(
-            block.source,
-            block.label,
-            block.content,
-            group,
+        Ok(Some(ContextConversationAppend::evidence(
+            diagnostic.block.source,
+            diagnostic.block.label,
+            diagnostic.block.content,
+            diagnostic.group,
             None,
             true,
-        )])?;
-        Ok(true)
+        )))
     }
 
     /// Replaces response-local MAAP action ordinals with execution-scoped ids.
@@ -195,8 +184,8 @@ impl RuntimeSessionService {
             .get(&turn.turn_id)
             .cloned()
             .ok_or_else(|| MezError::invalid_state("runtime agent turn context is unavailable"))?;
-        let recovery_changed = Self::append_canonical_recovery_diagnostic(
-            &mut context,
+        let recovery_diagnostic = Self::new_canonical_recovery_diagnostic(
+            &context,
             self.agent_turn_imported_history_sequence_high_water(&turn.turn_id),
             turn,
             execution,
@@ -311,9 +300,10 @@ impl RuntimeSessionService {
                     "replayed provider execution changed its assistant response content",
                 ));
             }
-            if recovery_changed {
-                self.agent_turn_contexts_mut()
-                    .insert(turn.turn_id.clone(), context);
+            if recovery_diagnostic.is_some() {
+                return Err(MezError::conflict(
+                    "replayed provider execution lost its original recovery diagnostic",
+                ));
             }
             return Ok(());
         }
@@ -356,9 +346,9 @@ impl RuntimeSessionService {
             }
             Some(owner.clone())
         };
-        let mut appended_events = new_decisions
+        let mut appended_events = recovery_diagnostic
             .into_iter()
-            .map(|(label, decision)| {
+            .chain(new_decisions.into_iter().map(|(label, decision)| {
                 ContextConversationAppend::evidence(
                     ContextSourceKind::CommittedEvidence,
                     label,
@@ -367,7 +357,7 @@ impl RuntimeSessionService {
                     None,
                     true,
                 )
-            })
+            }))
             .collect::<Vec<_>>();
         appended_events.push(ContextConversationAppend::assistant(
             format!(
@@ -450,13 +440,51 @@ impl RuntimeSessionService {
     }
 }
 
+const RECOVERY_DIAGNOSTIC_LABEL: &str = "canonical recovery facts";
+
+/// Exact diagnostic source for one execution. Legacy rows used a separate
+/// group; recognizing one must not rewrite its occurrence or cost.
+pub(in crate::runtime::agent) struct CanonicalRecoveryDiagnostic {
+    group: ContextExecutionGroupId,
+    legacy_group: ContextExecutionGroupId,
+    pub(in crate::runtime::agent) block: mez_agent::ContextBlock,
+}
+
+impl CanonicalRecoveryDiagnostic {
+    /// Requires one original post-import occurrence, not just equal prose.
+    pub(in crate::runtime::agent) fn has_occurrence(
+        &self,
+        context: &mez_agent::AgentContext,
+        imported: u64,
+    ) -> Result<bool> {
+        let mut matches = context.chronology().iter().filter(|event| {
+            event.execution_group_id() == Some(&self.legacy_group)
+                || (event.execution_group_id() == Some(&self.group)
+                    && event.block().label == RECOVERY_DIAGNOSTIC_LABEL)
+        });
+        let Some(event) = matches.next() else {
+            return Ok(false);
+        };
+        if matches.next().is_some()
+            || event.sequence().get() <= imported
+            || event.block() != &self.block
+            || event.provider_owner().is_some()
+        {
+            return Err(MezError::conflict(
+                "canonical recovery diagnostic has a different original owner",
+            ));
+        }
+        Ok(true)
+    }
+}
+
 /// Derives the diagnostic identity from this actual sealed execution, not from
 /// a history label or a coincidentally equal budget line. The source remains a
 /// runtime observation; it cannot close native work or grant recovery authority.
 pub(in crate::runtime::agent) fn canonical_recovery_diagnostic(
     turn: &AgentTurnRecord,
     execution: &AgentTurnExecution,
-) -> Result<Option<(ContextExecutionGroupId, mez_agent::ContextBlock)>> {
+) -> Result<Option<CanonicalRecoveryDiagnostic>> {
     let Some(facts) = execution.recovery_facts() else {
         return Ok(None);
     };
@@ -479,15 +507,16 @@ pub(in crate::runtime::agent) fn canonical_recovery_diagnostic(
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
-    let group = ContextExecutionGroupId::new(format!("canonical-recovery:{digest}"))?;
-    Ok(Some((
-        group,
-        mez_agent::ContextBlock::evidence_event(
+    let legacy_group = ContextExecutionGroupId::new(format!("canonical-recovery:{digest}"))?;
+    Ok(Some(CanonicalRecoveryDiagnostic {
+        group: original,
+        legacy_group,
+        block: mez_agent::ContextBlock::evidence_event(
             ContextSourceKind::CommittedEvidence,
-            "canonical recovery facts",
+            RECOVERY_DIAGNOSTIC_LABEL,
             facts.diagnostic_line(),
         ),
-    )))
+    }))
 }
 
 /// Returns assistant content with execution suffixes removed for identity hashing.

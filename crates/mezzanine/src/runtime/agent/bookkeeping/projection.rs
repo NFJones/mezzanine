@@ -226,11 +226,12 @@ impl<'a> RuntimeTranscriptProjection<'a> {
         turn: &AgentTurnRecord,
         execution: &AgentTurnExecution,
     ) -> Result<()> {
-        let Some((group, block)) =
+        let Some(diagnostic) =
             super::super::provider_execution::canonical_recovery_diagnostic(turn, execution)?
         else {
             return Ok(());
         };
+        let block = &diagnostic.block;
         let expected = TranscriptContextEvent::execution_block(
             block.source,
             block.label.clone(),
@@ -251,12 +252,7 @@ impl<'a> RuntimeTranscriptProjection<'a> {
         let context = self.context.ok_or_else(|| {
             MezError::invalid_state("canonical recovery diagnostic lost its original context")
         })?;
-        let chronology = context.chronology();
-        if !chronology.iter().any(|event| {
-            event.execution_group_id() == Some(&group)
-                && event.sequence().get() > self.imported_history_high_water
-                && event.block() == &block
-        }) {
+        if !diagnostic.has_occurrence(context, self.imported_history_high_water)? {
             return Err(MezError::conflict(
                 "canonical recovery diagnostic has no original chronology occurrence",
             ));

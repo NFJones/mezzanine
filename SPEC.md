@@ -8813,8 +8813,11 @@ replay the settled iteration or submit a new user `/loop` command. A failed
 continuation MUST remain local to its controller; independently replaced pane
 bindings and unrelated work MUST remain usable.
 Canonical recovery diagnostics MUST retain the same accounted occurrence and
-estimate in live context, terminal export and replay. Standalone runtime
-observations MUST NOT mint execution fences or retire an existing obligation.
+estimate in live context, terminal export and replay. A response's diagnostic
+MUST share its pending replay protection, including while a joined child is
+outstanding, so compaction cannot remove evidence still required to archive
+that response. Standalone runtime observations MUST NOT mint execution fences
+or retire an existing obligation.
 Assistant, action and native-tool groups MUST retain their ordinary ownership
 and pending-source checks; observation text MUST NOT certify effect completion.
 When the command is invoked with `--new`, `/loop` MUST start every work

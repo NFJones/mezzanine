@@ -305,6 +305,96 @@ fn runtime_joined_dialogue_nested_helper_question_keeps_new_join_gate() {
     assert_eq!(service.agent_turn_ledger().turns().len(), 3);
 }
 
+/// The spawn's original recovery occurrence stays available for archive
+/// projection even when unrelated completed work is summarized before the
+/// actual child returns to a newer parent response.
+#[test]
+fn runtime_joined_dialogue_compaction_preserves_original_recovery() {
+    let (mut service, parent, children, _) = dialogue_fixture(1);
+    let child = &children[0];
+    let context = &service.agent_turn_contexts()[&parent.turn_id];
+    let recovery = context
+        .chronology()
+        .iter()
+        .find(|event| event.block().label == "canonical recovery facts")
+        .expect("real provider execution must carry recovery facts")
+        .clone();
+    let response_group = context
+        .chronology()
+        .iter()
+        .find(|event| event.block().source == mez_agent::ContextSourceKind::TranscriptAssistant)
+        .unwrap()
+        .execution_group_id()
+        .unwrap()
+        .clone();
+
+    dialogue_question_and_wait(&mut service, child, &parent);
+    dialogue_step(
+        &mut service,
+        &parent.turn_id,
+        dialogue_provider(vec![dialogue_send(
+            "compaction-answer",
+            &child.agent_id,
+            "ANSWER_BEFORE_COMPACTION",
+        )]),
+    );
+    assert_eq!(service.joined_subagent_dependency_count(), 1);
+    assert_eq!(
+        service
+            .retained_joined_sources_for_tests(&parent.turn_id)
+            .len(),
+        1
+    );
+    service
+        .agent_turn_contexts_mut()
+        .get_mut(&parent.turn_id)
+        .unwrap()
+        .update_replay_owner(|owner| {
+            assert!(owner.context().execution_group_is_pending(&response_group));
+            owner.append_fact("closed fixture source", "eligible independent work")?;
+            let mez_agent::ReplayCompactionPreparation::Ready(plan) =
+                owner.prepare_compaction(mez_agent::ReplayTailPolicy::new(128_000, 0)?)?
+            else {
+                panic!("expected real compaction with an outstanding join")
+            };
+            assert!(plan.removed_raw_members().next().is_some());
+            owner.publish_compaction(
+                plan,
+                mez_agent::ReplayHeadPublication::Summary("completed work summary".into()),
+            )?;
+            assert!(owner.context().execution_group_is_pending(&response_group));
+            assert!(owner.context().chronology().contains(&recovery));
+            assert_eq!(recovery.execution_group_id(), Some(&response_group));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(service.joined_subagent_dependency_count(), 1);
+    dialogue_child_done(&mut service, child);
+    assert_eq!(service.joined_subagent_dependency_count(), 0);
+    assert!(
+        service
+            .retained_joined_sources_for_tests(&parent.turn_id)
+            .is_empty()
+    );
+    assert!(service.agent_provider_task_is_pending(&parent.turn_id));
+    finish_dialogue_parent(&mut service, &parent);
+
+    let archived_recovery = service
+        .agent_transcript_store()
+        .unwrap()
+        .inspect(&parent.conversation_id)
+        .unwrap()
+        .into_iter()
+        .filter_map(|row| {
+            mez_agent::transcript::TranscriptContextRecord::from_transcript_content(&row.content)
+                .unwrap()
+        })
+        .map(|row| row.record())
+        .filter(|record| record.occurrence_id() == recovery.record().occurrence_id())
+        .collect::<Vec<_>>();
+    assert_eq!(archived_recovery, [recovery.record()]);
+}
+
 /// An explicit final Say may end the parent's coordination attempt, but it
 /// cannot complete an unanswered child's task or generate repeated inference.
 /// Bounded delivery sweeps retain the same original join and release the one
