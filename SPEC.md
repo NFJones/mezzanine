@@ -12101,6 +12101,15 @@ to the shared history importer. Neither inline admission nor the prepared reques
 worker may fall back to a physical-row/count/word selector or old-format task.
 Optional memory and display counts MUST NOT supply missing source ownership;
 unqualified model history MUST fail explicitly before provider dispatch.
+Ordinary inference MAY use a model without known input limits. If the selected
+compaction model has neither a usable `max_input_tokens` nor a usable
+`context_window_tokens`, `/compact` MUST report no work without starting an
+inference or changing the conversation history. Recovery from a provider
+context-limit rejection in this case MUST fail only the rejected turn, retain the
+original structured rejection, and leave the conversation available for later input.
+The affected pane MUST identify the selected compactor and explain how to select
+a model with known limits or configure verified limits before retrying. This
+condition MUST NOT trigger an unchanged retry or a guessed budget.
 Every auxiliary failure recovery MUST validate the retained canonical source and
 its original storage owner before transport backoff, input subdivision or
 malformed-output correction can queue another request. Missing ownership MUST

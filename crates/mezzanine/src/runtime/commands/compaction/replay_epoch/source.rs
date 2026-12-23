@@ -58,6 +58,7 @@ struct ManualSource {
 
 pub(in crate::runtime::commands::compaction) enum Preparation {
     NoWork(super::super::NoWorkReason),
+    MissingBudget,
     Ready(Arc<RuntimeCompactionReplaySource>),
 }
 
@@ -71,21 +72,21 @@ impl RuntimeSessionService {
         turn: &mez_agent::AgentTurnRecord,
         allowed: &mez_agent::AllowedActionSet,
         mode: crate::runtime::config::CompactionMode,
-    ) -> Result<ReplayTailPolicy> {
-        let budget = profile
+    ) -> Result<Option<ReplayTailPolicy>> {
+        let Some(budget) = profile
             .max_input_tokens()
             .or_else(|| profile.context_window_tokens())
             .map(|limit| limit.min(profile.context_window_tokens().unwrap_or(limit)))
-            .ok_or_else(|| {
-                MezError::invalid_state("canonical compaction requires a model context limit")
-            })?;
+        else {
+            return Ok(None);
+        };
         let retained = u8::try_from(self.agent_compaction_raw_retention_percent())
             .map_err(|_| MezError::invalid_state("invalid canonical raw retention percentage"))?;
         let policy = ReplayTailPolicy::new(budget, retained)?;
         match mode {
-            crate::runtime::config::CompactionMode::Summary => {
-                Ok(policy.with_head_policy(mez_agent::ReplayHeadPolicy::Summary))
-            }
+            crate::runtime::config::CompactionMode::Summary => Ok(Some(
+                policy.with_head_policy(mez_agent::ReplayHeadPolicy::Summary),
+            )),
             crate::runtime::config::CompactionMode::RawTail => {
                 let provider = self
                     .provider_registry()
@@ -126,7 +127,7 @@ impl RuntimeSessionService {
                 let fixed = mez_agent::provider_request_fixed_input_estimate(
                     &request, api, &options, true,
                 )?;
-                Ok(policy.with_raw_tail_limits(fixed.input_tokens, None))
+                Ok(Some(policy.with_raw_tail_limits(fixed.input_tokens, None)))
             }
         }
     }
@@ -187,7 +188,10 @@ impl RuntimeSessionService {
         let original_projection = owner.provider_projection().cloned();
         self.bind_compaction_provider_projection(&mut owner, profile)?;
         let mode = self.effective_agent_compaction_mode(&turn.pane_id);
-        let policy = self.compaction_tail_policy(profile, &owner, turn, allowed, mode)?;
+        let Some(policy) = self.compaction_tail_policy(profile, &owner, turn, allowed, mode)?
+        else {
+            return Ok(Preparation::MissingBudget);
+        };
         if !owner.automatic_compaction_is_fresh(policy)? {
             return Ok(Preparation::NoWork(
                 super::super::NoWorkReason::UnchangedPublishedSource {
@@ -303,7 +307,11 @@ impl RuntimeSessionService {
             initial_capability: None,
         };
         let mode = self.admitted_agent_compaction_mode(pane);
-        let policy = self.compaction_tail_policy(profile, &owner, &sizing_turn, allowed, mode)?;
+        let Some(policy) =
+            self.compaction_tail_policy(profile, &owner, &sizing_turn, allowed, mode)?
+        else {
+            return Ok(Preparation::MissingBudget);
+        };
         let plan = match owner.prepare_compaction(policy)? {
             ReplayCompactionPreparation::Ready(plan) => plan,
             ReplayCompactionPreparation::NoWork(

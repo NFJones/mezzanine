@@ -460,12 +460,30 @@ impl RuntimeSessionService {
     ///
     /// Returns `None` when the failure is not retryable or the retry budget is
     /// exhausted so the caller can continue with terminal failure handling.
+    #[cfg(test)]
     pub(crate) fn schedule_agent_provider_retry_transition(
         &mut self,
         agent_id: &AgentId,
         turn_id: &str,
         retry_class: ProviderErrorRetryClass,
         error: &MezError,
+    ) -> Result<Option<RuntimeTransition>> {
+        self.schedule_agent_provider_retry_with_evidence(
+            agent_id,
+            turn_id,
+            retry_class,
+            &mut error.clone(),
+        )
+    }
+
+    /// Schedules retry work or annotates the original error with the reason
+    /// context compaction could not start, for the terminal caller to present.
+    pub(crate) fn schedule_agent_provider_retry_with_evidence(
+        &mut self,
+        agent_id: &AgentId,
+        turn_id: &str,
+        retry_class: ProviderErrorRetryClass,
+        error: &mut MezError,
     ) -> Result<Option<RuntimeTransition>> {
         let decision = self.agent.provider_retry_scheduler.apply(
             ProviderRetryEvent::FailureObservedWithTiming {
@@ -499,7 +517,7 @@ impl RuntimeSessionService {
         };
         let recovered = match recovery {
             ProviderRetryRecovery::ContextLimit => self
-                .recover_agent_provider_context_limit_failure(
+                .recover_agent_provider_context_limit_failure_with_evidence(
                     agent_id,
                     turn_id,
                     error,
@@ -2301,6 +2319,24 @@ impl RuntimeSessionService {
             .claimed_agent_provider_tasks
             .get(turn_id)
             .map(|claim| &claim.accounting_origin)
+    }
+
+    /// Captures the selected wire model (including a routing model) before
+    /// failure accounting can retire the original claim's evidence.
+    pub(crate) fn claimed_provider_model_for_diagnostic(
+        &self,
+        agent_id: &AgentId,
+        turn_id: &str,
+        generation: u64,
+    ) -> Option<(String, String)> {
+        if !self.agent_provider_claim_matches(agent_id, turn_id, generation) {
+            return None;
+        }
+        let owner = self
+            .agent
+            .provider_accounting_owners
+            .get(&(turn_id.to_owned(), generation))?;
+        Some((owner.profile.provider.clone(), owner.profile.model.clone()))
     }
 
     /// Reports whether an event belongs to the exact active provider claim.

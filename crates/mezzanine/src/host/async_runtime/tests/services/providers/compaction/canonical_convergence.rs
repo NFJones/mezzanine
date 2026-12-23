@@ -5,6 +5,355 @@
 use super::*;
 use tokio::io::AsyncWriteExt;
 
+/// An unknown model limit is valid for ordinary inference. When that request
+/// is rejected for context length, compaction is unavailable, not service-fatal.
+#[tokio::test(flavor = "current_thread")]
+async fn async_openai_missing_compaction_budget_fails_only_the_original_turn() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let root = std::env::temp_dir().join(format!(
+        "mez-openai-missing-compaction-budget-{:032x}",
+        rand::random::<u128>()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let store = AgentTranscriptStore::new(root.join("transcripts"));
+    let auth = crate::security::auth::AuthStore::new(
+        crate::security::auth::AuthPaths::under_config_root(&root),
+    );
+    auth.login_openai_provider_credential(
+        "default",
+        crate::security::auth::OpenAiProviderCredential {
+            api_key: "synthetic-loopback-only".into(),
+            refresh_token: None,
+            account_id: Some("synthetic-account".into()),
+            organization_id: None,
+            token_expires_at: None,
+        },
+        &auth.file_credential_store("openai").unwrap(),
+    )
+    .unwrap();
+    let mut service = test_service();
+    service.set_agent_transcript_store(store.clone());
+    let config = ConfigLayer {
+        name: "missing-compaction-budget".into(),
+        path: None,
+        format: ConfigFormat::Toml,
+        scope: ConfigScope::Primary,
+        trusted: true,
+        text: format!(
+            "[agents]\ndefault_provider=\"openai\"\ndefault_model_profile=\"default\"\nsession_title_policy=\"objective\"\n[providers.openai]\nkind=\"openai\"\nbase_url=\"http://{address}/v1/responses\"\nmodels=[\"gpt-test\",\"gpt-known\"]\ndefault_model=\"gpt-test\"\n[model_profiles.default]\nprovider=\"openai\"\nmodel=\"gpt-test\"\n[model_profiles.known]\nprovider=\"openai\"\nmodel=\"gpt-known\"\nmax_input_tokens=40000\n"
+        ),
+    };
+    service.replace_config_layers(vec![config.clone()]).unwrap();
+    let primary = service
+        .attach_primary("primary", true, Size::new(100, 30).unwrap(), 120)
+        .unwrap();
+    service
+        .start_initial_pane_process(Some("cat >/dev/null"))
+        .unwrap();
+    let conversation = service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap()
+        .session_id
+        .clone();
+    service
+        .execute_agent_shell_command(&primary, "saved source before context rejection")
+        .unwrap();
+    let predecessor = service
+        .agent_shell_store()
+        .get("%1")
+        .unwrap()
+        .running_turn_id
+        .clone()
+        .unwrap();
+    crate::test_support::compaction_source::complete_task(
+        &mut service,
+        &predecessor,
+        "original source task completed",
+        mez_agent::ProviderApiCompatibility::OpenAiResponses,
+    );
+    service.checkpoint_agent_session_metadata().unwrap();
+    let archived = store.inspect(&conversation).unwrap();
+    assert!(!archived.is_empty());
+    service.terminate_all_pane_processes().unwrap();
+    let session = service.session().clone();
+    drop(service);
+    let mut service = RuntimeSessionService::new(session, root.join("actor.sock"), 1).unwrap();
+    service.enable_legacy_managed_startup_for_tests();
+    service.set_auth_store(auth);
+    service.set_agent_transcript_store(store.clone());
+    service.replace_config_layers(vec![config]).unwrap();
+    assert_eq!(
+        service
+            .restore_agent_sessions_from_transcript_store()
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        service.agent_shell_store().get("%1").unwrap().session_id,
+        conversation
+    );
+    service
+        .start_initial_pane_process(Some("cat >/dev/null"))
+        .unwrap();
+    service
+        .execute_agent_shell_command(&primary, "original rejected request")
+        .unwrap();
+    let turn = service
+        .agent_shell_store()
+        .get("%1")
+        .unwrap()
+        .running_turn_id
+        .clone()
+        .unwrap();
+    let profile = service.agent_turn_model_profile(&turn).unwrap();
+    assert_eq!(profile.model, "gpt-test");
+    assert_eq!(profile.max_input_tokens(), None);
+    assert_eq!(profile.context_window_tokens(), None);
+    let sibling = service
+        .split_pane_with_process(
+            &primary,
+            mez_mux::layout::SplitDirection::Vertical,
+            Some("cat >/dev/null"),
+        )
+        .unwrap()
+        .pane_id;
+    let sibling_conversation = service
+        .agent_shell_store_mut()
+        .enter_or_resume(sibling.as_str())
+        .unwrap()
+        .session_id
+        .clone();
+    service
+        .session_mut_for_tests()
+        .select_pane(&primary, "%1")
+        .unwrap();
+    let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
+        .build()
+        .unwrap();
+    let stop = AtomicBool::new(false);
+    let stopped = tokio::sync::Notify::new();
+    let provider = async {
+        let result = run_async_agent_provider_service(
+            &handle,
+            AsyncAgentProviderServiceConfig::new(1)
+                .unwrap()
+                .with_idle_interval(Duration::from_millis(5))
+                .unwrap(),
+            |_, state| {
+                stop.load(Ordering::SeqCst) || matches!(state, RuntimeLifecycleState::Stopping)
+            },
+        )
+        .await;
+        stopped.notify_one();
+        result
+    };
+    let (shutdown_server, mut server_shutdown) = tokio::sync::oneshot::channel();
+    let server = async {
+        let (mut socket, _) = tokio::select! {
+            result = listener.accept() => result.unwrap(),
+            result = &mut server_shutdown => { result.unwrap(); return 0; },
+        };
+        let body = tokio::select! {
+            body = read_body(&mut socket, true) => body,
+            result = &mut server_shutdown => { result.unwrap(); return 0; },
+        };
+        let submitted = body.to_string();
+        assert!(submitted.contains("original rejected request"));
+        assert!(submitted.contains("saved source before context rejection"));
+        async_provider_concurrency_write_chat_error_response(&mut socket, 400,
+            r#"{"error":{"message":"context length exceeded PRIVATE_PROVIDER_SENTINEL","code":"context_length_exceeded"}}"#).await;
+        drop(socket);
+        let (mut socket, _) = tokio::select! {
+            result = listener.accept() => result.unwrap(),
+            result = &mut server_shutdown => { result.unwrap(); return 1; },
+        };
+        let body = tokio::select! {
+            body = read_body(&mut socket, true) => body,
+            result = &mut server_shutdown => { result.unwrap(); return 1; },
+        };
+        assert_eq!(body["model"], "gpt-test");
+        assert!(body.to_string().contains("sibling unknown-limit request"));
+        respond(&mut socket, "sibling completed", true).await;
+        drop(socket);
+        let (mut socket, _) = tokio::select! {
+            result = listener.accept() => result.unwrap(),
+            result = &mut server_shutdown => { result.unwrap(); return 2; },
+        };
+        let body = tokio::select! {
+            body = read_body(&mut socket, true) => body,
+            result = &mut server_shutdown => { result.unwrap(); return 2; },
+        };
+        assert_eq!(body["model"], "gpt-known");
+        let submitted = body.to_string();
+        assert!(submitted.contains("fresh request after model selection"));
+        assert!(submitted.contains("saved source before context rejection"));
+        respond_with_model(&mut socket, "original pane recovered", true, "gpt-known").await;
+        tokio::select! {
+            biased;
+            result = listener.accept() => panic!("unexpected subsequent provider connection: {:?}", result.map(|(_, address)| address)),
+            result = &mut server_shutdown => result.unwrap(),
+        }
+        3
+    };
+    let client = async {
+        handle
+            .queue_runtime_side_effects(vec![RuntimeSideEffect::DispatchAgentProvider {
+                agent_id: AgentId::opaque("agent-%1").unwrap(),
+                turn_id: turn.clone(),
+            }])
+            .await
+            .unwrap();
+        let settled = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                tokio::select! {
+                    _ = stopped.notified() => break (false, false),
+                    _ = tokio::time::sleep(Duration::from_millis(5)) => {
+                        if handle.provider_turn_state_and_ownership_for_tests(&turn).await.unwrap()
+                            == (Some(mez_agent::AgentTurnState::Failed), (false, false)) {
+                            let displayed = handle.pane_screen_text_for_tests("%1").await.unwrap();
+                            if displayed.matches("compaction unavailable:").count() != 1
+                                || displayed.contains("PRIVATE_PROVIDER_SENTINEL")
+                                || !displayed.contains("/model") || !displayed.contains("max_input_tokens") {
+                                break (true, false);
+                            }
+                            let mut duplicate = RuntimeEventBatch::new();
+                            duplicate.push(RuntimeEvent::AgentProvider(AgentProviderEvent::Failed {
+                                agent_id: AgentId::opaque("agent-%1").unwrap(),
+                                turn_id: turn.clone(),
+                                claim_generation: 1,
+                                kind: "invalid_state".into(),
+                                message: "context length exceeded".into(),
+                                provider_failure_json: Some(r#"{"status_code":400,"code":"context_length_exceeded"}"#.into()),
+                                provider_raw_text: None,
+                                provider_output_limit_state: None,
+                            }));
+                            assert_eq!(handle.submit_runtime_events(duplicate).await.unwrap().applied, 0);
+                            drain_missing_budget_fixture_persistence(&handle).await;
+                            let manual = match handle.execute_agent_shell_command(primary.clone(), "/compact".into()).await {
+                                Ok(manual) => manual,
+                                Err(error) => break (true, { eprintln!("manual no-work command failed: {error}"); false }),
+                            };
+                            if !manual.contains("reason=missing-compaction-budget") {
+                                assert!(manual.contains("state=preparing"), "{manual}");
+                                loop {
+                                    if handle.pane_screen_text_for_tests("%1").await.unwrap().contains("compact skipped") {
+                                        break;
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(5)).await;
+                                }
+                            }
+                            assert!(handle.pending_agent_provider_tasks().await.unwrap().is_empty());
+                            handle.execute_terminal_command(primary.clone(), format!("select-pane -t {sibling}")).await.unwrap();
+                            handle.execute_agent_shell_command(primary.clone(), "sibling unknown-limit request".into()).await.unwrap();
+                            loop {
+                                if handle.pane_screen_text_for_tests(sibling.as_str()).await.unwrap().contains("sibling completed") {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                            drain_missing_budget_fixture_persistence(&handle).await;
+                            handle.execute_terminal_command(primary.clone(), "select-pane -t %1".into()).await.unwrap();
+                            handle.execute_agent_shell_command(primary.clone(), "/model known".into()).await.unwrap();
+                            handle.execute_agent_shell_command(primary.clone(), "fresh request after model selection".into()).await.unwrap();
+                            loop {
+                                if handle.pane_screen_text_for_tests("%1").await.unwrap().contains("original pane recovered") {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                            drain_missing_budget_fixture_persistence(&handle).await;
+                            break (true, true);
+                        }
+                    }
+                }
+            }
+        }).await;
+        if !matches!(settled, Ok((false, _))) {
+            stop.store(true, Ordering::SeqCst);
+            stopped.notified().await;
+        }
+        let _ = shutdown_server.send(());
+        handle.shutdown().await.unwrap();
+        settled
+    };
+    let actor = Box::pin(async move { Box::new(actor.run().await) });
+    let (settled, provider, requests, mut exit) =
+        tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(
+                Box::pin(client),
+                Box::pin(provider),
+                Box::pin(server),
+                actor
+            )
+        })
+        .await
+        .expect("hosted missing-budget fixture settled");
+    exit.service.terminate_all_pane_processes().unwrap();
+    let epoch = store.compaction_epoch(&conversation).unwrap();
+    let history = store.inspect(&conversation).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+    provider.expect("missing limits must not stop the provider service");
+    assert_eq!(
+        requests, 3,
+        "exact rejection, sibling, and fresh original-pane request"
+    );
+    assert_eq!(
+        settled.unwrap(),
+        (true, true),
+        "the original turn must explain how to retry"
+    );
+    assert_eq!(
+        exit.service.agent_turn_ledger().turn(&turn).unwrap().state,
+        mez_agent::AgentTurnState::Failed
+    );
+    assert!(
+        exit.service
+            .agent_turn_ledger()
+            .turns()
+            .iter()
+            .any(|record| record.conversation_id == sibling_conversation
+                && record.state == mez_agent::AgentTurnState::Completed)
+    );
+    assert!(
+        exit.service
+            .agent_turn_ledger()
+            .turns()
+            .iter()
+            .any(|record| record.conversation_id == conversation
+                && record.model_profile == "known"
+                && record.state == mez_agent::AgentTurnState::Completed)
+    );
+    assert!(
+        !exit
+            .service
+            .agent_provider_retry_turn_ids()
+            .any(|id| id == &turn)
+    );
+    assert!(!exit.service.agent_is_compacting("%1"));
+    assert!(exit.service.pending_agent_provider_tasks().is_empty());
+    assert!(exit.service.pending_agent_compaction_tasks().is_empty());
+    assert!(epoch.is_none());
+    assert!(history.starts_with(&archived));
+}
+
+async fn drain_missing_budget_fixture_persistence(
+    handle: &crate::host::async_runtime::AsyncRuntimeSessionHandle,
+) {
+    run_async_persistence_side_effect_service(
+        handle,
+        AsyncRuntimeSideEffectServiceConfig {
+            max_polls: 8,
+            drain_limit: 64,
+            idle_interval: Duration::from_millis(1),
+        },
+        |_, _| false,
+    )
+    .await
+    .unwrap();
+}
+
 /// Actual provider boundary interrupted before completed-output validation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RetryPath {
@@ -615,11 +964,20 @@ async fn interrupt(socket: &mut tokio::net::TcpStream, retry: RetryPath, streami
 
 /// Supplies complete framed MAAP through real Responses JSON/SSE parsing.
 async fn respond(socket: &mut tokio::net::TcpStream, text: &str, streaming: bool) {
+    respond_with_model(socket, text, streaming, "gpt-test").await;
+}
+
+async fn respond_with_model(
+    socket: &mut tokio::net::TcpStream,
+    text: &str,
+    streaming: bool,
+    model: &str,
+) {
     let batch = serde_json::json!({"rationale":"complete fixture output", "actions":[{
         "type":"say", "status":"final", "content_type":"text/plain; charset=utf-8", "text":text,
     }]})
     .to_string();
-    let response = serde_json::json!({"id":"fixture-response", "model":"gpt-test", "status":"completed",
+    let response = serde_json::json!({"id":"fixture-response", "model":model, "status":"completed",
         "output":[{"type":"message", "role":"assistant", "content":[{"type":"output_text", "text":batch}]}],
         "usage":{"input_tokens":100,"output_tokens":10}});
     let (content_type, body) = if streaming {

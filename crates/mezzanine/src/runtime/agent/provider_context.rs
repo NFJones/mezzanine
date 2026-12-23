@@ -16,6 +16,7 @@ use super::{
 };
 #[cfg(test)]
 use crate::runtime::RuntimeAutoSizingDecision;
+use crate::runtime::commands::ActiveCompactionAdmission;
 use mez_agent::set_project_guidance_context;
 use sha2::{Digest, Sha256};
 
@@ -227,17 +228,33 @@ impl RuntimeSessionService {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn recover_agent_provider_context_limit_failure(
+        &mut self,
+        agent_id: &AgentId,
+        turn_id: &str,
+        error: &MezError,
+        attempt: u32,
+    ) -> Result<bool> {
+        self.recover_agent_provider_context_limit_failure_with_evidence(
+            agent_id,
+            turn_id,
+            &mut error.clone(),
+            attempt,
+        )
+    }
+
     /// Queues model-backed active-turn compaction after a provider rejects the request
     /// as too large.
     ///
     /// Once the provider has rejected the exact request, the recoverable
     /// continuation is to reduce model-visible active-turn context and retry
     /// with the same durable turn.
-    pub(crate) fn recover_agent_provider_context_limit_failure(
+    pub(crate) fn recover_agent_provider_context_limit_failure_with_evidence(
         &mut self,
         agent_id: &AgentId,
         turn_id: &str,
-        error: &MezError,
+        error: &mut MezError,
         attempt: u32,
     ) -> Result<bool> {
         let Some(turn) = self
@@ -273,13 +290,20 @@ impl RuntimeSessionService {
             auto_sizing.as_ref(),
         );
         let recovery_attempt = attempt.max(1);
-        if !self.queue_agent_context_limit_recovery_compaction(
+        match self.admit_agent_active_turn_compaction(
             turn_id,
             turn.model_profile.clone(),
             model_profile.clone(),
-            recovery_attempt,
+            crate::runtime::agent_state::RuntimeActiveTurnCompactionTrigger::ProviderContextLimit {
+                attempt: recovery_attempt,
+            },
         )? {
-            return Ok(false);
+            ActiveCompactionAdmission::Queued => {}
+            ActiveCompactionAdmission::NoWork => return Ok(false),
+            ActiveCompactionAdmission::MissingBudget(facts) => {
+                error.record_missing_compaction_budget(facts);
+                return Ok(false);
+            }
         }
         self.append_agent_trace_turn_event(
             &turn.pane_id,
@@ -322,7 +346,7 @@ impl RuntimeSessionService {
         {
             return Ok(false);
         }
-        if !self.queue_agent_active_turn_compaction(
+        if !matches!(self.admit_agent_active_turn_compaction(
             &turn.turn_id,
             turn.model_profile.clone(),
             model_profile.clone(),
@@ -330,7 +354,8 @@ impl RuntimeSessionService {
                 observed_input_tokens: observed_usage.input_tokens,
                 max_input_tokens,
             },
-        )? {
+        )?, ActiveCompactionAdmission::Queued)
+        {
             self.agent
                 .agent_turn_observed_input_compaction_turns
                 .remove(&turn.turn_id);

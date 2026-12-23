@@ -6,6 +6,91 @@
 
 use super::*;
 
+/// Both compatibility runners keep the original rejection, fail the exact
+/// turn, and do not make an auxiliary request when the model has no limit.
+#[tokio::test(flavor = "current_thread")]
+async fn missing_compaction_budget_settles_compatibility_runners() {
+    struct Reject(std::cell::Cell<usize>);
+    impl crate::integrations::agent::provider::ModelProvider for Reject {
+        fn provider_id(&self) -> &str {
+            "runtime-batch"
+        }
+
+        fn send_request(
+            &self,
+            request: &mez_agent::ModelRequest,
+        ) -> Result<mez_agent::ModelResponse> {
+            self.0.set(self.0.get() + 1);
+            assert_eq!(
+                request.interaction_kind,
+                mez_agent::ModelInteractionKind::ActionExecution
+            );
+            Err(MezError::invalid_state("provider context length exceeded")
+                .with_provider_failure_json(
+                    r#"{"status_code":400,"error":{"code":"context_length_exceeded"}}"#,
+                ))
+        }
+    }
+
+    for asynchronous in [false, true] {
+        let config = config(40000, 10, false)
+            .replace("context_window_tokens=40000\nmax_input_tokens=40000\n", "");
+        let mut fixture = Recovery::new(config, "original history remains", false);
+        let turn = &fixture.turn;
+        let profile = fixture
+            .service
+            .agent_turn_model_profile(turn)
+            .unwrap()
+            .clone();
+        assert_eq!(profile.context_window_tokens(), None);
+        assert_eq!(profile.max_input_tokens(), None);
+        let provider = Reject(std::cell::Cell::new(0));
+        let result = if asynchronous {
+            Box::pin(
+                fixture
+                    .service
+                    .execute_agent_turn_with_provider_async(turn, &provider, profile),
+            )
+            .await
+        } else {
+            fixture
+                .service
+                .execute_agent_turn_with_provider(turn, &provider, profile)
+        };
+        let error = result.unwrap_err();
+        assert_eq!(error.message(), "provider context length exceeded");
+        assert!(
+            error
+                .provider_failure_json()
+                .unwrap()
+                .contains("context_length_exceeded")
+        );
+        assert!(error.missing_compaction_budget().is_some());
+        assert_eq!(provider.0.get(), 1);
+        assert_eq!(
+            fixture
+                .service
+                .agent_turn_ledger()
+                .turn(turn)
+                .unwrap()
+                .state,
+            AgentTurnState::Failed
+        );
+        assert_eq!(
+            fixture.service.provider_ownership_for_tests(turn),
+            (false, false)
+        );
+        assert!(fixture.service.pending_agent_compaction_tasks().is_empty());
+        assert!(
+            fixture
+                .store
+                .compaction_epoch(&fixture.conversation())
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
 /// Owns only isolated fixture state and its physical native pane, if requested.
 struct Recovery {
     service: RuntimeSessionService,

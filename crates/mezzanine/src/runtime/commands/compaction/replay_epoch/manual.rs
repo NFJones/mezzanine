@@ -9,6 +9,7 @@ use super::super::{
     RuntimeManualCompactionPreparation, RuntimeManualCompactionRequestWork,
     runtime_model_compaction_request_from_source,
 };
+use super::super::{MISSING_COMPACTION_BUDGET, missing_compaction_budget_guidance};
 use super::*;
 
 impl RuntimeSessionService {
@@ -100,6 +101,35 @@ impl RuntimeSessionService {
             &allowed,
         )? {
             Preparation::Ready(source) => source,
+            Preparation::MissingBudget => {
+                let guidance = missing_compaction_budget_guidance(&profile);
+                self.append_agent_status_text_to_terminal_buffer(
+                    pane,
+                    &format!("agent: compact skipped; {guidance}"),
+                )?;
+                self.append_lifecycle_event(
+                    crate::runtime::EventKind::Diagnostic,
+                    serde_json::json!({
+                        "kind": "manual_compaction_no_work",
+                        "pane_id": pane,
+                        "conversation_id": session.session_id,
+                        "reason": MISSING_COMPACTION_BUDGET,
+                        "provider": profile.provider,
+                        "model": profile.model,
+                        "compacted": false,
+                        "provider_queued": false,
+                        "trigger": "manual",
+                    })
+                    .to_string(),
+                )?;
+                return Ok(AgentShellCommandOutcome::Display {
+                    command: "compact".into(),
+                    body: format!(
+                        "pane={pane} conversation={} previous_transcript_entries={} summarized_entries=0 compacted=false reason={MISSING_COMPACTION_BUDGET} source=model-compact trigger=manual; {guidance}",
+                        session.session_id, session.transcript_entries,
+                    ),
+                });
+            }
             Preparation::NoWork(reason) => {
                 self.append_agent_status_text_to_terminal_buffer(pane, reason.status())?;
                 self.record_manual_compaction_no_work(pane, &session.session_id, reason, "manual")?;

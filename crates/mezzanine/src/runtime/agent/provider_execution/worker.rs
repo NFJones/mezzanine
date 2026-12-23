@@ -651,7 +651,7 @@ impl RuntimeSessionService {
                 },
             ) {
                 Ok(execution) => break execution,
-                Err(error) => {
+                Err(mut error) => {
                     self.record_agent_output_cutoff_usage(&turn, &error);
                     self.append_agent_trace_provider_error(
                         &turn,
@@ -677,10 +677,10 @@ impl RuntimeSessionService {
                         let agent_id = AgentId::opaque(turn.agent_id.clone()).ok_or_else(|| {
                             MezError::invalid_state("runtime agent turn agent id is invalid")
                         })?;
-                        if self.recover_agent_provider_context_limit_failure(
+                        if self.recover_agent_provider_context_limit_failure_with_evidence(
                             &agent_id,
                             turn_id,
-                            &error,
+                            &mut error,
                             context_limit_recovery_attempts,
                         )? {
                             self.complete_synchronous_context_limit_compaction(turn_id, provider)?;
@@ -1002,7 +1002,7 @@ impl RuntimeSessionService {
                 },
             ) {
                 Ok(execution) => break execution,
-                Err(error) => {
+                Err(mut error) => {
                     self.record_agent_output_cutoff_usage(&turn, &error);
                     self.append_agent_trace_provider_error(
                         &turn,
@@ -1028,10 +1028,10 @@ impl RuntimeSessionService {
                         let agent_id = AgentId::opaque(turn.agent_id.clone()).ok_or_else(|| {
                             MezError::invalid_state("runtime agent turn agent id is invalid")
                         })?;
-                        if self.recover_agent_provider_context_limit_failure(
+                        if self.recover_agent_provider_context_limit_failure_with_evidence(
                             &agent_id,
                             turn_id,
-                            &error,
+                            &mut error,
                             context_limit_recovery_attempts,
                         )? {
                             self.complete_synchronous_context_limit_compaction(turn_id, provider)?;

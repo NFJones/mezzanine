@@ -56,6 +56,21 @@ pub(crate) use preparation::{
     RuntimeManualCompactionPreparation, RuntimeManualCompactionRequestWork,
 };
 
+const MISSING_COMPACTION_BUDGET: &str = crate::error::MissingCompactionBudget::CODE;
+
+/// Result of qualifying the exact active turn for compaction.
+pub(crate) enum ActiveCompactionAdmission {
+    Queued,
+    NoWork,
+    MissingBudget(crate::error::MissingCompactionBudget),
+}
+
+/// Explain the selected compactor's missing metadata without using provider
+/// response contents. The ordinary provider failure is settled separately.
+fn missing_compaction_budget_guidance(profile: &ModelProfile) -> String {
+    crate::error::MissingCompactionBudget::for_profile(profile).guidance()
+}
+
 /// Content-free component estimates for a failed complete provider request.
 #[cfg(test)]
 fn runtime_compaction_candidate_size_diagnostic(
@@ -234,6 +249,7 @@ impl RuntimeSessionService {
     }
 
     /// Queues model-backed compaction for one frozen active-turn context.
+    #[cfg(test)]
     pub(crate) fn queue_agent_context_limit_recovery_compaction(
         &mut self,
         turn_id: &str,
@@ -252,6 +268,7 @@ impl RuntimeSessionService {
     }
 
     /// Queues one typed active-turn compaction while preserving its trigger.
+    #[cfg(test)]
     pub(crate) fn queue_agent_active_turn_compaction(
         &mut self,
         turn_id: &str,
@@ -259,6 +276,24 @@ impl RuntimeSessionService {
         model_profile: ModelProfile,
         trigger: RuntimeActiveTurnCompactionTrigger,
     ) -> Result<bool> {
+        Ok(matches!(
+            self.admit_agent_active_turn_compaction(
+                turn_id,
+                model_profile_name,
+                model_profile,
+                trigger
+            )?,
+            ActiveCompactionAdmission::Queued
+        ))
+    }
+
+    pub(crate) fn admit_agent_active_turn_compaction(
+        &mut self,
+        turn_id: &str,
+        model_profile_name: String,
+        model_profile: ModelProfile,
+        trigger: RuntimeActiveTurnCompactionTrigger,
+    ) -> Result<ActiveCompactionAdmission> {
         let Some(turn) = self
             .agent_turn_ledger()
             .turns()
@@ -266,10 +301,10 @@ impl RuntimeSessionService {
             .find(|turn| turn.turn_id == turn_id)
             .cloned()
         else {
-            return Ok(false);
+            return Ok(ActiveCompactionAdmission::NoWork);
         };
         if turn.state != AgentTurnState::Running || self.agent_is_compacting(&turn.pane_id) {
-            return Ok(false);
+            return Ok(ActiveCompactionAdmission::NoWork);
         }
         let (conversation_id, transcript_entries) = self
             .agent_shell_store()
@@ -285,6 +320,11 @@ impl RuntimeSessionService {
             trigger,
             &allowed_actions,
         )? {
+            replay_epoch::Preparation::MissingBudget => {
+                return Ok(ActiveCompactionAdmission::MissingBudget(
+                    crate::error::MissingCompactionBudget::for_profile(&model_profile),
+                ));
+            }
             replay_epoch::Preparation::NoWork(reason) => {
                 if let NoWorkReason::UnchangedPublishedSource { head_revision } = reason {
                     let unavailable = matches!(
@@ -301,7 +341,7 @@ impl RuntimeSessionService {
                             "compaction_reentry suppressed head_revision={head_revision} reason=unchanged_published_source context_unavailable={unavailable}"
                         ))?;
                 }
-                return Ok(false);
+                return Ok(ActiveCompactionAdmission::NoWork);
             }
             replay_epoch::Preparation::Ready(source) => source,
         };
@@ -369,7 +409,7 @@ impl RuntimeSessionService {
         }
         };
         self.append_agent_status_text_to_terminal_buffer(&turn.pane_id, &status)?;
-        Ok(true)
+        Ok(ActiveCompactionAdmission::Queued)
     }
 
     /// Returns pane ids with queued summary or raw-tail compaction tasks.

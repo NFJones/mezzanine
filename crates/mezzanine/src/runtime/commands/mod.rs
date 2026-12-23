@@ -78,7 +78,7 @@ mod cd;
 pub(crate) use cd::{NativeDirectoryRead, NativeDirectoryWork};
 mod compaction;
 pub(crate) use compaction::{
-    RuntimeCompactionReplaySource, RuntimeManualCompactionPreparation,
+    ActiveCompactionAdmission, RuntimeCompactionReplaySource, RuntimeManualCompactionPreparation,
     RuntimeManualCompactionRequestWork, RuntimeReplayEpochAttempt, RuntimeReplayEpochCompletion,
     RuntimeReplayEpochPublication,
 };

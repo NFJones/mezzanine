@@ -448,6 +448,20 @@ impl RuntimeSessionService {
                     exact_command_sha256(DEFAULT_COMMAND_SHELL_CLASSIFICATION, failure_json),
                 );
         }
+        if let Some(facts) = error.missing_compaction_budget() {
+            record = record
+                .with_metadata(
+                    "compaction_admission",
+                    crate::error::MissingCompactionBudget::CODE,
+                )
+                .with_metadata("compactor_provider", facts.provider.clone())
+                .with_metadata("compactor_model", facts.model.clone());
+            if let Some((provider, model)) = &facts.rejected_model {
+                record = record
+                    .with_metadata("rejected_provider", provider.clone())
+                    .with_metadata("rejected_model", model.clone());
+            }
+        }
         let _ = audit_log.append(record.sanitized())?;
         Ok(())
     }

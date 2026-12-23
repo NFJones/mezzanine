@@ -229,6 +229,14 @@ does not look up compactor credentials, and incurs no auxiliary model usage.
 The original archive stays intact, but omitted history does not return to model
 input on resume, restore, fork, or a later switch back to summary mode.
 
+You can use a model with unknown input limits for ordinary requests, but Mez
+cannot compact without a usable input or context-window limit for the selected
+compaction model. `/compact` reports that it did no work. If a provider rejects
+a request for exceeding its context limit, only that turn fails; the conversation
+and its saved history remain available. Use `/model` to choose a model with known
+limits, or set a verified `max_input_tokens` or `context_window_tokens` on the
+model profile or provider model record, reselect the model, and retry.
+
 Use `/compaction-mode` or `/compaction-mode status` to inspect the effective
 selection, source, primary-file value, persistence state and active captured mode.
 `/compaction-mode summary` and `/compaction-mode raw_tail` set an explicit override

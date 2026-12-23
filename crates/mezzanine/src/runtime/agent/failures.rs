@@ -149,9 +149,21 @@ impl RuntimeSessionService {
                 &context,
             )?,
         };
-        let mut raw_text = match error.provider_raw_text() {
-            Some(raw_text) => format!("{raw_text}\nprovider_error: {error}"),
-            None => format!("provider_error: {error}"),
+        let missing_budget = error.missing_compaction_budget();
+        let mut raw_text = match (missing_budget, error.provider_raw_text()) {
+            (Some(facts), _) => {
+                let (provider, model) = facts
+                    .rejected_model
+                    .as_ref()
+                    .map(|(provider, model)| (provider.as_str(), model.as_str()))
+                    .unwrap_or((provider_id, model_profile.model.as_str()));
+                format!(
+                    "provider_error: {provider:?}/{model:?} rejected the request for exceeding its context limit; {}",
+                    facts.guidance(),
+                )
+            }
+            (None, Some(raw_text)) => format!("{raw_text}\nprovider_error: {error}"),
+            (None, None) => format!("provider_error: {error}"),
         };
         if let Some(facts) = error.compaction_failure() {
             // A typed auxiliary record is rendered independently of ordinary
@@ -164,6 +176,7 @@ impl RuntimeSessionService {
             .agent_turn_configured_model_profiles
             .get(&turn.turn_id)
         {
+            _ if missing_budget.is_some() => Vec::new(),
             Some(profile_name) => self
                 .provider_registry()
                 .safe_fallback_profiles(profile_name)?,
@@ -227,10 +240,15 @@ impl RuntimeSessionService {
             &turn.turn_id,
             AgentTurnState::Failed,
             format!(
-                r#"{{"pane_id":"{}","agent_prompt_turn":"{}","state":"failed","provider":"{}","error":"provider_error","transcript_entries":{}}}"#,
+                r#"{{"pane_id":"{}","agent_prompt_turn":"{}","state":"failed","provider":"{}","error":"{}","transcript_entries":{}}}"#,
                 json_escape(&turn.pane_id),
                 json_escape(&turn.turn_id),
                 json_escape(provider_id),
+                if missing_budget.is_some() {
+                    crate::error::MissingCompactionBudget::CODE
+                } else {
+                    "provider_error"
+                },
                 transcript_entries
             ),
         )?;

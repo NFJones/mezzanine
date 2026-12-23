@@ -2541,6 +2541,11 @@ impl AsyncRuntimeSessionActor {
                 provider_raw_text,
                 provider_output_limit_state,
             } => {
+                let rejected_model = self.service.claimed_provider_model_for_diagnostic(
+                    &agent_id,
+                    &turn_id,
+                    claim_generation,
+                );
                 let accounted = if let Some(usage) = incurred_usage {
                     self.service.settle_provider_failure_usage(
                         &agent_id,
@@ -2678,11 +2683,11 @@ impl AsyncRuntimeSessionActor {
                     ProviderFailureRecoveryDecision::ContextLimit
                         | ProviderFailureRecoveryDecision::RetryTransport
                 ) && let Some(mut application) =
-                    self.service.schedule_agent_provider_retry_transition(
+                    self.service.schedule_agent_provider_retry_with_evidence(
                         &agent_id,
                         &turn_id,
                         retry_class,
-                        &error,
+                        &mut error,
                     )?
                 {
                     if application.applied {
@@ -2695,6 +2700,7 @@ impl AsyncRuntimeSessionActor {
                     application.side_effects.extend(claim_cancellations);
                     return Ok(application);
                 }
+                error.record_rejected_model_for_missing_compaction_budget(rejected_model);
                 self.service
                     .clear_agent_provider_retry_attempt(turn_id.as_str());
                 self.timers.provider_retry.remove(turn_id.as_str());

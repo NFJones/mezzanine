@@ -925,9 +925,65 @@ struct ProviderErrorEvidence {
     recovery_facts: Option<mez_agent::recovery_attribution::RecoveryFacts>,
     /// Auxiliary local validation facts, independent of ordinary MAAP recovery.
     compaction: Option<Box<CompactionFailureEvidence>>,
+    /// Local admission result, distinct from an executed compactor failure.
+    missing_compaction_budget: Option<Box<MissingCompactionBudget>>,
+}
+
+/// Selected model identity for a local refusal to start compaction.
+#[derive(Debug, Clone)]
+pub(crate) struct MissingCompactionBudget {
+    pub(crate) provider: String,
+    pub(crate) model: String,
+    pub(crate) rejected_model: Option<(String, String)>,
+}
+
+impl MissingCompactionBudget {
+    pub(crate) const CODE: &str = "missing-compaction-budget";
+
+    pub(crate) fn for_profile(profile: &mez_agent::ModelProfile) -> Self {
+        Self {
+            provider: profile.provider.clone(),
+            model: profile.model.clone(),
+            rejected_model: None,
+        }
+    }
+
+    pub(crate) fn guidance(&self) -> String {
+        format!(
+            "compaction unavailable: selected compactor {:?}/{:?} has no usable input or context-window limit. Use /model to select a model with known limits, or configure verified max_input_tokens or context_window_tokens on the model profile or provider model record, reselect the model, then retry.",
+            self.provider, self.model,
+        )
+    }
 }
 
 impl MezError {
+    /// Attach local admission evidence without changing the original rejection.
+    pub(crate) fn record_missing_compaction_budget(&mut self, facts: MissingCompactionBudget) {
+        self.provider_evidence
+            .get_or_insert_with(Default::default)
+            .missing_compaction_budget = Some(Box::new(facts));
+    }
+
+    pub(crate) fn missing_compaction_budget(&self) -> Option<&MissingCompactionBudget> {
+        self.provider_evidence
+            .as_ref()?
+            .missing_compaction_budget
+            .as_deref()
+    }
+
+    pub(crate) fn record_rejected_model_for_missing_compaction_budget(
+        &mut self,
+        rejected_model: Option<(String, String)>,
+    ) {
+        if let Some(facts) = self
+            .provider_evidence
+            .as_mut()
+            .and_then(|evidence| evidence.missing_compaction_budget.as_deref_mut())
+        {
+            facts.rejected_model = rejected_model;
+        }
+    }
+
     /// Preserves this failure's classification when a repository callback must
     /// return the store's own error type at its boundary.
     pub(crate) fn into_transcript_store_error(self) -> mez_transcript_store::TranscriptStoreError {
