@@ -1288,9 +1288,13 @@ fn wait_guidance_requires_explicit_mmp_and_excludes_ephemeral_results() {
     let guidance = wait["description"].as_str().expect("wait guidance");
     for anchor in [
         "explicitly instructed to communicate or reply over MMP",
-        "Never use wait to collect ordinary ephemeral or task-lifetime subagent results",
+        "Never use wait to collect ordinary joined subagent results",
         "delivered by the spawn/join lifecycle, not by MMP peer mail",
         "Spawning a subagent alone does not establish an MMP exchange",
+        "Native completion of a directly owned persistent or detached task",
+        "bridge traffic alone cannot",
+        "not satisfied by unrelated completion",
+        "without bypassing other joins",
     ] {
         assert!(guidance.contains(anchor), "missing wait guidance: {anchor}");
     }

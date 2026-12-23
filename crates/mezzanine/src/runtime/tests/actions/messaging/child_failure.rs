@@ -270,10 +270,10 @@ fn runtime_owned_child_terminal_fallback_wakes_exact_wait_once() {
 
 /// Bridge content and extensions are untrusted. Even a forged child sender
 /// identity and success:false task result cannot manufacture local lifecycle
-/// proof, while routine completion and requested cancellation remain nonwake.
+/// proof, while requested cancellation remains nonwake.
 #[test]
 fn runtime_owned_child_bridge_and_requested_teardown_do_not_wake() {
-    for mode in ["forged", "success", "cancelled", "restored", "foreign"] {
+    for mode in ["forged", "cancelled", "restored", "foreign"] {
         let (mut service, parent, child) = owned_child_wait_fixture();
         match mode {
             "forged" => {
@@ -289,13 +289,6 @@ fn runtime_owned_child_bridge_and_requested_teardown_do_not_wake() {
                     extension_fields: crate::runtime::control::runtime_bridge_extension_fields(),
                 }, MessageScope::Session, now).unwrap();
             }
-            "success" => service
-                .complete_running_agent_turn_and_start_ready(
-                    &child,
-                    AgentTurnState::Completed,
-                    "ordinary child success",
-                )
-                .unwrap(),
             "cancelled" => service.emit_cancelled_subagent_task_result(&child).unwrap(),
             "restored" => {
                 let lineage = service.subagent_lineage(&child.agent_id).unwrap().clone();
@@ -335,6 +328,87 @@ fn runtime_owned_child_bridge_and_requested_teardown_do_not_wake() {
         );
         service.terminate_all_pane_processes().unwrap();
     }
+}
+
+#[test]
+fn runtime_owned_child_state_only_completion_wakes_plain_wait() {
+    let (mut service, parent, child) = owned_child_wait_fixture();
+    service
+        .complete_running_agent_turn_and_start_ready(
+            &child,
+            AgentTurnState::Completed,
+            "state-only child completion",
+        )
+        .unwrap();
+    assert_eq!(
+        service
+            .agent_turn_ledger()
+            .turn(&parent.turn_id)
+            .unwrap()
+            .state,
+        AgentTurnState::Running
+    );
+    assert!(
+        service.agent_turn_contexts()[&parent.turn_id]
+            .blocks()
+            .iter()
+            .any(|block| {
+                block.label == format!("owned-child-completion:{}", child.turn_id)
+                    && block.content.contains("completed without provider output")
+            })
+    );
+    service.terminate_all_pane_processes().unwrap();
+}
+
+#[test]
+fn runtime_owned_child_success_cannot_unpause_parent() {
+    let (mut service, parent, child) = owned_child_wait_fixture();
+    let primary = service
+        .session
+        .attached_primaries()
+        .next()
+        .unwrap()
+        .id
+        .clone();
+    let target = service
+        .capture_agent_lifecycle_target(&primary, &parent.pane_id)
+        .unwrap();
+    let generation = service
+        .pause_agent_lifecycle_target(&primary, &target)
+        .unwrap();
+    service.fail_next_subagent_result_accept_for_tests();
+    service
+        .complete_running_agent_turn_and_start_ready(
+            &child,
+            AgentTurnState::Completed,
+            "state-only child completion",
+        )
+        .unwrap();
+    service
+        .deliver_pending_runtime_agent_messages(current_unix_millis())
+        .unwrap();
+    assert_eq!(
+        service.agent_human_pause_status(&parent.pane_id),
+        Some("paused")
+    );
+    assert!(!service.agent_provider_task_is_pending(&parent.turn_id));
+    let target = service
+        .capture_agent_lifecycle_target(&primary, &parent.pane_id)
+        .unwrap();
+    service
+        .resume_agent_lifecycle_target(&primary, &target, generation)
+        .unwrap();
+    service
+        .deliver_pending_runtime_agent_messages(current_unix_millis())
+        .unwrap();
+    assert!(service.agent_provider_task_is_pending(&parent.turn_id));
+    assert_eq!(
+        service.agent_turn_executions()[&parent.turn_id].action_results[0]
+            .structured_content_json
+            .as_deref(),
+        Some(r#"{"state":"owned_child_completed"}"#)
+    );
+    service.terminate_all_pane_processes().unwrap();
 }
 
 /// Human pause retains the exact reference but only attached-primary resume

@@ -107,6 +107,7 @@ impl RuntimeSessionService {
         self.recover_joined_coordination_wakes()?;
         self.recover_owned_child_failures(now_ms)?;
         self.recover_request_waits_at(now_ms)?;
+        self.recover_owned_child_completions()?;
         // Presentation is a recoverable receiver-side projection. Once a
         // receipt and cursor exist, it must never block provider admission or
         // a parked peer wait from resuming; the retained receipt retries on the
@@ -300,12 +301,62 @@ impl RuntimeSessionService {
                 .is_ok_and(|group| self.agent_turn_current_response_group(turn_id) == Some(&group))
     }
 
+    /// True only for a plain wait in the currently stored execution. A tracked
+    /// request edge can outlive an ordinary wake or exist during other work.
+    pub(super) fn has_running_plain_peer_wait(&self, turn_id: &str) -> bool {
+        self.agent_turn_executions()
+            .get(turn_id)
+            .is_some_and(|execution| {
+                execution
+                    .response
+                    .action_batch
+                    .as_ref()
+                    .is_some_and(|batch| {
+                        batch.actions.iter().any(|action| {
+                            matches!(
+                                action.payload,
+                                AgentActionPayload::Wait {
+                                    for_message: None,
+                                    ..
+                                }
+                            ) && execution.action_results.iter().any(|result| {
+                                result.action_id == action.id
+                                    && result.action_type == "wait"
+                                    && result.status == ActionStatus::Running
+                            })
+                        })
+                    })
+            })
+    }
+
+    /// Reconciles local success independently of bridge delivery and child-pane lifetime.
+    pub(super) fn recover_owned_child_completions(&mut self) -> Result<()> {
+        let parents: BTreeSet<_> = self
+            .owned_child_completion_parents()
+            .map(str::to_owned)
+            .collect();
+        for parent in parents {
+            let Some(turn) = self.agent_turn_ledger().turn(&parent).cloned() else {
+                self.retire_owned_child_completions(&parent);
+                continue;
+            };
+            self.commit_owned_child_completions(&turn)?;
+            if self.has_running_plain_peer_wait(&parent)
+                && self.owned_child_completion_can_wake(&turn)
+            {
+                let _ = self.resume_parked_peer_wait(&turn)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Fairly reacquires capacity and settles one parked peer wait after model
-    /// mail or authoritative owned-child failure committed to its turn context.
+    /// mail or an authoritative owned-child outcome commits to turn context.
     ///
     /// A full scheduler queue is recoverable: the wake marker remains so a
     /// later delivery sweep retries without losing the committed peer mail.
     pub(super) fn resume_parked_peer_wait(&mut self, turn: &AgentTurnRecord) -> Result<bool> {
+        self.commit_owned_child_completions(turn)?;
         if self.canonical_message_pending_for_conversation(&turn.conversation_id) {
             return Ok(false);
         }
@@ -318,84 +369,115 @@ impl RuntimeSessionService {
                 .remove(&turn.turn_id);
             return Ok(false);
         }
-        let waiting_for_peer_message =
-            self.agent_turn_executions()
-                .get(&turn.turn_id)
-                .is_some_and(|execution| {
-                    execution.action_results.iter().any(|result| {
-                        result.action_type == "wait" && result.status == ActionStatus::Running
-                    })
-                });
-        if !waiting_for_peer_message {
+        let wait = self
+            .agent_turn_executions()
+            .get(&turn.turn_id)
+            .and_then(|execution| {
+                execution.action_results.iter().find(|result| {
+                    result.action_type == "wait" && result.status == ActionStatus::Running
+                })
+            })
+            .cloned();
+        let Some(mut settled_wait) = wait else {
             self.agent
                 .agent_turn_peer_wait_wake_pending
                 .remove(&turn.turn_id);
             return Ok(false);
-        }
-        match self.agent.agent_scheduler.requeue_waiting(&turn.turn_id) {
-            Ok(_) => {}
-            Err(error) if error.kind() == SchedulerErrorKind::QueueFull => return Ok(false),
-            Err(error) => return Err(error.into()),
+        };
+        if self.message_completion_pending(&turn.turn_id)
+            || self.owned_child_completion_context_pending(turn)
+            || !self
+                .agent
+                .agent_scheduler
+                .waiting_turns()
+                .any(|work| work.turn_id == turn.turn_id)
+        {
+            return Ok(false);
         }
         let owned_child_failed = self.agent.owned_child_failures.values().any(|receipt| {
             receipt.committed_turn_id.as_deref() == Some(turn.turn_id.as_str())
                 && !receipt.wake_admitted
         });
-        let settled_wait = self
-            .agent_turn_executions_mut()
-            .get_mut(&turn.turn_id)
-            .and_then(|execution| {
-                let mut settled = false;
-                for result in &mut execution.action_results {
-                    if result.action_type == "wait" && result.status == ActionStatus::Running {
-                        result.status = ActionStatus::Succeeded;
-                        result.content = vec![mez_agent::ActionContentBlock::text(
-                            if owned_child_failed {
-                                "owned child terminated unexpectedly; reassess the missing peer answer"
-                            } else {
-                                "peer mail received; resuming this turn"
-                            },
-                        )];
-                        result.structured_content_json = Some(if owned_child_failed {
-                            r#"{"state":"owned_child_failed"}"#
-                        } else {
-                            r#"{"state":"peer_message_received"}"#
-                        }.to_string());
-                        settled = true;
-                    }
-                }
-                if settled {
-                    execution.final_turn = false;
-                    execution.terminal_state = runtime_agent_turn_state_from_action_results(
-                        &execution.action_results,
-                        execution.final_turn,
-                    );
-                }
-                settled.then(|| {
-                    execution
-                        .action_results
-                        .iter()
-                        .find(|result| result.action_type == "wait")
-                        .cloned()
-                        .expect("settled peer wait result must remain in execution")
+        let paused = self.agent_turn_is_human_paused(&turn.turn_id);
+        let owned_child_failed = owned_child_failed && !paused;
+        let plain = self.has_running_plain_peer_wait(&turn.turn_id);
+        // Model mail can keep an explicit clarification exchange moving while
+        // joins remain open. Native completion cannot grant that permission.
+        let owned_child_completed = !paused
+            && plain
+            && !self.parent_has_pending_joined_tasks(&turn.turn_id)
+            && self
+                .agent_turn_executions()
+                .get(&turn.turn_id)
+                .is_some_and(|execution| {
+                    execution.action_results.iter().all(|result| {
+                        result.action_id == settled_wait.action_id || result.is_terminal()
+                    })
                 })
-            });
-        let Some(settled_wait) = settled_wait else {
+            && self.owned_child_completion_can_wake(turn);
+        let (reason, text) = if owned_child_failed {
+            (
+                "owned_child_failed",
+                "owned child terminated unexpectedly; reassess the missing peer answer",
+            )
+        } else if owned_child_completed {
+            (
+                "owned_child_completed",
+                "owned child completed; consult the committed task result",
+            )
+        } else if self
+            .agent
+            .agent_turn_peer_wait_wake_pending
+            .contains(&turn.turn_id)
+        {
+            (
+                "peer_message_received",
+                "peer mail received; resuming this turn",
+            )
+        } else {
             return Ok(false);
         };
+        settled_wait.status = ActionStatus::Succeeded;
+        settled_wait.content = vec![mez_agent::ActionContentBlock::text(text)];
+        settled_wait.structured_content_json =
+            Some(serde_json::json!({"state": reason}).to_string());
+        // Queue refusal leaves the result uncommitted; a context fault leaves
+        // the original waiting claim intact. Neither can strand a continuation.
+        let mut scheduler = self.agent.agent_scheduler.clone();
+        match scheduler.requeue_waiting(&turn.turn_id) {
+            Ok(_) => {}
+            Err(error) if error.kind() == SchedulerErrorKind::QueueFull => {
+                self.agent.agent_scheduler = scheduler;
+                return Ok(false);
+            }
+            Err(error) => return Err(error.into()),
+        }
+        self.append_action_result_context_if_absent(&turn.turn_id, &settled_wait)?;
+        self.agent.agent_scheduler = scheduler;
+        if let Some(execution) = self.agent_turn_executions_mut().get_mut(&turn.turn_id) {
+            if let Some(wait) = execution
+                .action_results
+                .iter_mut()
+                .find(|result| result.action_id == settled_wait.action_id)
+            {
+                *wait = settled_wait;
+            }
+            execution.final_turn = false;
+            execution.terminal_state =
+                runtime_agent_turn_state_from_action_results(&execution.action_results, false);
+        }
         self.agent
             .agent_turn_peer_wait_wake_pending
             .remove(&turn.turn_id);
-        self.append_action_result_context_if_absent(&turn.turn_id, &settled_wait)?;
-        self.append_agent_trace_turn_event(
+        if plain {
+            self.mark_owned_child_completion_wake(&turn.turn_id);
+        }
+        let trace = self.append_agent_trace_turn_event(
             &turn.pane_id,
             &turn.turn_id,
-            if owned_child_failed {
-                "scheduler waiting -> queued reason=owned_child_failed capacity=reacquire"
-            } else {
-                "scheduler waiting -> queued reason=peer_message_received capacity=reacquire"
-            },
-        )?;
+            &format!("scheduler waiting -> queued reason={reason} capacity=reacquire"),
+        );
+        self.note_completion_optional_error(&turn.turn_id, trace);
         self.start_ready_agent_turns()?;
         Ok(true)
     }
@@ -1019,7 +1101,10 @@ impl RuntimeSessionService {
         {
             return true;
         }
-        if self.has_pending_owned_child_failure_handoff() || self.has_request_waits(now_ms) {
+        if self.has_pending_owned_child_failure_handoff()
+            || self.has_pending_owned_child_completion()
+            || self.has_request_waits(now_ms)
+        {
             return true;
         }
         if !self.agent.agent_turn_peer_wait_wake_pending.is_empty()
@@ -1075,7 +1160,7 @@ impl RuntimeSessionService {
     ///
     /// Delivery treats an agent with such a turn as active: peer mail appends at
     /// arrival time instead of starting a new message-triggered turn.
-    fn runtime_agent_active_turn(&self, agent_id: &str) -> Option<AgentTurnRecord> {
+    pub(super) fn runtime_agent_active_turn(&self, agent_id: &str) -> Option<AgentTurnRecord> {
         self.agent_turn_ledger()
             .turns()
             .iter()

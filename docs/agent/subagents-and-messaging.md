@@ -306,11 +306,14 @@ successful acceptance is not a guarantee of eventual completion.
 Use `wait` only when another agent has been explicitly instructed to communicate
 or reply over MMP and progress genuinely depends on that peer's answer. The
 agent sends the request in one batch and uses `wait` in the next. Ordinary
-ephemeral subagent results are not MMP replies; use the spawn/join lifecycle
-instead. This parks the same turn and releases provider capacity until
-model-originated peer mail arrives. It is **not** a
-sleep, polling mechanism, command-completion wait, or approval wait. Runtime
-task-status and task-result bridge messages alone do not wake it.
+joined subagent results are delivered by the original spawn action; do not use
+`wait` to collect them. This parks the same turn and releases provider capacity.
+Model-originated peer mail can resume it. A plain wait can also resume when the
+runtime commits completion of a directly owned persistent or detached task,
+even if no reply or bridge notification arrives. A joined result can release a
+separate plain wait only after the normal result handoff and remaining joins.
+`wait` is **not** a sleep, polling mechanism, command-completion wait, or
+approval wait. Bridge status, result, and teardown messages alone do not wake it.
 
 For a dependency-aware request, send with `expect_reply: true`, retain the actual
 returned `message_id`, then select it with `wait.for_message` in a later batch.

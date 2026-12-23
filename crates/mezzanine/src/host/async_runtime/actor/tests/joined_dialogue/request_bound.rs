@@ -125,7 +125,17 @@ async fn request_bound_actor_owned_outcome_preserves_running_native_result_gate(
         .filter(|block| block.label.starts_with("request-handoff:"))
         .collect::<Vec<_>>();
     assert_eq!(handoffs.len(), 1);
-    assert!(handoffs[0].content.contains("NATIVE_SIBLING_CHILD_RESULT"));
+    assert!(handoffs[0].content.contains("owned-child-completion:"));
+    assert_eq!(
+        dispatch
+            .context
+            .durable()
+            .blocks()
+            .iter()
+            .filter(|block| { block.content.contains("NATIVE_SIBLING_CHILD_RESULT") })
+            .count(),
+        1
+    );
     assert_eq!(
         actor.service.tracked_message_request_usage(),
         ((0, 0, 0), 0)
@@ -1589,23 +1599,21 @@ async fn request_bound_actor_owned_success_without_reply_finishes_same_parent() 
             .iter()
             .filter(|b| b.source == mez_agent::ContextSourceKind::PeerMessage
                 && b.label.starts_with("request-handoff:")
-                && b.content.contains("ACTOR_OWNED_TERMINAL_OUTPUT")
+                && b.content.contains("owned-child-completion:")
                 && b.content.contains(&child.turn_id))
             .count(),
         1
     );
     assert_memory_saved(&actor, &parent);
-    // The distinct existing task-result bridge remains ordinary lifecycle mail;
-    // duplicate provider ingress must not create a second typed handoff.
+    // The bridge and selected handoff can refer to the exact native result,
+    // but neither may add another copy of its output to provider context.
     assert_eq!(
         resumed
             .context
             .durable()
             .blocks()
             .iter()
-            .filter(|b| b.source == mez_agent::ContextSourceKind::PeerMessage
-                && !b.label.starts_with("request-handoff:")
-                && b.content.contains("ACTOR_OWNED_TERMINAL_OUTPUT"))
+            .filter(|b| b.content.contains("ACTOR_OWNED_TERMINAL_OUTPUT"))
             .count(),
         1
     );
@@ -2109,6 +2117,76 @@ async fn request_bound_actor_unavailable_context_fences_completion_until_origina
     active_retirement(RetirementFault::ContextUnavailable).await;
 }
 
+/// An accepted ordinary provider response observes the exact native event,
+/// even if its chosen action is to park for a different answer.
+#[tokio::test(flavor = "current_thread")]
+async fn owned_child_completion_observed_before_plain_wait_does_not_wake_it() {
+    let (mut actor, parent, child, mut generations, primary) =
+        actor_fixture_with_lifetime(2, Vec::new(), mez_agent::SubagentLifetime::Persistent).await;
+    actor.service.fail_next_subagent_result_accept_for_tests();
+    actor
+        .service
+        .complete_running_agent_turn_and_start_ready(
+            &child,
+            AgentTurnState::Completed,
+            "native state-only completion before parent wait",
+        )
+        .unwrap();
+    let label = format!("owned-child-completion:{}", child.turn_id);
+    let (dispatch, _) = step(
+        &mut actor,
+        &parent,
+        vec![AgentAction {
+            id: "plain-after-observed-child-result".into(),
+            payload: AgentActionPayload::Wait {
+                for_message: None,
+                from_agent: None,
+            },
+        }],
+        &mut generations,
+    )
+    .await;
+    let admitted = dispatch.context.durable();
+    let sequence = admitted
+        .chronology()
+        .iter()
+        .find(|event| event.block().label == label)
+        .expect("real dispatch must contain the original completion event")
+        .sequence();
+    assert!(admitted.peer_message_is_pending(sequence));
+    actor
+        .service
+        .deliver_pending_runtime_agent_messages(async_runtime_current_unix_millis())
+        .unwrap();
+    let live = &actor.service.agent_turn_contexts()[&parent.turn_id];
+    assert!(!live.peer_message_is_pending(sequence));
+    assert_eq!(
+        live.chronology()
+            .iter()
+            .filter(|event| event.block().label == label)
+            .count(),
+        1
+    );
+    assert_eq!(
+        actor
+            .service
+            .agent_turn_ledger()
+            .turn(&parent.turn_id)
+            .unwrap()
+            .state,
+        AgentTurnState::Blocked
+    );
+    assert!(
+        !actor
+            .service
+            .agent_provider_task_is_pending(&parent.turn_id)
+    );
+    actor
+        .service
+        .execute_agent_shell_command(&primary, "/stop")
+        .unwrap();
+}
+
 /// A genuine scheduler/lifecycle completion can end the captured child without
 /// ever issuing a child provider request. The actor must still claim the SAME
 /// original parent with exactly one terminal handoff, successful typed durable
@@ -2169,10 +2247,16 @@ async fn request_bound_actor_state_only_success_finishes_same_parent_without_chi
         })
         .collect();
     assert_eq!(references.len(), 1);
-    assert!(
-        references[0]
-            .content
-            .contains("completed without provider output")
+    assert!(references[0].content.contains("owned-child-completion:"));
+    assert_eq!(
+        dispatch
+            .context
+            .durable()
+            .blocks()
+            .iter()
+            .filter(|block| { block.content.contains("completed without provider output") })
+            .count(),
+        1
     );
     assert!(references[0].content.contains(&child.turn_id));
     assert_eq!(

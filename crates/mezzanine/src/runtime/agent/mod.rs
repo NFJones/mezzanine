@@ -223,6 +223,7 @@ struct RuntimeInterruptedRoutedOwnership {
 mod approvals;
 mod audit;
 mod bookkeeping;
+mod child_completions;
 mod child_failures;
 mod cleanup_ownership;
 mod completion;
@@ -516,6 +517,10 @@ pub(crate) struct RuntimeAgentComponent {
     /// Parked peer waits with committed model mail that still need fair queue
     /// reacquisition after a temporary scheduler-capacity refusal.
     agent_turn_peer_wait_wake_pending: BTreeSet<String>,
+    /// Native success custody stays with the active parent, not the child pane.
+    owned_child_completions: BTreeMap<String, child_completions::OwnedChildCompletion>,
+    /// A committed joined result may release an independently parked plain wait.
+    joined_peer_wait_completions: BTreeSet<String>,
     /// Local terminal-child occurrences retained independently of best-effort
     /// bridge delivery until exact parent context and wake admission commit.
     owned_child_failures: BTreeMap<String, child_failures::OwnedChildFailure>,
@@ -2640,6 +2645,10 @@ impl RuntimeSessionService {
 
     /// Retains the exact durable context before interrupted-turn cleanup.
     pub(crate) fn retain_interrupted_agent_continuation(&mut self, turn: &AgentTurnRecord) {
+        // History keeps the canonical events, not the old turn's handoff
+        // obligations. Retire those pins before cloning the stopped context.
+        self.retire_owned_child_completions(&turn.turn_id);
+        self.retire_stopped_request_wait_sources(&turn.turn_id);
         let Some(context) = self.agent.agent_turn_contexts.get(&turn.turn_id).cloned() else {
             return;
         };

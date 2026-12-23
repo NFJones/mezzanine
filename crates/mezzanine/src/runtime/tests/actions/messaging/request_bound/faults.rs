@@ -96,12 +96,12 @@ fn complete_bridge_child(
 
 /// True request intent retains the exact native result when actual lower
 /// capacity rejects its terminal bridge, before or after selected parking.
-/// False intent's ordinary Wait remains parked: neither a missing bridge nor
-/// real child success fabricates request ownership, progress or an inference.
+/// A parked plain wait uses that same native completion. The actor fixture
+/// separately covers observing the result before choosing to park.
 #[test]
-fn request_bound_bridge_capacity_loss_preserves_exact_result_without_plain_wake() {
-    for before_park in [false, true] {
-        for tracked in [false, true] {
+fn request_bound_bridge_capacity_loss_preserves_exact_result_and_plain_wake() {
+    for (before_park, tracked_cases) in [(false, &[false, true][..]), (true, &[true][..])] {
+        for &tracked in tracked_cases {
             let (mut service, parent, peer, primary) = fixture_with_primary_pending_limits(Some(
                 mez_agent::messaging::PendingDeliveryLimits {
                     messages: 2,
@@ -157,21 +157,7 @@ fn request_bound_bridge_capacity_loss_preserves_exact_result_without_plain_wake(
             );
             assert!(service.subagent_task_parent(&child.turn_id).is_none());
             if before_park {
-                if tracked {
-                    wait(&mut service, &parent, &message, None);
-                } else {
-                    execute(
-                        &mut service,
-                        &parent,
-                        AgentAction {
-                            id: "plain-after-lost-bridge".into(),
-                            payload: AgentActionPayload::Wait {
-                                for_message: None,
-                                from_agent: None,
-                            },
-                        },
-                    );
-                }
+                wait(&mut service, &parent, &message, None);
             }
             service
                 .emit_subagent_task_result_for_execution(&child, &completed)
@@ -201,12 +187,22 @@ fn request_bound_bridge_capacity_loss_preserves_exact_result_without_plain_wake(
                 .iter()
                 .filter(|block| block.label.starts_with("request-handoff:"))
                 .collect();
+            assert_eq!(
+                service.agent_turn_contexts()[&parent.turn_id]
+                    .blocks()
+                    .iter()
+                    .filter(|block| block
+                        .content
+                        .contains("EXACT_OUTPUT_WITHOUT_TERMINAL_BRIDGE"))
+                    .count(),
+                1
+            );
             if tracked {
                 assert_eq!(sources.len(), 1);
                 assert!(
                     sources[0]
                         .content
-                        .contains("EXACT_OUTPUT_WITHOUT_TERMINAL_BRIDGE")
+                        .contains(&format!("owned-child-completion:{}", child.turn_id))
                 );
                 assert!(sources[0].content.contains(&child.turn_id));
                 let outcome: serde_json::Value = serde_json::from_str(
@@ -241,6 +237,39 @@ fn request_bound_bridge_capacity_loss_preserves_exact_result_without_plain_wake(
             } else {
                 assert!(sources.is_empty());
                 assert_eq!(service.tracked_message_request_usage(), ((0, 0, 0), 0));
+                let native: Vec<_> = service.agent_turn_contexts()[&parent.turn_id]
+                    .blocks()
+                    .iter()
+                    .filter(|block| {
+                        block.label == format!("owned-child-completion:{}", child.turn_id)
+                    })
+                    .collect();
+                assert_eq!(native.len(), 1);
+                assert!(
+                    native[0]
+                        .content
+                        .contains("EXACT_OUTPUT_WITHOUT_TERMINAL_BRIDGE")
+                );
+                if !before_park {
+                    assert_eq!(
+                        service.agent_turn_executions()[&parent.turn_id].action_results[0]
+                            .structured_content_json
+                            .as_deref(),
+                        Some(r#"{"state":"owned_child_completed"}"#)
+                    );
+                    assert!(service.agent_provider_task_is_pending(&parent.turn_id));
+                    execute(
+                        &mut service,
+                        &parent,
+                        AgentAction {
+                            id: "plain-after-observing-completion".into(),
+                            payload: AgentActionPayload::Wait {
+                                for_message: None,
+                                from_agent: None,
+                            },
+                        },
+                    );
+                }
                 assert_eq!(
                     service
                         .agent_turn_ledger()
@@ -262,6 +291,205 @@ fn request_bound_bridge_capacity_loss_preserves_exact_result_without_plain_wake(
             }
             drain_bridge_capacity(&mut service, &sink);
         }
+    }
+}
+
+/// Both arrivals must survive fair queue refusal without settling two waits.
+#[test]
+fn owned_child_completion_coalesces_with_mail_after_queue_full() {
+    let (mut service, parent, peer, _) = fixture_with_primary();
+    let child = spawn_child(&mut service, &parent);
+    assert!(
+        service
+            .validate_native_agent_surface_startup(&child.pane_id)
+            .unwrap()
+    );
+    send(&mut service, &parent, &child.agent_id, false);
+    let park = |service: &mut RuntimeSessionService| {
+        execute(
+            service,
+            &parent,
+            AgentAction {
+                id: "completion-race-wait".into(),
+                payload: AgentActionPayload::Wait {
+                    for_message: None,
+                    from_agent: None,
+                },
+            },
+        );
+    };
+    park(&mut service);
+    // A positive one-byte budget refuses the real waiting claim without
+    // inserting fictitious queued work that startup could try to execute.
+    service
+        .configure_agent_scheduler_queue_limits(1, 1)
+        .unwrap();
+    let rejections = service.agent_scheduler().snapshot().admission_rejections;
+    service.fail_next_subagent_result_accept_for_tests();
+    let completed = complete_bridge_child(&mut service, &child);
+    assert!(service.agent_scheduler().snapshot().admission_rejections > rejections);
+    assert_eq!(
+        service.agent_turn_executions()[&parent.turn_id].action_results[0].status,
+        mez_agent::ActionStatus::Running
+    );
+    accept_reply(&mut service, &parent, &peer, "completion-race-mail", None);
+    service
+        .configure_agent_scheduler_queue_limits(1, usize::MAX)
+        .unwrap();
+    service
+        .deliver_pending_runtime_agent_messages(current_unix_millis())
+        .unwrap();
+    assert_eq!(
+        service
+            .agent_turn_ledger()
+            .turn(&parent.turn_id)
+            .unwrap()
+            .state,
+        AgentTurnState::Running
+    );
+    let context = &service.agent_turn_contexts()[&parent.turn_id];
+    assert!(context.blocks().iter().any(|block| {
+        block
+            .content
+            .contains("EXACT_OUTPUT_WITHOUT_TERMINAL_BRIDGE")
+    }));
+    assert!(context.blocks().iter().any(|block| {
+        block
+            .content
+            .contains("peer answer or unrelated coordination")
+    }));
+    assert_eq!(
+        service.agent_turn_executions()[&parent.turn_id].action_results[0]
+            .structured_content_json
+            .as_deref(),
+        Some(r#"{"state":"owned_child_completed"}"#)
+    );
+    park(&mut service);
+    service
+        .emit_subagent_task_result_for_execution(&child, &completed)
+        .unwrap();
+    service
+        .deliver_pending_runtime_agent_messages(current_unix_millis())
+        .unwrap();
+    assert!(!service.agent_provider_task_is_pending(&parent.turn_id));
+}
+
+/// Context can recover even after the detached child has disappeared.
+#[test]
+fn detached_child_completion_retries_context_after_pane_cleanup() {
+    for before_park in [false, true] {
+        let (mut service, parent, peer, _) = fixture_with_primary_pending_limits(Some(
+            mez_agent::messaging::PendingDeliveryLimits {
+                messages: 2,
+                ..Default::default()
+            },
+        ));
+        service.configure_agent_scheduler_limit(2).unwrap();
+        service.configure_subagent_policy(8, 8, 8, 8, SubagentWaitPolicy::Detach);
+        let spawn = runtime_spawn_agent_action("detached-child", "finish without sending mail");
+        let spawned = service
+            .execute_spawn_action_for_turn(&parent, &spawn)
+            .unwrap();
+        let data: serde_json::Value =
+            serde_json::from_str(spawned.structured_content_json.as_deref().unwrap()).unwrap();
+        let id = data["spawn"]["agent"]["id"].as_str().unwrap();
+        let child = service
+            .agent_turn_ledger()
+            .latest_turn_for_pane(id.strip_prefix("agent-").unwrap())
+            .unwrap()
+            .clone();
+        assert!(
+            service
+                .validate_native_agent_surface_startup(&child.pane_id)
+                .unwrap()
+        );
+        service.start_ready_agent_turns().unwrap();
+        send(&mut service, &parent, &child.agent_id, false);
+        let park = |service: &mut RuntimeSessionService| {
+            execute(
+                service,
+                &parent,
+                AgentAction {
+                    id: "plain-detached-wait".into(),
+                    payload: AgentActionPayload::Wait {
+                        for_message: None,
+                        from_agent: None,
+                    },
+                },
+            );
+        };
+        if !before_park {
+            park(&mut service);
+        }
+        service
+            .deliver_pending_runtime_agent_messages(current_unix_millis())
+            .unwrap();
+        let sink = fill_bridge_capacity(&mut service, &peer);
+        let original = service
+            .agent_turn_contexts_mut()
+            .remove(&parent.turn_id)
+            .unwrap();
+        let sequence = service.message_service().next_message_sequence();
+        let execution = complete_bridge_child(&mut service, &child);
+        service
+            .close_terminal_subagent_pane_if_pending(&child)
+            .unwrap();
+        assert!(service.find_pane_descriptor(&child.pane_id).is_none());
+        assert_eq!(service.message_service().next_message_sequence(), sequence);
+        assert!(service.subagent_task_parent(&child.turn_id).is_none());
+        service
+            .agent_turn_contexts_mut()
+            .insert(parent.turn_id.clone(), original);
+        if before_park {
+            park(&mut service);
+        }
+        service
+            .apply_peer_message_delivery_timer(current_unix_millis(), 1)
+            .unwrap();
+        assert_eq!(
+            service
+                .agent_turn_ledger()
+                .turn(&parent.turn_id)
+                .unwrap()
+                .state,
+            AgentTurnState::Running
+        );
+        assert!(service.agent_provider_task_is_pending(&parent.turn_id));
+        let label = format!("owned-child-completion:{}", child.turn_id);
+        let result = service.agent_turn_contexts()[&parent.turn_id]
+            .blocks()
+            .iter()
+            .filter(|block| block.label == label)
+            .collect::<Vec<_>>();
+        assert_eq!(result.len(), 1);
+        assert!(
+            result[0]
+                .content
+                .contains("EXACT_OUTPUT_WITHOUT_TERMINAL_BRIDGE")
+        );
+        assert_eq!(
+            service.agent_turn_executions()[&parent.turn_id].action_results[0]
+                .structured_content_json
+                .as_deref(),
+            Some(r#"{"state":"owned_child_completed"}"#)
+        );
+        park(&mut service);
+        service
+            .emit_subagent_task_result_for_execution(&child, &execution)
+            .unwrap();
+        service
+            .apply_peer_message_delivery_timer(current_unix_millis(), 2)
+            .unwrap();
+        assert_eq!(
+            service
+                .agent_turn_ledger()
+                .turn(&parent.turn_id)
+                .unwrap()
+                .state,
+            AgentTurnState::Blocked
+        );
+        assert!(!service.agent_provider_task_is_pending(&parent.turn_id));
+        drain_bridge_capacity(&mut service, &sink);
     }
 }
 
@@ -367,7 +595,19 @@ fn request_bound_bridge_loss_and_unavailable_context_recover_original_custody() 
         assert!(
             sources[0]
                 .content
-                .contains("EXACT_OUTPUT_WITHOUT_TERMINAL_BRIDGE")
+                .contains(&format!("owned-child-completion:{}", child.turn_id))
+        );
+        assert_eq!(
+            context
+                .blocks()
+                .iter()
+                .filter(|block| {
+                    block
+                        .content
+                        .contains("EXACT_OUTPUT_WITHOUT_TERMINAL_BRIDGE")
+                })
+                .count(),
+            1
         );
         assert!(sources[0].content.contains(&child.turn_id));
         assert_eq!(service.tracked_message_request_usage(), ((0, 0, 0), 0));

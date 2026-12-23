@@ -1248,6 +1248,20 @@ impl RuntimeSessionService {
         Some(edge)
     }
 
+    /// Proves that the exact active conversation still owns this spawned task.
+    pub(super) fn owns_detached_task_completion(
+        &self,
+        parent: &mez_agent::AgentTurnRecord,
+        child: &mez_agent::AgentTurnRecord,
+    ) -> bool {
+        self.validated_subagent_cleanup_edge(&child.agent_id, None)
+            .is_some_and(|edge| {
+                edge.parent.agent_id == parent.agent_id
+                    && edge.parent.conversation_id == parent.conversation_id
+                    && edge.child.conversation_id == child.conversation_id
+            })
+    }
+
     /// Returns the validated hop count below a locally bound parent. Every hop
     /// must be a current cleanup edge; a historical or replaced intermediate
     /// stops traversal even when the leaf itself has live lineage.

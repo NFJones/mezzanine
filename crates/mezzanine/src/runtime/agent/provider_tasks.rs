@@ -230,6 +230,7 @@ impl RuntimeSessionService {
                 timeout_ms: DEFAULT_PROVIDER_TIMEOUT_MS,
                 context_event_high_water_mark,
                 request_wait_context: None,
+                owned_child_completion_context: Vec::new(),
                 openai_request_bytes: None,
                 openai_request_stream: None,
             },
@@ -2203,6 +2204,7 @@ impl RuntimeSessionService {
         }
         let handoff = self.prepare_completion_provider_handoff(dispatch, generation)?;
         let request_wait_context = self.capture_request_wait_provider_context(dispatch);
+        let owned_child_completion_context = self.capture_owned_child_completion_context(dispatch);
         self.agent.claimed_agent_provider_tasks.insert(
             turn.turn_id.clone(),
             RuntimeAgentProviderClaim {
@@ -2222,6 +2224,7 @@ impl RuntimeSessionService {
                     .durable()
                     .event_sequence_high_water_mark(),
                 request_wait_context,
+                owned_child_completion_context,
                 openai_request_bytes,
                 openai_request_stream,
             },

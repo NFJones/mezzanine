@@ -731,6 +731,8 @@ pub(crate) struct RuntimeAgentProviderClaim {
     /// sequence and digest present in the actual ordinary dispatch context.
     /// This volatile proof is never reconstructed from a returned worker body.
     pub request_wait_context: Option<(u64, usize, mez_agent::ContextEventSequence, [u8; 32])>,
+    /// Pinned native child result occurrences in this ordinary dispatch.
+    pub owned_child_completion_context: Vec<mez_agent::ContextEventSequence>,
     /// Canonical serialized OpenAI Responses body bytes for the claimed request.
     ///
     /// Non-Responses providers leave this unset. Context-limit recovery uses

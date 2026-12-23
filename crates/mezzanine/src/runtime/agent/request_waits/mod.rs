@@ -12,7 +12,7 @@ mod handoff;
 pub(crate) use admission::RuntimePreparedTrackedMessage;
 
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
     ActionResult, ActionStatus, AgentActionPayload, AgentTurnExecution, AgentTurnRecord,
@@ -28,7 +28,7 @@ const TASK_IDENTITY_BYTES: usize = 512;
 
 /// Fixed-size original parent root/process evidence. Unknown OS observation is
 /// distinct from a legitimately process-free pane; executable text is absent.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(in crate::runtime::agent) struct ParentAnchor {
     /// Runtime-owned root PID, adapter epoch and independent kernel lifetime.
     root: Option<RootAnchor>,
@@ -127,6 +127,8 @@ struct Edge {
     recipient: usize,
     /// Exact waiting task incarnation.
     started: u64,
+    /// The only action this edge may settle while parked.
+    wait_action_id: String,
     /// Original qualified root, never inferred from a later binding or reply.
     budget_root: Option<super::token_budget::activity::RootKey>,
 }
@@ -508,16 +510,17 @@ impl RuntimeSessionService {
             if let Some((generation, recipient)) = selected {
                 // Unchanged reparks retain the original attribution, including
                 // its absence. Only an explicit new selection captures a root.
-                if self
+                if let Some(edge) = self
                     .agent
                     .request_waits
                     .edges
-                    .get(&turn.turn_id)
-                    .is_some_and(|edge| {
+                    .get_mut(&turn.turn_id)
+                    .filter(|edge| {
                         (edge.generation, edge.recipient, edge.started)
                             == (generation, recipient, turn.started_at_unix_seconds)
                     })
                 {
+                    edge.wait_action_id.clone_from(&action.id);
                     continue;
                 }
                 let budget_root = self.capture_ready_budget_root(turn);
@@ -527,6 +530,7 @@ impl RuntimeSessionService {
                         generation,
                         recipient,
                         started: turn.started_at_unix_seconds,
+                        wait_action_id: action.id.clone(),
                         budget_root,
                     },
                 );
@@ -1089,17 +1093,25 @@ impl RuntimeSessionService {
                     return self.request_wait_context_pending_for_turn_at(turn, now_ms)
                         || (retired && slot.is_some_and(|slot| slot.outcome.is_none()));
                 }
-                turn.state == AgentTurnState::Blocked
-                    && self
-                        .agent_turn_executions()
-                        .get(turn_id)
-                        .is_some_and(|execution| {
-                            execution.action_results.iter().any(|result| {
-                                result.action_type == "wait"
-                                    && result.status == ActionStatus::Running
-                            })
-                        })
-                    && (slot.is_some_and(|slot| slot.outcome.is_some()) || retired)
+                if turn.state != AgentTurnState::Blocked {
+                    return false;
+                }
+                let needs_staging = slot.is_some_and(|slot| {
+                    slot.outcome.is_some() && !self.request_handoff_is_committed(turn, slot)
+                });
+                let pending_outcome = slot.is_some_and(|slot| slot.outcome.is_some()) || retired;
+                needs_staging
+                    || (pending_outcome
+                        && self
+                            .agent_turn_executions()
+                            .get(turn_id)
+                            .is_some_and(|execution| {
+                                execution.action_results.iter().any(|result| {
+                                    result.action_id == edge.wait_action_id
+                                        && result.action_type == "wait"
+                                        && result.status == ActionStatus::Running
+                                })
+                            }))
             })
     }
 
@@ -1166,12 +1178,13 @@ impl RuntimeSessionService {
     /// Releases only after all request and original native handoff owners retire.
     /// Native completion performs its own source-qualified release if it finishes
     /// after this request; a request cannot clear an unfinished receive's fence.
-    fn release_request_pin_if_unheld(
+    pub(super) fn release_request_pin_if_unheld(
         &mut self,
         turn: &str,
         sequence: mez_agent::ContextEventSequence,
     ) {
         let held = self.request_peer_source_is_held(turn, sequence)
+            || self.owned_child_completion_source_is_held(turn, sequence)
             || self
                 .native_owned_peer_events(turn)
                 .contains(&sequence.get());
@@ -1211,6 +1224,63 @@ impl RuntimeSessionService {
     pub(super) fn retire_request_wait_edge(&mut self, turn: &str) {
         self.agent.request_waits.edges.remove(turn);
         self.refresh_budget_drain_transition_notices();
+    }
+
+    /// Drops protected old-turn sources before the stopped history is copied.
+    /// Accepted request receipts still belong to the original conversation.
+    pub(super) fn retire_stopped_request_wait_sources(&mut self, turn: &str) {
+        self.retire_request_wait_edge(turn);
+        let mut sequences = BTreeSet::new();
+        for slots in self.agent.request_waits.recipient_sets_mut() {
+            for slot in slots {
+                for source in [&mut slot.peer_source, &mut slot.handoff_source] {
+                    if source.as_ref().is_some_and(|(owner, _)| owner == turn)
+                        && let Some((_, sequence)) = source.take()
+                    {
+                        sequences.insert(sequence);
+                    }
+                }
+                if slot.handoff_source.is_none() {
+                    slot.handoff_digest = None;
+                }
+            }
+        }
+        for sequence in sequences {
+            self.release_request_pin_if_unheld(turn, sequence);
+        }
+    }
+
+    /// Repoint uncommitted outcomes for the output-owning conversation. Other
+    /// conversations and previously frozen handoffs keep their original evidence.
+    pub(super) fn bind_request_terminal_output_reference(
+        &mut self,
+        parent: &AgentTurnRecord,
+        child_turn_id: &str,
+        reference: &str,
+        source: Option<mez_agent::ContextEventSequence>,
+    ) {
+        let waits = &mut self.agent.request_waits;
+        for (generation, slots) in &mut waits.recipients {
+            if !waits.requests.receipt(*generation).is_some_and(|receipt| {
+                receipt.origin().agent_id.as_str() == parent.agent_id
+                    && receipt.origin().conversation_id == parent.conversation_id
+            }) {
+                continue;
+            }
+            for slot in slots {
+                if slot.handoff_source.is_none()
+                    && slot.peer_source.is_none()
+                    && slot
+                        .task
+                        .as_ref()
+                        .is_some_and(|task| task.turn == child_turn_id)
+                    && let Some(Outcome::Terminal { content }) = &mut slot.outcome
+                {
+                    *content = reference.to_owned();
+                    slot.peer_source = source.map(|sequence| (parent.turn_id.clone(), sequence));
+                }
+            }
+        }
     }
 
     /// Selected edges own context and wake settlement, not new execution.

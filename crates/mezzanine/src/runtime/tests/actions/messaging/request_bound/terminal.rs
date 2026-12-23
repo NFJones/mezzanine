@@ -174,7 +174,7 @@ fn request_bound_terminal_state_only_success_is_not_intentional_retirement() {
         service.agent_turn_contexts()[&parent.turn_id]
             .blocks()
             .iter()
-            .any(|b| b.label.starts_with("request-handoff:")
+            .any(|b| b.label.starts_with("owned-child-completion:")
                 && b.content.contains("completed without provider output"))
     );
     let sources = service.agent_turn_contexts()[&parent.turn_id]

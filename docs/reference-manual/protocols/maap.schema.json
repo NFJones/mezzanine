@@ -78,6 +78,7 @@
             "type": "object",
             "required": ["type"],
             "additionalProperties": false,
+            "description": "Park the current turn during an arranged MMP exchange. Native owned-child completion can release a plain wait; bridge traffic alone cannot. Joined results use the original spawn handoff; unrelated completion does not satisfy a selected request.",
             "properties": {
               "type": {"type": "string", "enum": ["wait"]},
               "for_message": {"type": ["string", "null"]},

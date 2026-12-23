@@ -566,12 +566,13 @@ fn system_prompt_limits_wait_to_explicit_mmp_exchanges() {
                 ],
             ),
             (
-                "failure wake",
+                "native wake",
                 &[
-                    "runtime-proven owned-child failure/interruption",
-                    "not bridge/status claims",
-                    "partial effects may remain",
-                    "Routine status/success/teardown does not wake plain waits",
+                    "Native owned-child completion (persistent or detached) or failure/interruption",
+                    "bridge status/result/teardown cannot",
+                    "Partial effects may remain",
+                    "original spawn handoff",
+                    "without bypassing remaining joins",
                 ],
             ),
             (

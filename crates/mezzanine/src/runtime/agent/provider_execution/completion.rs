@@ -155,6 +155,12 @@ impl RuntimeSessionService {
             .claimed_agent_provider_tasks
             .get(turn_id)
             .and_then(|claim| claim.request_wait_context);
+        let owned_child_completion_context = self
+            .agent
+            .claimed_agent_provider_tasks
+            .get(turn_id)
+            .map(|claim| claim.owned_child_completion_context.clone())
+            .unwrap_or_default();
         let provider_owner = self
             .agent
             .claimed_agent_provider_tasks
@@ -188,7 +194,10 @@ impl RuntimeSessionService {
                 true
             }
         };
-        let owned_child_context_pending = self.owned_child_failure_context_pending_for_turn(&turn);
+        let completion_context_fault = self.commit_owned_child_completions(&turn).is_err();
+        let owned_child_context_pending = completion_context_fault
+            || self.owned_child_completion_context_pending(&turn)
+            || self.owned_child_failure_context_pending_for_turn(&turn);
         let current_high_water_mark = self
             .agent_turn_contexts()
             .get(turn_id)
@@ -325,6 +334,7 @@ impl RuntimeSessionService {
             return Ok(true);
         }
         self.consume_active_request_wait_context(&turn, request_wait_context);
+        self.consume_owned_child_completion_context(&turn, &owned_child_completion_context);
         // The streamed header handoff must use the same execution-scoped action
         // identity that runtime dispatch and its authoritative presenter use.
         self.scope_provider_execution_action_ids(&turn, &mut execution)?;

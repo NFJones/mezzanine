@@ -237,6 +237,89 @@ fn runtime_joined_dialogue_recursive_parent_reply_resumes_admitted_wait() {
     assert_eq!(service.agent_turn_ledger().turns().len(), 3);
 }
 
+/// Two real joined results reach their original spawn actions. The first
+/// cannot release a separate plain wait while the second join is outstanding.
+#[test]
+fn runtime_joined_dialogue_plain_wait_releases_after_both_results() {
+    let (mut service, parent, children, _) = dialogue_fixture(2);
+    // Once the first child parks, the second child and the parent both need
+    // room to run; no artificial scheduler claims stand in for either turn.
+    service.configure_agent_scheduler_limit(2).unwrap();
+    service.start_ready_agent_turns().unwrap();
+    for child in &children {
+        dialogue_question_and_wait(&mut service, child, &parent);
+    }
+    dialogue_step(
+        &mut service,
+        &parent.turn_id,
+        dialogue_provider(vec![mez_agent::AgentAction {
+            id: "joined-separate-wait".into(),
+            payload: mez_agent::AgentActionPayload::Wait {
+                for_message: None,
+                from_agent: None,
+            },
+        }]),
+    );
+    // A child can be instructed out of its peer wait by real model mail;
+    // it then completes through the normal result owner, not a test receipt.
+    let now = crate::runtime::current_unix_millis();
+    let sender = service
+        .ensure_runtime_message_identity("agent-fixture-peer", None, "agent", &[], now)
+        .unwrap();
+    for (index, child) in children.iter().enumerate() {
+        service
+            .message_service_mut()
+            .accept_at_with_scope(
+                &sender.agent_id,
+                mez_agent::messaging::Envelope {
+                    protocol: "mmp/1",
+                    id: format!("joined-fixture-answer-{index}"),
+                    message_type: "send".into(),
+                    time: format!("fixture:{now}"),
+                    sender: sender.clone(),
+                    recipient: mez_agent::messaging::Recipient::Agent(
+                        mez_core::ids::AgentId::opaque(child.agent_id.clone()).unwrap(),
+                    ),
+                    correlation_id: None,
+                    ttl_ms: None,
+                    content_type: "text/plain; charset=utf-8".into(),
+                    payload: "FORMAT".into(),
+                    extension_fields: vec![],
+                },
+                mez_agent::messaging::MessageScope::Session,
+                now,
+            )
+            .unwrap();
+        service.deliver_pending_runtime_agent_messages(now).unwrap();
+        dialogue_child_done(&mut service, child);
+        if index == 0 {
+            assert_eq!(service.joined_subagent_dependency_count(), 1);
+            assert!(!service.agent_provider_task_is_pending(&parent.turn_id));
+        }
+    }
+    assert_eq!(service.joined_subagent_dependency_count(), 0);
+    assert!(service.agent_provider_task_is_pending(&parent.turn_id));
+    assert_eq!(
+        service.agent_turn_executions()[&parent.turn_id].action_results[0]
+            .structured_content_json
+            .as_deref(),
+        Some(r#"{"state":"owned_child_completed"}"#)
+    );
+    for child in &children {
+        let payload = format!("MATRIX_RESULT_{}", child.turn_id);
+        assert!(
+            service.agent_turn_contexts()[&parent.turn_id]
+                .blocks()
+                .iter()
+                .any(|block| {
+                    block.source != ContextSourceKind::PeerMessage
+                        && block.content.contains(&payload)
+                })
+        );
+    }
+    finish_dialogue_parent(&mut service, &parent);
+}
+
 /// A newly joined helper may itself ask for clarification. Answering it must
 /// return to that helper's pending result before the original question's next
 /// inference. Both original groups keep distinct result slots and source pins;

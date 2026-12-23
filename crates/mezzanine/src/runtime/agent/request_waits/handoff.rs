@@ -68,7 +68,26 @@ impl RuntimeSessionService {
         let Some(outcome) = outcome else {
             return Ok(false);
         };
+        let child_terminal = matches!(
+            &outcome,
+            Outcome::Terminal { .. } | Outcome::FailureReference { .. }
+        );
         let selected_slot = &self.agent.request_waits.recipients[&edge.generation][edge.recipient];
+        // Stage only after this child's authoritative result is available.
+        // Another child's join can bar a wake without barring context staging.
+        if child_terminal
+            && (selected_slot.task.as_ref().is_some_and(|task| {
+                self.agent
+                    .joined_subagent_dependencies
+                    .values()
+                    .any(|dependency| {
+                        dependency.parent_turn_id == turn.turn_id
+                            && dependency.child_turn_id == task.turn
+                    })
+            }) || self.owned_child_completion_context_pending(turn))
+        {
+            return Ok(false);
+        }
         let terminal_consumed = selected_slot.terminal_consumed;
         let result = self
             .agent_turn_executions()
@@ -81,13 +100,12 @@ impl RuntimeSessionService {
                     return None;
                 }
                 execution.action_results.iter().find(|result| {
-                    result.action_type == "wait" && result.status == ActionStatus::Running
+                    result.action_id == edge.wait_action_id
+                        && result.action_type == "wait"
+                        && result.status == ActionStatus::Running
                 })
             })
             .cloned();
-        if parked && result.is_none() {
-            return Ok(false);
-        }
         let mut failure_source: Option<(String, [u8; 32])> = None;
         let (reason, kind, source_identity, content, progress) = match outcome {
             Outcome::Reply(sequence) => ("reply", "reply", sequence.to_string(),
@@ -191,9 +209,8 @@ impl RuntimeSessionService {
         if let Some((owner, sequence)) = retained.filter(|(owner, _)| owner != &turn.turn_id) {
             self.release_request_pin_if_unheld(&owner, sequence);
         }
-        if !parked {
-            // Ordinary mail already resumed this owner. Context staging grants
-            // no new scheduler slot, sibling readiness or provider continuation.
+        if !parked || (child_terminal && self.parent_has_pending_joined_tasks(&turn.turn_id)) {
+            // Context staging grants no new slot, sibling readiness or continuation.
             return Ok(false);
         }
         let Some(mut result) = result else {
@@ -231,6 +248,7 @@ impl RuntimeSessionService {
             );
         }
         self.consume_request_wait_receipt(turn, &edge, progress);
+        self.mark_owned_child_completion_wake(&turn.turn_id);
         self.agent
             .agent_turn_peer_wait_wake_pending
             .remove(&turn.turn_id);
@@ -361,7 +379,11 @@ impl RuntimeSessionService {
     }
 
     /// Verifies a private canonical occurrence, never a historical label lookup.
-    fn request_handoff_is_committed(&self, turn: &AgentTurnRecord, slot: &RecipientState) -> bool {
+    pub(super) fn request_handoff_is_committed(
+        &self,
+        turn: &AgentTurnRecord,
+        slot: &RecipientState,
+    ) -> bool {
         let Some((owner, sequence)) = &slot.handoff_source else {
             return false;
         };

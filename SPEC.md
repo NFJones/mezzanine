@@ -22435,8 +22435,12 @@ remain blocked or waiting internally.
 Waiting time MUST NOT consume the remaining configured turn timeout. Committing
 one or more model-originated MMP messages MUST settle the pending `wait` exactly
 once and fairly reacquire provider capacity for the same turn; runtime-authored
-task status and task result bridge traffic alone MUST NOT wake it. Multiple messages
-committed in one delivery pass MUST queue at most one continuation. A peer
+task status and task result bridge traffic alone MUST NOT wake it. A locally
+proven completion of a directly owned persistent or detached task MAY also
+settle a plain wait after its bounded, untrusted result commits to the exact
+active parent context. Completion MUST NOT start an idle receive turn or satisfy
+an unrelated selected request. Multiple wake sources MUST queue at most one
+continuation. A peer
 reference commit or exact native-storage ACK MUST NOT by itself offer another
 provider response while the current canonical response is applying or its
 completion/publication owner remains unsettled. Running-turn receive admission
@@ -22559,7 +22563,12 @@ Completed origin, using ordinary admission and peer-message loop limits. Active
 parents receive evidence at their ordinary safe context boundary. Failure
 evidence MUST NOT resurrect stopped/failed/interrupted/replaced/closed parents,
 unpause human work, bypass approval/dependency blocks or replay settled actions.
-Routine task status and successful task result bridge traffic remain nonwake.
+Routine task status, task result bridge traffic and intentional teardown remain
+non-waking on their own. Native success does not depend on bridge acceptance or
+the continued existence of the child pane. Success already observed by the
+parent MUST NOT wake a subsequent wait. Joined task results still settle the
+original spawn action; a separate plain wait may be released by that committed
+handoff without bypassing other joins, approvals, pause or unfinished effects.
 
 Interagent MMP traffic is presentation-only. One presentation-eligible,
 model-authored `send_message` MAY create one `${recipient}< {payload}` row in

@@ -1963,12 +1963,16 @@ impl RuntimeSessionService {
         }
 
         // Only execution/state lifecycle owners supply a genuine terminal
-        // outcome. Native failure custody independently excludes success and
-        // requested teardown; envelopes never create local terminal authority.
+        // outcome; envelopes never create local terminal authority.
+        let mut native_output_label = None;
         if dependency.is_none()
             && let Some(outcome) = terminal_outcome
         {
-            self.retain_owned_child_failure(turn, outcome, summary, output);
+            if outcome == AgentTurnState::Completed {
+                native_output_label = self.retain_owned_child_completion(turn, output);
+            } else {
+                self.retain_owned_child_failure(turn, outcome, summary, output);
+            }
         }
 
         // Bind any still-uncommitted early failure reference to its existing
@@ -1982,19 +1986,30 @@ impl RuntimeSessionService {
         // if bridge acceptance fails or its route is retired below. A genuine
         // context/admission fault keeps the local receipt for delivery recovery.
         let _ = self.recover_owned_child_failures(now_ms);
+        let _ = self.recover_owned_child_completions();
         let _ = self.recover_request_waits();
         let child_display_name = self
             .subagent_lineage(&turn.agent_id)
             .map(|lineage| lineage.display_name.clone());
         let child_label =
             runtime_subagent_display_label(&turn.agent_id, child_display_name.as_deref());
+        let bridge_output = native_output_label
+            .map(|label| format!("Output is retained by the owning turn as {label}."))
+            .or_else(|| {
+                dependency.as_ref().map(|dependency| {
+                    format!(
+                        "Output belongs to the original spawn result {}.",
+                        dependency.parent_action_id
+                    )
+                })
+            });
         let delivery = match parent_agent_id.clone() {
             Some(parent_agent_id) => self.deliver_subagent_task_result_message(
                 turn,
                 &parent_agent_id,
                 success,
                 summary,
-                output,
+                bridge_output.as_deref().unwrap_or(output),
                 now_ms,
             ),
             None => {
@@ -2334,6 +2349,17 @@ impl RuntimeSessionService {
             (ready_for_continuation, execution.terminal_state)
         };
         self.append_action_result_context_if_absent(&dependency.parent_turn_id, &observed_result)?;
+        if success {
+            self.bind_request_terminal_output_reference(
+                &parent_turn,
+                &dependency.child_turn_id,
+                &format!(
+                    "Exact captured child task {} completed. See original spawn action result {}.",
+                    dependency.child_turn_id, dependency.parent_action_id,
+                ),
+                None,
+            );
+        }
         let retained_publication = retained_execution.is_some();
         if let Some(execution) = retained_execution.or_else(|| {
             self.agent_turn_executions()
@@ -2398,6 +2424,14 @@ impl RuntimeSessionService {
             .remove(&dependency.child_turn_id);
         self.retire_settled_joined_sources(&parent_turn.turn_id)?;
         self.prune_joined_parent_execution_custody();
+        if success
+            && parent_turn.state == AgentTurnState::Blocked
+            && self.has_running_plain_peer_wait(&parent_turn.turn_id)
+        {
+            self.agent
+                .joined_peer_wait_completions
+                .insert(parent_turn.turn_id.clone());
+        }
         // An intermediate aggregate may already be Failed while the original
         // response still owns unissued siblings. Settle the child now, but
         // leave terminalization and provider admission to that response.
@@ -2412,6 +2446,18 @@ impl RuntimeSessionService {
         {
             self.start_ready_agent_turns()?;
             return Ok(());
+        }
+        // A retained spawn and the current wait can belong to different
+        // responses. The aggregate state above describes the spawn handoff,
+        // not whether the current response still needs its wait settled.
+        if parent_turn.state == AgentTurnState::Blocked
+            && !self.parent_has_pending_joined_tasks(&parent_turn.turn_id)
+        {
+            let wake = self.resume_parked_peer_wait(&parent_turn);
+            if matches!(wake, Ok(true)) {
+                return Ok(());
+            }
+            self.note_completion_optional_error(&parent_turn.turn_id, wake.map(|_| ()));
         }
         // A child result does not decide a sibling approval. Keep the
         // parent's blocked scheduler and ledger ownership intact.
