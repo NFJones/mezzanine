@@ -20,7 +20,7 @@ For either selection mode, follow prerequisites transitively, including through 
 
 ## Execute the issue plan
 
-The main agent implements, validates, repairs and manages the issue. Use the plan in the issue body; do not write a second plan. Locate the owning code and check assumptions against current contracts. Choose the simplest compatible design within the delegated outcome, even across modules. Correct stale plans and notes; label superseded history as such. Ownership is not permission, and no invented approval or sign-off is a blocker. Preserve explicit constraints and required technical review.
+The main agent implements, validates, repairs and manages the issue. Use the plan in the issue body; do not write a second plan. Locate the owning code and check assumptions against current contracts. Choose the simplest compatible design within the delegated outcome, even across modules. Correct stale plans and notes; label superseded history as such. Preserve explicit constraints and required technical review.
 
 Complete missing in-scope work here. For a separate evidenced prerequisite, find or file the producer and link the exact result it must supply. If a resolved producer did not supply that result, correct the link, reopen genuinely incomplete work or file the missing integration; do not reopen correctly scoped work. In a project-wide run, select ready prerequisites and revisit their consumers in the same run after landing. In a single-issue run, report separate prerequisite work without implementing it unless the user expands scope.
 
@@ -30,7 +30,7 @@ Keep unrelated diffs out. If scope must change, record the unmet criterion or ca
 
 ## Review only the complete, validated candidate
 
-On first need, use one persistent `explorer` (`size: large`, `reasoning_effort: high`) when delegation is requested or explicitly authorized by active policy. The review-only objective excludes planning, editing, implementation, issue management and delegation. Discover it with `list_agents` and reuse it throughout the run. If the required reviewer cannot run, report the concrete review constraint; do not waive review or treat skill text as authority.
+On first need, use one persistent `explorer` (`size: large`, `reasoning_effort: high`). The review-only objective excludes planning, editing, implementation, issue management and delegation. Discover it with `list_agents` and reuse it throughout the run. If the required reviewer cannot run, report the concrete review constraint; do not waive review.
 
 1. Send one MMP `send_message` per complete candidate with issue id, acceptance criteria, scope, exact candidate diff or base/head reference, and validation evidence. Tell the reviewer to exclude unrelated dirty changes and inspect adjacent code only for a specific affected contract.
 2. Request all blocking findings in one verdict. The reviewer sends the main agent a correlated MMP reply identifying the issue and candidate, `pass` or `changes-requested`, severity-ordered findings with locations and affected criteria/contracts, and verification gaps. Mark incidental observations separately; they do not affect the verdict.
@@ -39,7 +39,7 @@ On first need, use one persistent `explorer` (`size: large`, `reasoning_effort: 
 
 ## Close or defer
 
-Write issue notes only for a material decision, blocker, handoff or closure; do not copy the plan or log each step. Once the intended outcome is implemented and integrated as required, verify hard prerequisites and combine validation evidence, passing verdict and `resolved` state in one update, without extra human confirmation. Defer only work that cannot proceed: record the affected criterion, evidence, attempted resolution and observable retry condition for a separate prerequisite, unavailable external resource, enforced permission or decision outside delegated scope. Do not defer independent work for that reason.
+Write issue notes only for a material decision, blocker, handoff or closure; do not copy the plan or log each step. Once the intended outcome is implemented and integrated as required, verify hard prerequisites and combine validation evidence, passing verdict and `resolved` state in one update, without extra human confirmation. Defer only work that cannot proceed: record the affected criterion, evidence, attempted resolution and observable retry condition for a separate prerequisite, unavailable external resource. Do not defer independent work for that reason.
 
 In a project-wide run, query both states before selecting again after resolution or deferral; reuse an unchanged snapshot, not one invalidated by a store change. Skip deferred issues until their retry condition changes. Continue until fresh results show no workable issue. At run end, close the reviewer if provisioned. Report resolutions with validation and review evidence, and deferrals with retry conditions.
 
