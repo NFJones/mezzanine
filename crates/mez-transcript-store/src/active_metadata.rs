@@ -171,6 +171,29 @@ fn read_snapshot_with_links(path: &Path, backup: bool) -> Result<Option<Vec<u8>>
     read_snapshot_bounded(path, backup, MAX_BYTES)
 }
 
+/// Refusal authority uses only owned private files; regularity, links and
+/// observed source stability are checked by the bounded snapshot reader.
+pub(super) fn read_private_recovery_snapshot(
+    path: &Path,
+    backup: bool,
+    limit: u64,
+) -> Result<Option<Vec<u8>>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata)
+            if metadata.is_file()
+                && metadata.uid() == rustix::process::geteuid().as_raw()
+                && metadata.mode() & 0o077 == 0 => {}
+        Ok(_) => {
+            return Err(TranscriptStoreError::conflict(
+                "recovery evidence is not an owned private file",
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    read_snapshot_bounded(path, backup, limit)
+}
+
 /// A stricter reader supports native startup without enlarging its input budget.
 fn read_snapshot_bounded(path: &Path, backup: bool, limit: u64) -> Result<Option<Vec<u8>>> {
     let mut options = OpenOptions::new();
@@ -433,6 +456,40 @@ fn row_error(
 }
 
 /// Parses existing row versions while binding every row to its checkpoint owner.
+fn decode_legacy_bindings(
+    path: &Path,
+    bytes: &[u8],
+) -> Result<(Vec<AgentSessionMetadata>, Option<usize>)> {
+    let text = std::str::from_utf8(bytes).map_err(|_| {
+        TranscriptStoreError::invalid_args(format!(
+            "active metadata {} is not UTF-8; source was not modified",
+            path.display()
+        ))
+    })?;
+    let mut rows = text
+        .lines()
+        .enumerate()
+        .filter(|(_, row)| !row.trim().is_empty())
+        .peekable();
+    let mut records = Vec::new();
+    while let Some((index, row)) = rows.next() {
+        match decode_agent_session_metadata(row) {
+            Ok(record) => records.push(record),
+            Err(_)
+                if row == "]"
+                    && rows.peek().is_none()
+                    && !records.is_empty()
+                    && bytes.ends_with(b"]\n") =>
+            {
+                return Ok((records, Some(index + 1)));
+            }
+            Err(error) => return Err(row_error(path, index + 1, row, error.kind())),
+        }
+    }
+    Ok((records, None))
+}
+
+/// Parses existing row versions while binding every row to its checkpoint owner.
 fn checkpoint_records(
     path: &Path,
     checkpoint: &Checkpoint,
@@ -581,7 +638,7 @@ impl AgentTranscriptStore {
 
     /// Consumes only the armed publication/recovery phase fault.
     #[cfg(any(test, feature = "test-support"))]
-    fn check_active_metadata_fault(&self, phase: u8) -> Result<()> {
+    pub(super) fn check_active_metadata_fault(&self, phase: u8) -> Result<()> {
         if self
             .active_metadata_fault
             .compare_exchange(phase, 0, Ordering::SeqCst, Ordering::SeqCst)
@@ -636,6 +693,259 @@ impl AgentTranscriptStore {
         lock_active_metadata_file(&path)
     }
 
+    /// Publishes a checked refusal state beside its previous generation. The
+    /// atomic rename is the only transition that can release a refusal.
+    pub(super) fn publish_startup_refusal_state(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        let directory = path.parent().ok_or_else(|| {
+            TranscriptStoreError::invalid_state("startup refusal state has no parent")
+        })?;
+        let mut stage = Stage::create(directory)?;
+        stage.file.write_all(bytes)?;
+        stage.file.sync_all()?;
+        #[cfg(any(test, feature = "test-support"))]
+        self.check_active_metadata_fault(8)?;
+        let owned = stage.file.metadata()?;
+        let selected = fs::symlink_metadata(&stage.path)?;
+        if owned.dev() != selected.dev() || owned.ino() != selected.ino() || !selected.is_file() {
+            return Err(TranscriptStoreError::conflict(
+                "startup refusal staging inode changed",
+            ));
+        }
+        fs::rename(&stage.path, path)?;
+        let sync = || -> Result<()> {
+            #[cfg(any(test, feature = "test-support"))]
+            self.check_active_metadata_fault(9)?;
+            File::open(directory)?.sync_all()?;
+            Ok(())
+        };
+        sync().map_err(|error| TranscriptStoreError::invalid_state(format!(
+            "startup refusal state was published but durability is uncertain; revalidate again: {error}"
+        )))
+    }
+
+    /// Validates the preserved ordinary checkpoint and the current scoped
+    /// checkpoint under the caller's session lock. Omission is authoritative
+    /// for bindings, not permission to lower a saved history obligation.
+    pub(super) fn check_startup_revalidation_checkpoint(
+        &self,
+        id: &str,
+        conversation: &str,
+        digest: &str,
+    ) -> Result<u64> {
+        if digest.len() != 64
+            || !digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(TranscriptStoreError::invalid_args(
+                "expected the exact lowercase checkpoint digest",
+            ));
+        }
+        let backup = self
+            .root
+            .join(DIRECTORY)
+            .join(format!("startup-refusal-{}-{digest}.json", session_key(id)));
+        let bytes = read_private_recovery_snapshot(&backup, true, MAX_BYTES)?.ok_or_else(|| {
+            TranscriptStoreError::conflict("original startup refusal checkpoint is missing")
+        })?;
+        if source_digest(&bytes) != digest {
+            return Err(TranscriptStoreError::conflict(
+                "original startup refusal checkpoint bytes changed",
+            ));
+        }
+        let current_path = self.agent_session_metadata_checkpoint_file(id);
+        let current_bytes = read_private_recovery_snapshot(&current_path, false, MAX_BYTES)?
+            .ok_or_else(|| {
+                TranscriptStoreError::conflict("authoritative session checkpoint is missing")
+            })?;
+        let decode = |path: &Path, bytes: &[u8]| -> Result<Vec<AgentSessionMetadata>> {
+            let checkpoint: Checkpoint = serde_json::from_slice(bytes).map_err(|_| {
+                TranscriptStoreError::invalid_state(
+                    "invalid startup revalidation checkpoint envelope",
+                )
+            })?;
+            if checkpoint.version != VERSION {
+                return Err(TranscriptStoreError::conflict(
+                    "native checkpoints are not eligible for ordinary revalidation",
+                ));
+            }
+            validate_checkpoint(path, &checkpoint, id)?;
+            checkpoint_records(path, &checkpoint, id)
+        };
+        let original = decode(&backup, &bytes)?;
+        let current = decode(&current_path, &current_bytes)?;
+        let mut sources = original
+            .iter()
+            .filter(|row| row.conversation_id == conversation);
+        let source = sources.next().ok_or_else(|| {
+            TranscriptStoreError::conflict(
+                "conversation is absent from the original refusal checkpoint",
+            )
+        })?;
+        if sources.next().is_some() || source.persistent_subagent_owned {
+            return Err(TranscriptStoreError::conflict(
+                "ambiguous or dependent checkpoint ownership cannot be revalidated",
+            ));
+        }
+        if current
+            .iter()
+            .any(|row| row.conversation_id == conversation && row != source)
+        {
+            return Err(TranscriptStoreError::conflict(
+                "current checkpoint conflicts with the original conversation binding",
+            ));
+        }
+        if self.has_foreign_startup_checkpoint(id, conversation, true)? {
+            return Err(TranscriptStoreError::conflict(
+                "another session checkpoint still claims this conversation",
+            ));
+        }
+        Ok(source.transcript_entries)
+    }
+
+    /// Reads the current local obligation under the conversation lease, which
+    /// fences cooperating checkpoint writers that include this conversation.
+    pub(super) fn startup_checkpoint_frontier(
+        &self,
+        session: &str,
+        conversation: &str,
+    ) -> Result<Option<u64>> {
+        let path = self.agent_session_metadata_checkpoint_file(session);
+        if let Some(checkpoint) = read_checkpoint(&path, session)? {
+            return Ok(checkpoint_records(&path, &checkpoint, session)?
+                .iter()
+                .filter(|row| row.conversation_id == conversation)
+                .map(|row| row.transcript_entries)
+                .max());
+        }
+        let legacy = self.agent_session_metadata_file();
+        let Some(bytes) = read_snapshot(&legacy)? else {
+            return Ok(None);
+        };
+        Ok(decode_legacy_bindings(&legacy, &bytes)?
+            .0
+            .into_iter()
+            .filter(|row| {
+                row.mezzanine_session_id == session && row.conversation_id == conversation
+            })
+            .map(|row| row.transcript_entries)
+            .max())
+    }
+
+    /// A foreign checkpoint containing this subject can only be published under
+    /// the conversation lease we already hold. Removals are safe to observe
+    /// conservatively; no foreign checkpoint lock is needed.
+    pub(super) fn has_foreign_startup_checkpoint(
+        &self,
+        session: &str,
+        conversation: &str,
+        operator: bool,
+    ) -> Result<bool> {
+        self.has_startup_checkpoint_claim_locked(conversation, Some(session), operator, |_| true)
+    }
+
+    /// Explicit adoption cannot truncate any extant checkpoint for the source.
+    /// The caller owns the same lease required to publish a new binding.
+    pub(super) fn has_checkpoint_beyond_resume_locked(
+        &self,
+        conversation: &str,
+        committed: u64,
+    ) -> Result<bool> {
+        self.has_startup_checkpoint_claim_locked(conversation, None, false, |count| {
+            count > committed
+        })
+    }
+
+    /// Checks scoped claims and legacy claims not superseded by a scoped file.
+    fn has_startup_checkpoint_claim_locked(
+        &self,
+        conversation: &str,
+        except: Option<&str>,
+        operator: bool,
+        matches_frontier: impl Fn(u64) -> bool,
+    ) -> Result<bool> {
+        let current = except.map(|session| self.agent_session_metadata_checkpoint_file(session));
+        let legacy = self.agent_session_metadata_file();
+        let mut unscoped = std::collections::BTreeSet::new();
+        if let Some(bytes) = read_snapshot(&legacy)? {
+            for record in decode_legacy_bindings(&legacy, &bytes)?.0 {
+                if Some(record.mezzanine_session_id.as_str()) != except
+                    && record.conversation_id == conversation
+                    && matches_frontier(record.transcript_entries)
+                {
+                    unscoped.insert(session_key(&record.mezzanine_session_id));
+                }
+            }
+        }
+        let mut budget = 128 * 1024 * 1024;
+        let mut checkpoints = 0;
+        let directory = match fs::read_dir(self.root.join(DIRECTORY)) {
+            Ok(directory) => directory,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(!unscoped.is_empty());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        for entry in directory {
+            let path = entry?.path();
+            if current.as_ref() == Some(&path)
+                || path.extension().is_none_or(|extension| extension != "json")
+            {
+                continue;
+            }
+            let Some(key) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            if key.len() != 64
+                || !key
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                continue;
+            }
+            checkpoints += 1;
+            if operator && checkpoints > 4096 {
+                return Err(TranscriptStoreError::conflict(
+                    "checkpoint inventory exceeds revalidation bound",
+                ));
+            }
+            let limit = if operator {
+                MAX_BYTES.min(budget)
+            } else {
+                MAX_BYTES
+            };
+            let Some(bytes) = read_private_recovery_snapshot(&path, false, limit)? else {
+                continue;
+            };
+            if operator {
+                budget -= bytes.len() as u64;
+            }
+            let checkpoint: Checkpoint = serde_json::from_slice(&bytes).map_err(|_| {
+                TranscriptStoreError::invalid_state(
+                    "cannot rule out competing ownership in malformed checkpoint",
+                )
+            })?;
+            let owner = &checkpoint.mezzanine_session_id;
+            if session_key(owner) != key {
+                return Err(TranscriptStoreError::conflict(
+                    "competing checkpoint pathname does not match its owner",
+                ));
+            }
+            if checkpoint_records(&path, &checkpoint, owner)?
+                .iter()
+                .any(|row| {
+                    row.conversation_id == conversation && matches_frontier(row.transcript_entries)
+                })
+            {
+                return Ok(true);
+            }
+            // An observed scoped checkpoint, including an empty one, is
+            // authoritative over this owner's legacy rows.
+            unscoped.remove(key);
+        }
+        Ok(!unscoped.is_empty())
+    }
+
     /// Preserves complete legacy source durably under its exact content digest.
     /// Exclusive creation is atomic; a reused backup must match every byte.
     fn preserve_legacy_metadata(&self, bytes: &[u8], line: usize) -> Result<LegacyRecovery> {
@@ -680,33 +990,10 @@ impl AgentTranscriptStore {
                 legacy_recovery: None,
             });
         };
-        let text = std::str::from_utf8(&bytes).map_err(|_| {
-            TranscriptStoreError::invalid_args(format!(
-                "active metadata {} is not UTF-8; source was not modified",
-                path.display()
-            ))
-        })?;
-        let nonempty = text
-            .lines()
-            .enumerate()
-            .filter(|(_, row)| !row.trim().is_empty())
-            .collect::<Vec<_>>();
-        let mut records = Vec::new();
-        let mut recovery = None;
-        for (position, (index, row)) in nonempty.iter().enumerate() {
-            match decode_agent_session_metadata(row) {
-                Ok(record) => records.push(record),
-                Err(_)
-                    if *row == "]"
-                        && position + 1 == nonempty.len()
-                        && !records.is_empty()
-                        && bytes.ends_with(b"]\n") =>
-                {
-                    recovery = Some(self.preserve_legacy_metadata(&bytes, index + 1)?);
-                }
-                Err(error) => return Err(row_error(&path, index + 1, row, error.kind())),
-            }
-        }
+        let (records, fragment) = decode_legacy_bindings(&path, &bytes)?;
+        let recovery = fragment
+            .map(|line| self.preserve_legacy_metadata(&bytes, line))
+            .transpose()?;
         let rows = records
             .into_iter()
             .filter(|record| record.mezzanine_session_id == id)
@@ -800,7 +1087,12 @@ impl AgentTranscriptStore {
         &self,
         id: &str,
         records: &[AgentSessionMetadata],
+        refused: &std::collections::BTreeSet<&str>,
     ) -> Result<PathBuf> {
+        let _conversations = refused
+            .iter()
+            .map(|id| self.acquire_conversation_lock_without_recovery(id))
+            .collect::<Result<Vec<_>>>()?;
         let _lock = self.lock_agent_session_metadata(id)?;
         let path = self.agent_session_metadata_checkpoint_file(id);
         let bytes = read_snapshot(&path)?.ok_or_else(|| {
@@ -817,11 +1109,8 @@ impl AgentTranscriptStore {
             ));
         }
         let directory = self.root.join(DIRECTORY);
-        let backup = directory.join(format!(
-            "startup-refusal-{}-{}.json",
-            session_key(id),
-            source_digest(&bytes)
-        ));
+        let digest = source_digest(&bytes);
+        let backup = directory.join(format!("startup-refusal-{}-{digest}.json", session_key(id)));
         let mut stage = Stage::create(&directory)?;
         stage.file.write_all(&bytes)?;
         stage.file.sync_all()?;
@@ -837,6 +1126,15 @@ impl AgentTranscriptStore {
             Err(error) => return Err(error.into()),
         }
         File::open(&directory)?.sync_all()?;
+        for &conversation in refused {
+            self.bind_startup_refusal_locked(
+                id,
+                conversation,
+                &digest,
+                records,
+                checkpoint.version == VERSION,
+            )?;
+        }
         Ok(backup)
     }
 

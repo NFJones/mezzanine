@@ -350,6 +350,40 @@ files to clear a lock. A readable newer schema requires the matching newer
 Mezzanine version, not forced deletion or downgrade. Recheck catalog status
 after recovery and inspect the interrupted conversation before continuing work.
 
+### Revalidate a refused saved conversation
+
+If ordinary startup withheld a conversation, stop all writers sharing its
+configuration root. Back up the original `agent-sessions` store as a unit,
+including the RAW archive, row-origin database and SQLite sidecars, exact append
+receipts, presentation files, and the active and preserved checkpoints. Repair
+from the original evidence; do not synthesize missing rows, change checkpoint
+counts, or remove files from either `.startup-refusals-v1` or
+`.startup-refusal-obligations-v1`. A catalog rebuild alone cannot release the
+refusal.
+
+Use the original Mezzanine session ID, the exact conversation ID, and the
+lowercase digest suffix of that refusal's `startup-refusal-<session-key>-<sha256>.json`
+backup (reported in the startup diagnostic):
+
+```sh
+mez session-catalog revalidate '$1' CONVERSATION_ID CHECKPOINT_SHA256
+```
+
+Run this with the same configuration root as the original store. The command
+checks one ordinary root and can finish exact ordinary append receipts, but
+will not accept an insufficient suffix, missing committed identity, an unbound
+legacy refusal, or a different checkpoint. Native and dependent-child recovery
+remain separate. If interrupted, rerun with the same identifiers; do not edit
+the refusal state. On success, start the daemon and use `/resume CONVERSATION_ID`.
+If the saved conversation is shorter than a current checkpoint or has an
+unsettled suffix, recover it in the owning session before attempting `/resume`
+from another session. The destination will not replay that suffix for you.
+The operation does not recreate pane bindings, restart the failed turn or loop,
+or rerun provider or action work. Verified prefix rows cannot be edited in place,
+and deleting individual rows would resequence the history and invalidate its
+occurrence identity, so it is refused. If the original evidence cannot be
+recovered, keep the refused history for inspection and use `/new`.
+
 Named active sessions participate in the configured age and count retention
 policy. Automatic retention skips destinations with live presentation custody
 as described above; unrelated eligible sessions can still expire. Archive a

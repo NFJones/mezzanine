@@ -23510,9 +23510,26 @@ after their active binding is replaced or another daemon launches. This marker
 grants no usable history or recovery authority. Age/count retention MUST also
 preserve unsettled append owners; explicit user deletion retains its existing
 separate semantics.
-The refusal MUST veto model-history adoption until the saved source is repaired
-and the refusal is explicitly cleared. Clearing a refusal MUST NOT bypass any
-ordinary receipt, identity, replay, native or budget integrity checks.
+The refusal MUST veto model-history adoption until explicit checked revalidation.
+Ordinary refusal publication MUST associate an eligible failed subject with its
+exact preserved checkpoint before that binding can be omitted. The offline
+`mez session-catalog revalidate` operation MUST target one ordinary conversation
+in its original store and match the recorded checkpoint owner and digest. It
+MUST reject stale or ambiguous evidence and qualify the original archive, row
+origins and ordinary receipts under the conversation and checkpoint locks. The
+prospective contiguous frontier MUST meet the saved requirement before any
+suffix write. Only after verification and checked settlement may an atomic
+state transition release the veto; the saved frontier still applies to checked
+resume in another session. Bound obligations are stored separately from
+retention markers. Loss of either file alone MUST NOT release a refusal or
+drop a verified frontier. The backup remains inert. Revalidation MUST NOT republish a pane
+binding, release dependent-child refusals, restart work, or relax ordinary
+receipt, identity, replay, native or budget integrity checks.
+
+Explicit `/resume` MUST refuse adoption when the checked committed history is
+shorter than a current session checkpoint for that conversation, or when
+retained append receipts contradict or extend the committed history. The
+destination MUST NOT settle those receipts on behalf of the owning session.
 
 Within that envelope, active metadata row8 introduced the original actual
 native shell incarnation as an optional fixed16-byte UUIDv4/RFC4122 value.

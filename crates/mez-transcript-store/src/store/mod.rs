@@ -45,6 +45,8 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     pub(super) static BEFORE_PRESENTATION_TAIL_RETIREMENT: std::cell::RefCell<Option<BeforePresentationCompaction>> =
         const { std::cell::RefCell::new(None) };
+    pub(crate) static REVALIDATION_ROW_DECODES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 /// Open raw source retained from reconciliation through receipt retirement.
@@ -2070,6 +2072,16 @@ impl AgentTranscriptStore {
         &self,
         conversation_id: &str,
     ) -> Result<Option<AgentCompactionEpoch>> {
+        self.read_compaction_epoch_over_rows(conversation_id, None)
+    }
+
+    /// Checks legacy authority against an already authenticated committed cut
+    /// when the physical suffix still belongs to an interrupted receipt.
+    pub(super) fn read_compaction_epoch_over_rows(
+        &self,
+        conversation_id: &str,
+        committed: Option<&[TranscriptEntry]>,
+    ) -> Result<Option<AgentCompactionEpoch>> {
         validate_conversation_id(conversation_id)?;
         let path = self
             .session_dir_for(conversation_id)?
@@ -2118,7 +2130,15 @@ impl AgentTranscriptStore {
                 "compaction epoch sidecar has invalid identity, version, or summary",
             ));
         }
-        let next_sequence = self.next_sequence(conversation_id)?;
+        let next_sequence = match committed {
+            Some(rows) => rows
+                .last()
+                .map_or(Some(1), |row| row.sequence.checked_add(1))
+                .ok_or_else(|| {
+                    TranscriptStoreError::invalid_state("transcript sequence exhausted")
+                })?,
+            None => self.next_sequence(conversation_id)?,
+        };
         if epoch.through_sequence >= next_sequence {
             return Err(TranscriptStoreError::invalid_state(
                 "compaction epoch replay boundary exceeds the durable transcript",
@@ -2127,7 +2147,13 @@ impl AgentTranscriptStore {
         validate_compaction_ranges(&epoch.ranges, epoch.through_sequence, next_sequence)?;
         epoch.validate_summary_payload_size()?;
         if !epoch.ranges.is_empty() {
-            validate_compaction_range_sources(&epoch.ranges, &self.inspect(conversation_id)?)?;
+            match committed {
+                Some(rows) => validate_compaction_range_sources(&epoch.ranges, rows)?,
+                None => validate_compaction_range_sources(
+                    &epoch.ranges,
+                    &self.inspect(conversation_id)?,
+                )?,
+            }
         }
         Ok(Some(epoch))
     }
@@ -3853,6 +3879,17 @@ impl AgentTranscriptStore {
         self.inspect_presentation_unlocked(conversation_id)
     }
 
+    /// Checks a repaired presentation source without migrating or clearing it.
+    pub(super) fn check_revalidation_presentation_locked(
+        &self,
+        conversation_id: &str,
+    ) -> Result<()> {
+        self.check_presentation_reconstruction_locked(conversation_id)?;
+        self.check_presentation_head_tail(conversation_id)?;
+        self.inspect_presentation_unlocked(conversation_id)
+            .map(drop)
+    }
+
     fn check_presentation_reconstruction_locked(&self, conversation_id: &str) -> Result<()> {
         if self.active_delete_pending(conversation_id)? {
             return Err(TranscriptStoreError::conflict(
@@ -5062,6 +5099,7 @@ impl AgentTranscriptStore {
                     .and_then(|index| usize::try_from(index).ok())
                     .and_then(|index| entries.get(index))
             },
+            |_| {},
         )?;
         let extension = (capture_extension && matches && first.is_some_and(|first| first > count))
             .then(|| ValidatedRawExtension {
@@ -5129,15 +5167,57 @@ impl AgentTranscriptStore {
         Self::check_raw_transcript_at(&selected, &source.file)
     }
 
-    /// Checks a sparse set of original row claims against the strict archive
-    /// scan on a single qualified RAW descriptor. Scan and source-change
-    /// errors take precedence over overlaps that do not match.
+    /// Hashes the canonical checked archive prefix under its original lease.
+    pub(super) fn checked_revalidation_prefix_locked(
+        &self,
+        conversation: &str,
+        through: u64,
+        interrupted: bool,
+    ) -> Result<([u8; 32], u64)> {
+        let mut digest = Sha256::new();
+        digest.update(b"mez-startup-revalidated-prefix-v1\0");
+        let mut encoding = Ok(());
+        let mut observe = |row: &TranscriptEntry| {
+            #[cfg(test)]
+            REVALIDATION_ROW_DECODES.with(|count| count.set(count.get() + 1));
+            if row.sequence <= through && encoding.is_ok() {
+                encoding = encode_transcript_entry(row).map(|line| {
+                    digest.update(line.as_bytes());
+                    digest.update(b"\n");
+                });
+            }
+        };
+        let scan = if interrupted {
+            let reader = self.revalidation_committed_reader(conversation)?;
+            Self::visit_validated_transcript(conversation, reader, |row| observe(&row))
+        } else {
+            self.scan_claimed_transcript_rows_locked(conversation, None, |_| None, observe)
+                .map(|(count, _, _)| count)
+        };
+        // A zero-row checkpoint does not require an archive to exist.
+        let count = match scan {
+            Ok(count) => count,
+            Err(error) if through == 0 && error.kind() == TranscriptStoreErrorKind::NotFound => {
+                return Ok((digest.finalize().into(), 0));
+            }
+            Err(error) => return Err(error),
+        };
+        if count < through {
+            return Err(TranscriptStoreError::conflict(
+                "revalidated archive no longer meets its saved checkpoint frontier; repair or use /new",
+            ));
+        }
+        encoding?;
+        Ok((digest.finalize().into(), count))
+    }
+
+    /// Checks a sparse set of original row claims against the selected archive.
     pub(super) fn inspect_claimed_transcript_rows_locked<'a>(
         &self,
         conversation_id: &str,
         expected: impl FnMut(u64) -> Option<&'a TranscriptEntry>,
     ) -> Result<(u64, bool)> {
-        self.scan_claimed_transcript_rows_locked(conversation_id, None, expected)
+        self.scan_claimed_transcript_rows_locked(conversation_id, None, expected, |_| {})
             .map(|(count, matches, _)| (count, matches))
     }
 
@@ -5146,6 +5226,7 @@ impl AgentTranscriptStore {
         conversation_id: &str,
         digest: Option<&mut Sha256>,
         mut expected: impl FnMut(u64) -> Option<&'a TranscriptEntry>,
+        mut observe: impl FnMut(&TranscriptEntry),
     ) -> Result<(u64, bool, ReconciledRawTranscript)> {
         let path = self.selected_raw_path(conversation_id)?;
         let file = self
@@ -5168,6 +5249,7 @@ impl AgentTranscriptStore {
                 if let Some(expected) = expected(durable.sequence) {
                     matches &= &durable == expected;
                 }
+                observe(&durable);
             })?;
         self.check_selected_raw_transcript(conversation_id, &path, &file)?;
         if !crate::prefix_seal::raw_observation_unchanged(&before, &file.metadata()?)
@@ -5809,6 +5891,7 @@ impl AgentTranscriptStore {
             ));
         }
         let _conversation_lock = self.acquire_conversation_lock(conversation_id)?;
+        self.require_unverified_edit_locked(conversation_id, sequence)?;
         let existing_path = self.existing_transcript_path_for(conversation_id)?;
         if !existing_path.exists() {
             return Ok(CompareAndSwapTranscriptEntryResult::Deleted);
@@ -5916,6 +5999,7 @@ impl AgentTranscriptStore {
             ));
         }
         let _conversation_lock = self.acquire_conversation_lock(conversation_id)?;
+        self.require_unverified_resequence_locked(conversation_id)?;
         if self.has_replay_manifest(conversation_id)? {
             self.replay_epoch_snapshot_locked(conversation_id)?;
             return Err(TranscriptStoreError::invalid_state(
@@ -6351,7 +6435,11 @@ impl AgentTranscriptStore {
     /// unrelated root entries are ignored. Presentation-only metadata is read
     /// as a stream so compressed history is never inflated into one allocation.
     pub(super) fn catalog_migration_candidates(&self) -> Result<Vec<CatalogCandidate>> {
-        self.catalog_migration_candidates_with_initial_bindings(None, &mut BTreeMap::new())
+        self.catalog_migration_candidates_with_initial_bindings(
+            None,
+            &mut BTreeMap::new(),
+            &mut BTreeSet::new(),
+        )
     }
 
     /// Runs the same import scan, recording decoder-origin failures only for
@@ -6360,6 +6448,7 @@ impl AgentTranscriptStore {
         &self,
         eligible: Option<&BTreeSet<&str>>,
         refusals: &mut BTreeMap<String, TranscriptStoreError>,
+        deferred: &mut BTreeSet<String>,
     ) -> Result<Vec<CatalogCandidate>> {
         catalog::note_full_scan();
         let names = self.read_named_sessions_index()?;
@@ -6405,7 +6494,14 @@ impl AgentTranscriptStore {
                     CatalogPayloadLayout::Directory,
                     names.get(conversation_id),
                 );
-                accept_catalog_import_candidate(self, result, conversation_id, eligible, refusals)?
+                accept_catalog_import_candidate(
+                    self,
+                    result,
+                    conversation_id,
+                    eligible,
+                    refusals,
+                    deferred,
+                )?
             };
             if let Some(candidate) = candidate {
                 candidates.insert(conversation_id.to_string(), candidate);
@@ -6424,6 +6520,7 @@ impl AgentTranscriptStore {
             };
             if candidates.contains_key(conversation_id)
                 || refusals.contains_key(conversation_id)
+                || deferred.contains(conversation_id)
                 || validate_conversation_id(conversation_id).is_err()
             {
                 continue;
@@ -6440,9 +6537,14 @@ impl AgentTranscriptStore {
                 CatalogPayloadLayout::LegacyTsv,
                 names.get(conversation_id),
             );
-            if let Some(candidate) =
-                accept_catalog_import_candidate(self, result, conversation_id, eligible, refusals)?
-            {
+            if let Some(candidate) = accept_catalog_import_candidate(
+                self,
+                result,
+                conversation_id,
+                eligible,
+                refusals,
+                deferred,
+            )? {
                 candidates.insert(conversation_id.to_string(), candidate);
             }
         }
@@ -6456,6 +6558,7 @@ impl AgentTranscriptStore {
             };
             if candidates.contains_key(conversation_id)
                 || refusals.contains_key(conversation_id)
+                || deferred.contains(conversation_id)
                 || validate_conversation_id(conversation_id).is_err()
             {
                 continue;
@@ -6479,7 +6582,9 @@ impl AgentTranscriptStore {
         }
 
         for candidate in archived_catalog_candidates(self)? {
-            if refusals.contains_key(&candidate.summary.conversation_id) {
+            if refusals.contains_key(&candidate.summary.conversation_id)
+                || deferred.contains(&candidate.summary.conversation_id)
+            {
                 continue;
             }
             candidates
@@ -6488,7 +6593,9 @@ impl AgentTranscriptStore {
         }
 
         for named in names.values() {
-            if refusals.contains_key(&named.conversation_id) {
+            if refusals.contains_key(&named.conversation_id)
+                || deferred.contains(&named.conversation_id)
+            {
                 continue;
             }
             if let Some(candidate) = candidates.get_mut(&named.conversation_id) {
@@ -6966,6 +7073,7 @@ impl AgentTranscriptStore {
         // afterwards, so the deletion is remembered until this handle is dropped.
         self.note_session_title_mirror_deleted(conversation_id);
         catalog::delete(self, conversation_id)?;
+        self.retire_deleted_startup_refusal_locked(conversation_id)?;
         self.mark_active_delete_journal_committed(conversation_id)?;
         // Payload and catalog deletion have committed. Startup replay can
         // safely finish a retained journal, so cleanup must not fail delete.
@@ -7598,7 +7706,10 @@ impl AgentTranscriptStore {
     }
 
     /// Reads one summary sidecar when present.
-    fn read_summary_sidecar(&self, conversation_id: &str) -> Result<Option<ConversationSummary>> {
+    pub(super) fn read_summary_sidecar(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Option<ConversationSummary>> {
         let path = self
             .session_dir_for(conversation_id)?
             .join(SESSION_SUMMARY_FILE_NAME);
@@ -7608,11 +7719,21 @@ impl AgentTranscriptStore {
             Err(error) => return Err(error),
         };
         let mut data = String::new();
-        file.read_to_string(&mut data)?;
+        file.read_to_string(&mut data).map_err(|error| {
+            let invalid_data = error.kind() == std::io::ErrorKind::InvalidData;
+            let error = TranscriptStoreError::from(error);
+            if invalid_data {
+                error.mark_summary_decode()
+            } else {
+                error
+            }
+        })?;
         let Some(line) = data.lines().find(|line| !line.trim().is_empty()) else {
             return Ok(None);
         };
-        decode_conversation_summary(line).map(Some)
+        decode_conversation_summary(line)
+            .map(Some)
+            .map_err(TranscriptStoreError::mark_summary_decode)
     }
 
     /// Builds a summary for older conversations without decoding the whole file.
@@ -9574,13 +9695,22 @@ fn accept_catalog_import_candidate(
     conversation: &str,
     eligible: Option<&BTreeSet<&str>>,
     refusals: &mut BTreeMap<String, TranscriptStoreError>,
+    deferred: &mut BTreeSet<String>,
 ) -> Result<Option<CatalogCandidate>> {
     match result {
-        Err(error) if error.is_raw_row_decode() && eligible.is_some() => {
+        Err(error)
+            if (error.is_raw_row_decode() || error.is_summary_decode()) && eligible.is_some() =>
+        {
             let current_binding = eligible.is_some_and(|ids| ids.contains(conversation));
             let retained = store.startup_refusal_is_retained(conversation)?;
             if !current_binding && !retained {
                 return Err(error);
+            }
+            if error.is_summary_decode() {
+                // Do not take a conversation lease while holding the catalog
+                // lock. Startup will check the real archive and exact receipt.
+                deferred.insert(conversation.to_owned());
+                return Ok(None);
             }
             refusals.insert(
                 conversation.to_owned(),

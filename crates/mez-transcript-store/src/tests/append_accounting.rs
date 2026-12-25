@@ -182,6 +182,964 @@ fn converted(store: &AgentTranscriptStore, cid: &str) -> TranscriptAppendBatch {
     batch
 }
 
+/// A later torn append may extend a verified prefix only through its exact
+/// receipt. A competing sidecar must prevent mutation before settlement.
+#[test]
+fn revalidated_prefix_recovers_later_torn_suffix_under_startup_lease() {
+    let root = temp_root("verified-torn-suffix");
+    let store = AgentTranscriptStore::new(&root);
+    let cid = "converted";
+    converted(&store, cid);
+    let owner = "$1";
+    let mut record = agent_session_metadata(owner, cid);
+    record.transcript_entries = 128;
+    store
+        .save_agent_session_metadata(owner, std::slice::from_ref(&record))
+        .unwrap();
+    let backup = store
+        .preserve_refused_startup_metadata(owner, &[record], &[cid].into_iter().collect())
+        .unwrap();
+    let digest = backup
+        .file_stem()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .rsplit('-')
+        .next()
+        .unwrap();
+    assert_eq!(
+        store
+            .revalidate_refused_conversation(owner, cid, digest)
+            .unwrap(),
+        128
+    );
+    store
+        .install_legacy_compaction_ranges_fixture(cid, 64, "committed prefix", Vec::new())
+        .unwrap();
+    let sidecar = root.join(cid).join("compaction-epoch.json");
+    let original_epoch = fs::read(&sidecar).unwrap();
+    let suffix =
+        TranscriptAppendBatch::owned_rows(vec![entry(cid, 129, TranscriptRole::Assistant)])
+            .unwrap();
+    store.fail_transcript_append_before_sync();
+    assert!(store.commit_accounted_transcript_batch(&suffix, 2).is_err());
+    let raw = store.transcript_path(cid).unwrap();
+    let mut torn = fs::read(&raw).unwrap();
+    assert_eq!(torn.pop(), Some(b'\n'));
+    fs::write(&raw, &torn).unwrap();
+    fs::write(&sidecar, br#"{"version":1,"conversation_id":"foreign"}"#).unwrap();
+    let reopened = AgentTranscriptStore::new(&root);
+    let original_receipts = journals(&root);
+    assert!(
+        reopened
+            .revalidate_refused_conversation(owner, cid, digest)
+            .is_err()
+    );
+    assert_eq!(journals(&root), original_receipts);
+    assert_eq!(fs::read(&raw).unwrap(), torn);
+    fs::write(&sidecar, &original_epoch).unwrap();
+    // The model reader must not open the unfinished physical frame as
+    // history. It may settle it through the same authenticated writer.
+    let replay = reopened
+        .conversation_replay_snapshot(cid, &[], |_| {
+            Some((ConversationTranscriptRead::Latest(1), true))
+        })
+        .unwrap();
+    assert_eq!(replay.view.committed, suffix.entries());
+    assert!(journals(&root).is_empty());
+
+    // Simulate the phase after RAW and summary publication, before the
+    // placement transaction commits its new sealed cut.
+    let next = TranscriptAppendBatch::owned_rows(vec![entry(cid, 130, TranscriptRole::Assistant)])
+        .unwrap();
+    reopened.fail_transcript_append_before_sync();
+    assert!(
+        reopened
+            .commit_accounted_transcript_batch(&next, 3)
+            .is_err()
+    );
+    fs::File::open(&raw).unwrap().sync_all().unwrap();
+    let summary_path = root.join(cid).join("summary.json");
+    let mut summary: serde_json::Value =
+        serde_json::from_slice(&fs::read(&summary_path).unwrap()).unwrap();
+    summary["entries"] = 130.into();
+    fs::write(summary_path, serde_json::to_vec(&summary).unwrap()).unwrap();
+    assert!(
+        reopened
+            .recover_scoped_append_receipts_for_startup(
+                owner,
+                &[(cid, 130)].into_iter().collect(),
+                Default::default()
+            )
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(reopened.inspect(cid).unwrap().len(), 130);
+    assert!(journals(&root).is_empty());
+    assert_eq!(fs::read(sidecar).unwrap(), original_epoch);
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// Two individually valid fingerprints cannot assign one occurrence to two
+/// positions. Revalidation must keep the hold and leave the evidence intact.
+#[test]
+fn revalidation_rejects_ambiguous_committed_placement() {
+    let root = temp_root("ambiguous-startup-placement");
+    let store = AgentTranscriptStore::new(&root);
+    let cid = "source";
+    let owner = "$1";
+    let mut record = agent_session_metadata(owner, cid);
+    record.transcript_entries = 2;
+    store
+        .commit_accounted_transcript_batch(&batch(cid), 1)
+        .unwrap();
+    store
+        .save_agent_session_metadata(owner, std::slice::from_ref(&record))
+        .unwrap();
+    let backup = store
+        .preserve_refused_startup_metadata(owner, &[record], &[cid].into_iter().collect())
+        .unwrap();
+    let digest = backup
+        .file_stem()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .rsplit('-')
+        .next()
+        .unwrap();
+    let placement = root.join(cid).join("row-origins.sqlite3");
+    let db = rusqlite::Connection::open(&placement).unwrap();
+    db.execute_batch("BEGIN;
+        UPDATE origins SET origin=(SELECT origin FROM origins WHERE sequence='1') WHERE sequence='2';
+        UPDATE row_digests SET origin=(SELECT origin FROM origins WHERE sequence='1') WHERE sequence='2';
+        COMMIT;").unwrap();
+    drop(db);
+    let raw = store.transcript_path(cid).unwrap();
+    let before = [fs::read(&raw).unwrap(), fs::read(&placement).unwrap()];
+    let error = store
+        .revalidate_refused_conversation(owner, cid, digest)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("multiple original placements"),
+        "{error}"
+    );
+    assert!(store.startup_refusal_is_retained(cid).unwrap());
+    assert_eq!(
+        [fs::read(&raw).unwrap(), fs::read(&placement).unwrap()],
+        before
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// Native stages fence only their own conversation, even if an ordinary
+/// receipt would otherwise produce the entire required suffix.
+#[test]
+fn revalidation_retains_same_conversation_native_stage() {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let root = temp_root("revalidation-native-stage");
+    let store = AgentTranscriptStore::new(&root);
+    let cid = "source";
+    let owner = "$1";
+    let mut record = agent_session_metadata(owner, cid);
+    record.transcript_entries = 1;
+    store
+        .accept_append_receipt(&[entry(cid, 1, TranscriptRole::User)], 1)
+        .unwrap();
+    store
+        .save_agent_session_metadata(owner, std::slice::from_ref(&record))
+        .unwrap();
+    let backup = store
+        .preserve_refused_startup_metadata(owner, &[record], &[cid].into_iter().collect())
+        .unwrap();
+    let digest = backup
+        .file_stem()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .rsplit('-')
+        .next()
+        .unwrap();
+    let stage = |subject: &str| {
+        let path = root
+            .join(".append-receipts")
+            .join(format!("{subject}-native-{}.json.tmp", "0".repeat(64)));
+        fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap()
+            .write_all(b"{\"partial\":")
+            .unwrap();
+        path
+    };
+    let local = stage(cid);
+    let unrelated = stage("other");
+    let raw = store.transcript_path(cid).unwrap();
+    let before = journals(&root);
+    assert!(
+        store
+            .revalidate_refused_conversation(owner, cid, digest)
+            .unwrap_err()
+            .message()
+            .contains("pending native custody staging")
+    );
+    assert!(!raw.exists());
+    assert_eq!(journals(&root), before);
+    assert!(store.startup_refusal_is_retained(cid).unwrap());
+    fs::remove_file(local).unwrap();
+    assert_eq!(
+        store
+            .revalidate_refused_conversation(owner, cid, digest)
+            .unwrap(),
+        1
+    );
+    assert_eq!(fs::read(unrelated).unwrap(), b"{\"partial\":");
+    assert!(!store.startup_refusal_is_retained(cid).unwrap());
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// Creates a peer source and control sharing its original occurrence, producer,
+/// and event sequence. The physical rows can be accepted separately.
+fn peer_receipt_rows(cid: &str) -> [TranscriptEntry; 2] {
+    use mez_agent::transcript::{
+        TranscriptContextEvent, TranscriptContextRecord, TranscriptPeerStateRecord,
+    };
+    use mez_agent::{AgentContext, ReplayConversationId, ReplayEpochContext};
+
+    let mut owner = ReplayEpochContext::new(
+        ReplayConversationId::new(cid).unwrap(),
+        AgentContext::empty(),
+    )
+    .unwrap();
+    owner
+        .admit_instruction_task(
+            vec![ContextBlock::user_event("prompt", "task")],
+            &[],
+            &[],
+            0,
+        )
+        .unwrap();
+    let peer = owner
+        .append_pending_peer("peer", "original reference")
+        .unwrap();
+    owner.release_peer(peer).unwrap();
+    let event = owner.context().chronology().last().unwrap();
+    let block = event.block();
+    let semantic = TranscriptContextEvent::prompt_boundary_with_event_sequence(
+        block.source,
+        event.sequence().get(),
+        &block.label,
+        &block.content,
+    )
+    .unwrap();
+    let mut source = entry(cid, 1, TranscriptRole::System);
+    source.content = TranscriptContextRecord::new(semantic, event.record(), None)
+        .unwrap()
+        .to_transcript_content()
+        .unwrap();
+    let mut control = source.clone();
+    control.sequence = 2;
+    control.content = TranscriptPeerStateRecord::new(owner.peer_states().unwrap().pop().unwrap())
+        .unwrap()
+        .to_transcript_content()
+        .unwrap();
+    [source, control]
+}
+
+/// Neither startup nor operator recovery may read the unfinished physical
+/// suffix as peer authority. The committed source and the exact receipt for
+/// its control suffice, even when the last frame has been torn.
+#[test]
+fn interrupted_sealed_peer_control_recovers_from_committed_source() {
+    let cid = "converted";
+    let owner = "$1";
+    for operator in [false, true] {
+        let root = temp_root("interrupted-sealed-peer");
+        let store = AgentTranscriptStore::new(&root);
+        converted(&store, cid);
+        let [mut source, mut control] = peer_receipt_rows(cid);
+        source.sequence = 129;
+        control.sequence = 130;
+        let source = TranscriptAppendBatch::owned_rows(vec![source]).unwrap();
+        store.commit_accounted_transcript_batch(&source, 2).unwrap();
+        let suffix = TranscriptAppendBatch::owned_rows(vec![control.clone()]).unwrap();
+        store.fail_transcript_append_before_sync();
+        assert!(store.commit_accounted_transcript_batch(&suffix, 3).is_err());
+        assert_eq!(journals(&root).len(), 1);
+        let raw = store.transcript_path(cid).unwrap();
+        let mut torn = fs::read(&raw).unwrap();
+        assert_eq!(torn.pop(), Some(b'\n'));
+        fs::write(&raw, torn).unwrap();
+        let store = AgentTranscriptStore::new(&root);
+        if operator {
+            let mut record = agent_session_metadata(owner, cid);
+            record.transcript_entries = 130;
+            store
+                .save_agent_session_metadata(owner, std::slice::from_ref(&record))
+                .unwrap();
+            let backup = store
+                .preserve_refused_startup_metadata(owner, &[record], &[cid].into_iter().collect())
+                .unwrap();
+            let digest = backup
+                .file_stem()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .rsplit('-')
+                .next()
+                .unwrap();
+            for _ in 0..2 {
+                assert_eq!(
+                    store
+                        .revalidate_refused_conversation(owner, cid, digest)
+                        .unwrap(),
+                    130
+                );
+            }
+        } else {
+            for _ in 0..2 {
+                let failures = store
+                    .recover_scoped_append_receipts_for_startup(
+                        owner,
+                        &[(cid, 130)].into_iter().collect(),
+                        Default::default(),
+                    )
+                    .unwrap();
+                assert!(failures.is_empty(), "{failures:?}");
+            }
+        }
+        assert!(journals(&root).is_empty());
+        let rows = store.inspect(cid).unwrap();
+        assert_eq!(rows.len(), 130);
+        assert_eq!(rows.last(), Some(&control));
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+/// Scoped startup must qualify a control against an earlier pending receipt
+/// even when no archive exists yet, then settle the exact chain only once.
+#[test]
+fn startup_recovers_split_peer_receipts_in_order() {
+    let root = temp_root("startup-split-peer");
+    let store = AgentTranscriptStore::new(&root);
+    let cid = "source";
+    let rows = peer_receipt_rows(cid);
+    store.accept_append_receipt(&rows[..1], 1).unwrap();
+    store.accept_append_receipt(&rows[1..], 2).unwrap();
+    assert!(!store.transcript_path(cid).unwrap().exists());
+    for _ in 0..2 {
+        let errors = store
+            .recover_scoped_append_receipts_for_startup(
+                "$1",
+                &[(cid, 2)].into_iter().collect(),
+                Default::default(),
+            )
+            .unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(store.inspect(cid).unwrap(), rows);
+        assert!(journals(&root).is_empty());
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// Two intact receipts spanning the saved frontier do not authorize replay
+/// when the second receipt's peer control belongs to a different original.
+#[test]
+fn revalidation_preserves_receipts_with_mismatched_peer_source() {
+    let root = temp_root("revalidation-mismatched-peer");
+    let store = AgentTranscriptStore::new(&root);
+    let cid = "source";
+    let owner = "$1";
+    let rows = peer_receipt_rows(cid);
+    store.accept_append_receipt(&rows[..1], 1).unwrap();
+    let source_path = journals(&root).pop().unwrap().0;
+    store.accept_append_receipt(&rows[1..], 2).unwrap();
+    let other_root = temp_root("revalidation-other-peer");
+    let other = AgentTranscriptStore::new(&other_root);
+    other
+        .accept_append_receipt(&peer_receipt_rows(cid)[..1], 1)
+        .unwrap();
+    fs::write(source_path, journals(&other_root).pop().unwrap().1).unwrap();
+    let mut record = agent_session_metadata(owner, cid);
+    record.transcript_entries = 2;
+    store
+        .save_agent_session_metadata(owner, std::slice::from_ref(&record))
+        .unwrap();
+    let backup = store
+        .preserve_refused_startup_metadata(owner, &[record], &[cid].into_iter().collect())
+        .unwrap();
+    let digest = backup
+        .file_stem()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .rsplit('-')
+        .next()
+        .unwrap();
+    let before = journals(&root);
+    let error = store
+        .revalidate_refused_conversation(owner, cid, digest)
+        .unwrap_err();
+    assert!(
+        error.message().contains("no original source custody"),
+        "{error}"
+    );
+    assert!(!store.transcript_path(cid).unwrap().exists());
+    assert_eq!(journals(&root), before);
+    assert!(store.startup_refusal_is_retained(cid).unwrap());
+    fs::remove_dir_all(other_root).unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// An unimported legacy binding constrains replay until a scoped checkpoint
+/// supersedes it, including an explicitly empty checkpoint.
+#[test]
+fn startup_receipts_respect_unimported_legacy_frontier() {
+    let root = temp_root("startup-legacy-frontier");
+    let store = AgentTranscriptStore::new(&root);
+    let cid = "source";
+    let owner = "$1";
+    let mut record = agent_session_metadata(owner, cid);
+    record.transcript_entries = 2;
+    let pending =
+        TranscriptAppendBatch::owned_rows(vec![entry(cid, 1, TranscriptRole::User)]).unwrap();
+    store.accept_transcript_append_receipt(&pending, 1).unwrap();
+    fs::write(
+        store.agent_session_metadata_file(),
+        format!("{}\n", encode_agent_session_metadata(&record).unwrap()),
+    )
+    .unwrap();
+    let raw = store.transcript_path(cid).unwrap();
+    let before = journals(&root);
+    assert_eq!(before.len(), 1);
+    let recover = || {
+        store
+            .recover_scoped_append_receipts_for_startup(
+                owner,
+                &Default::default(),
+                Default::default(),
+            )
+            .unwrap()
+    };
+    assert!(recover().contains_key(cid));
+    assert!(!raw.exists());
+    assert_eq!(journals(&root), before);
+
+    store.save_agent_session_metadata(owner, &[]).unwrap();
+    assert!(recover().is_empty());
+    assert_eq!(store.inspect(cid).unwrap().len(), 1);
+    assert!(journals(&root).is_empty());
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// A later row-only receipt is independent proof until the verified prefix
+/// covering it has been published. Retain it on either publication failure;
+/// a cold retry retires it exactly once without inventing row origins.
+#[test]
+fn verified_startup_binds_later_legacy_receipt_before_retirement() {
+    for phase in [8, 9] {
+        let root = temp_root("verified-later-legacy");
+        let store = AgentTranscriptStore::new(&root);
+        let cid = "source";
+        let owner = "$1";
+        let rows = [
+            entry(cid, 1, TranscriptRole::User),
+            entry(cid, 2, TranscriptRole::Assistant),
+        ];
+        let mut record = agent_session_metadata(owner, cid);
+        record.transcript_entries = 1;
+        store.accept_append_receipt(&rows[..1], 1).unwrap();
+        store
+            .save_agent_session_metadata(owner, std::slice::from_ref(&record))
+            .unwrap();
+        let backup = store
+            .preserve_refused_startup_metadata(
+                owner,
+                std::slice::from_ref(&record),
+                &[cid].into_iter().collect(),
+            )
+            .unwrap();
+        let digest = backup
+            .file_stem()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .rsplit('-')
+            .next()
+            .unwrap();
+        assert_eq!(
+            store
+                .revalidate_refused_conversation(owner, cid, digest)
+                .unwrap(),
+            1
+        );
+        record.transcript_entries = 2;
+        store.save_agent_session_metadata(owner, &[record]).unwrap();
+        store.accept_append_receipt(&rows[1..], 2).unwrap();
+        let pending = journals(&root);
+        store.fail_active_metadata_phase_for_tests(phase);
+        let recover = |store: &AgentTranscriptStore| {
+            store
+                .recover_scoped_append_receipts_for_startup(
+                    owner,
+                    &[(cid, 2)].into_iter().collect(),
+                    Default::default(),
+                )
+                .unwrap()
+        };
+        assert!(recover(&store).contains_key(cid));
+        assert_eq!(journals(&root), pending);
+        drop(store);
+        for _ in 0..2 {
+            let reopened = AgentTranscriptStore::new(&root);
+            assert!(recover(&reopened).is_empty());
+            assert!(journals(&root).is_empty());
+            assert_eq!(reopened.inspect(cid).unwrap(), rows);
+            assert_eq!(reopened.revalidated_startup_frontier(cid).unwrap(), Some(1));
+        }
+        // The saved minimum is still one, but the durable proof covers row 2.
+        let reopened = AgentTranscriptStore::new(&root);
+        assert!(reopened.lock_resume_replay_snapshot(cid, true).is_ok());
+        // Normalization legitimately writes the same implicit occurrence IDs
+        // into SQLite. This must not invalidate the already published proof.
+        {
+            let _lease = reopened.acquire_conversation_lock(cid).unwrap();
+            reopened
+                .capture_legacy_prefix_images_locked(cid, &rows)
+                .unwrap();
+        }
+        let reopened = AgentTranscriptStore::new(&root);
+        assert!(reopened.lock_direct_resume_replay_snapshot(cid).is_ok());
+        let raw = reopened.transcript_path(cid).unwrap();
+        let mut changed = rows[1].clone();
+        changed
+            .content
+            .push_str(" changed after receipt retirement");
+        fs::write(
+            raw,
+            format!(
+                "{}\n{}\n",
+                crate::encoding::encode_transcript_entry(&rows[0]).unwrap(),
+                crate::encoding::encode_transcript_entry(&changed).unwrap()
+            ),
+        )
+        .unwrap();
+        assert!(reopened.lock_resume_replay_snapshot(cid, true).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+/// A matching RAW row does not authorize a retained receipt to replace the
+/// implicit occurrence that the operator already verified.
+#[test]
+fn revalidation_rejects_receipt_replacing_verified_implicit_origin() {
+    let root = temp_root("verified-implicit-origin");
+    let store = AgentTranscriptStore::new(&root);
+    let cid = "source";
+    let owner = "$1";
+    let row = entry(cid, 1, TranscriptRole::Assistant);
+    let mut record = agent_session_metadata(owner, cid);
+    record.transcript_entries = 1;
+    store
+        .accept_append_receipt(std::slice::from_ref(&row), 1)
+        .unwrap();
+    store
+        .save_agent_session_metadata(owner, std::slice::from_ref(&record))
+        .unwrap();
+    let backup = store
+        .preserve_refused_startup_metadata(owner, &[record], &[cid].into_iter().collect())
+        .unwrap();
+    let digest = backup
+        .file_stem()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .rsplit('-')
+        .next()
+        .unwrap();
+    assert_eq!(
+        store
+            .revalidate_refused_conversation(owner, cid, digest)
+            .unwrap(),
+        1
+    );
+    let raw = store.transcript_path(cid).unwrap();
+    let original = fs::read(&raw).unwrap();
+    let proposal = TranscriptAppendBatch::owned_rows(vec![row]).unwrap();
+    let earlier_root = temp_root("earlier-implicit-origin-receipt");
+    let earlier = AgentTranscriptStore::new(&earlier_root);
+    earlier
+        .accept_transcript_append_receipt(&proposal, 2)
+        .unwrap();
+    let (path, _) = journals(&earlier_root).pop().unwrap();
+    fs::copy(
+        &path,
+        root.join(".append-receipts")
+            .join(path.file_name().unwrap()),
+    )
+    .unwrap();
+    fs::remove_dir_all(earlier_root).unwrap();
+    let pending = journals(&root);
+    let obligation = root.join(".startup-refusal-obligations-v1").join(cid);
+    let proof = fs::read(&obligation).unwrap();
+    let placement = root.join(cid).join("row-origins.sqlite3");
+    let original_placement = fs::read(&placement).unwrap();
+    let error = store
+        .conversation_replay_snapshot(cid, &[], |_| {
+            Some((ConversationTranscriptRead::Latest(1), true))
+        })
+        .err()
+        .expect("model replay must refuse the conflicting receipt");
+    assert!(
+        error
+            .message()
+            .contains("receipt changes a verified startup occurrence placement"),
+        "{error}"
+    );
+    assert_eq!(fs::read(&raw).unwrap(), original);
+    assert_eq!(fs::read(&placement).unwrap(), original_placement);
+    assert_eq!(journals(&root), pending);
+    let error = store
+        .revalidate_refused_conversation(owner, cid, digest)
+        .unwrap_err();
+    assert!(
+        error
+            .message()
+            .contains("receipt changes a verified startup occurrence placement"),
+        "{error}"
+    );
+    assert_eq!(fs::read(raw).unwrap(), original);
+    assert_eq!(fs::read(obligation).unwrap(), proof);
+    assert_eq!(journals(&root), pending);
+    assert_eq!(fs::read(placement).unwrap(), original_placement);
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// Two row-only receipt frames cannot give one authored occurrence two original
+/// positions. A release must leave the exact receipt and refusal intact.
+#[test]
+fn revalidation_rejects_repeated_authored_origin_in_row_only_receipt() {
+    let root = temp_root("revalidation-repeated-authored-origin");
+    let store = AgentTranscriptStore::new(&root);
+    let cid = "source";
+    let owner = "$1";
+    let [first, _] = peer_receipt_rows(cid);
+    let mut second = first.clone();
+    second.sequence = 2;
+    store.accept_append_receipt(&[first, second], 1).unwrap();
+    let mut record = agent_session_metadata(owner, cid);
+    record.transcript_entries = 2;
+    store
+        .save_agent_session_metadata(owner, std::slice::from_ref(&record))
+        .unwrap();
+    let receipts = journals(&root);
+    let failures = store
+        .recover_scoped_append_receipts_for_startup(
+            owner,
+            &[(cid, 2)].into_iter().collect(),
+            Default::default(),
+        )
+        .unwrap();
+    assert!(
+        failures[cid]
+            .message()
+            .contains("multiple original placements")
+    );
+    assert!(!store.transcript_path(cid).unwrap().exists());
+    assert_eq!(journals(&root), receipts);
+    let backup = store
+        .preserve_refused_startup_metadata(owner, &[record], &[cid].into_iter().collect())
+        .unwrap();
+    let digest = backup
+        .file_stem()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .rsplit('-')
+        .next()
+        .unwrap();
+    let receipts = journals(&root);
+    let error = store
+        .revalidate_refused_conversation(owner, cid, digest)
+        .unwrap_err();
+    assert!(
+        error.message().contains("multiple original placements"),
+        "{error}"
+    );
+    assert!(!store.transcript_path(cid).unwrap().exists());
+    assert_eq!(journals(&root), receipts);
+    assert!(store.startup_refusal_is_retained(cid).unwrap());
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// A later accounted receipt cannot move an authored occurrence from an
+/// already verified row that has not yet been materialized in SQLite.
+#[test]
+fn model_recovery_refuses_repeated_verified_authored_origin() {
+    let root = temp_root("model-recovery-repeated-origin");
+    let store = AgentTranscriptStore::new(&root);
+    let cid = "source";
+    let owner = "$1";
+    let [first, _] = peer_receipt_rows(cid);
+    let mut record = agent_session_metadata(owner, cid);
+    record.transcript_entries = 1;
+    store
+        .accept_append_receipt(std::slice::from_ref(&first), 1)
+        .unwrap();
+    store
+        .save_agent_session_metadata(owner, std::slice::from_ref(&record))
+        .unwrap();
+    let backup = store
+        .preserve_refused_startup_metadata(owner, &[record], &[cid].into_iter().collect())
+        .unwrap();
+    let digest = backup
+        .file_stem()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .rsplit('-')
+        .next()
+        .unwrap();
+    assert_eq!(
+        store
+            .revalidate_refused_conversation(owner, cid, digest)
+            .unwrap(),
+        1
+    );
+    let mut duplicate = first;
+    duplicate.sequence = 2;
+    let proposal = TranscriptAppendBatch::owned_rows(vec![duplicate]).unwrap();
+    store
+        .accept_transcript_append_receipt(&proposal, 2)
+        .unwrap();
+    let raw = store.transcript_path(cid).unwrap();
+    let placement = root.join(cid).join("row-origins.sqlite3");
+    let before = [fs::read(&raw).unwrap(), fs::read(&placement).unwrap()];
+    let pending = journals(&root);
+    let error = store
+        .conversation_replay_snapshot(cid, &[], |_| {
+            Some((ConversationTranscriptRead::Latest(2), true))
+        })
+        .err()
+        .expect("replay must refuse the duplicate placement");
+    assert!(
+        error.message().contains("multiple original placements"),
+        "{error}"
+    );
+    assert_eq!(
+        [fs::read(raw).unwrap(), fs::read(placement).unwrap()],
+        before
+    );
+    assert_eq!(journals(&root), pending);
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// Exact overlap does not make an already-written duplicate occurrence safe.
+/// Explicit resume rejects the same archive with or without its retained receipt.
+#[test]
+fn direct_resume_refuses_duplicate_committed_authored_origin() {
+    let root = temp_root("direct-resume-duplicate-origin");
+    let store = AgentTranscriptStore::new(&root);
+    let cid = "source";
+    let owner = "$1";
+    let [first, _] = peer_receipt_rows(cid);
+    let mut record = agent_session_metadata(owner, cid);
+    record.transcript_entries = 1;
+    store
+        .accept_append_receipt(std::slice::from_ref(&first), 1)
+        .unwrap();
+    store
+        .save_agent_session_metadata(owner, std::slice::from_ref(&record))
+        .unwrap();
+    let backup = store
+        .preserve_refused_startup_metadata(owner, &[record], &[cid].into_iter().collect())
+        .unwrap();
+    let digest = backup
+        .file_stem()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .rsplit('-')
+        .next()
+        .unwrap();
+    assert_eq!(
+        store
+            .revalidate_refused_conversation(owner, cid, digest)
+            .unwrap(),
+        1
+    );
+    let mut duplicate = first;
+    duplicate.sequence = 2;
+    store
+        .accept_append_receipt(std::slice::from_ref(&duplicate), 2)
+        .unwrap();
+    store.append(&duplicate).unwrap();
+    let raw = store.transcript_path(cid).unwrap();
+    let placement = root.join(cid).join("row-origins.sqlite3");
+    let evidence = [fs::read(&raw).unwrap(), fs::read(&placement).unwrap()];
+    for with_receipt in [true, false] {
+        if !with_receipt {
+            store
+                .settle_append_receipt(std::slice::from_ref(&duplicate), 2)
+                .unwrap();
+        }
+        let pending = journals(&root);
+        let cold = AgentTranscriptStore::new(&root);
+        let error = cold
+            .lock_direct_resume_replay_snapshot(cid)
+            .err()
+            .expect("duplicate must not be adopted");
+        assert!(
+            error.message().contains("multiple original placements"),
+            "{error}"
+        );
+        assert_eq!(
+            [fs::read(&raw).unwrap(), fs::read(&placement).unwrap()],
+            evidence
+        );
+        assert_eq!(journals(&root), pending);
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// A later checkpoint can own a new refusal after an earlier verified repair.
+/// The earlier prefix remains protected, even from deleting a newer row,
+/// which would replace the original occurrence namespace during resequencing.
+#[test]
+fn revalidated_history_accepts_a_later_refusal_without_lowering_its_proof() {
+    let root = temp_root("verified-repeat-refusal");
+    let store = AgentTranscriptStore::new(&root);
+    let cid = "source";
+    let mut record = agent_session_metadata("$1", cid);
+    record.transcript_entries = 2;
+    let initial = batch(cid);
+    store
+        .commit_accounted_transcript_batch(&initial, 1)
+        .unwrap();
+    let preserve = |record: &AgentSessionMetadata| {
+        let owner = &record.mezzanine_session_id;
+        store
+            .save_agent_session_metadata(owner, std::slice::from_ref(record))
+            .unwrap();
+        let backup = store
+            .preserve_refused_startup_metadata(
+                owner,
+                std::slice::from_ref(record),
+                &[cid].into_iter().collect(),
+            )
+            .unwrap();
+        store.save_agent_session_metadata(owner, &[]).unwrap();
+        backup
+            .file_stem()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .rsplit('-')
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    let first = preserve(&record);
+    assert_eq!(
+        store
+            .revalidate_refused_conversation("$1", cid, &first)
+            .unwrap(),
+        2
+    );
+    let next =
+        TranscriptAppendBatch::owned_rows(vec![entry(cid, 3, TranscriptRole::Assistant)]).unwrap();
+    store.accept_transcript_append_receipt(&next, 2).unwrap();
+    record.mezzanine_session_id = "$2".into();
+    record.transcript_entries = 4;
+    fs::write(
+        store.agent_session_metadata_file(),
+        format!("{}\n", encode_agent_session_metadata(&record).unwrap()),
+    )
+    .unwrap();
+    store.save_agent_session_metadata("$3", &[]).unwrap();
+    let raw = store.transcript_path(cid).unwrap();
+    let before = fs::read(&raw).unwrap();
+    let pending = journals(&root);
+    assert!(
+        store
+            .recover_scoped_append_receipts_for_startup(
+                "$3",
+                &Default::default(),
+                Default::default()
+            )
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(fs::read(&raw).unwrap(), before);
+    assert_eq!(journals(&root), pending);
+    assert_eq!(
+        store.load_agent_session_metadata("$2").unwrap(),
+        vec![record.clone()]
+    );
+    assert!(
+        store
+            .recover_scoped_append_receipts_for_startup(
+                "$2",
+                &Default::default(),
+                Default::default()
+            )
+            .unwrap()
+            .contains_key(cid)
+    );
+    assert_eq!(fs::read(&raw).unwrap(), before);
+    assert_eq!(journals(&root), pending);
+    let second = preserve(&record);
+    assert!(
+        store
+            .revalidate_refused_conversation("$1", cid, &first)
+            .is_err()
+    );
+    assert!(
+        store
+            .revalidate_refused_conversation("$2", cid, &second)
+            .is_err()
+    );
+    let fourth =
+        TranscriptAppendBatch::owned_rows(vec![entry(cid, 4, TranscriptRole::Assistant)]).unwrap();
+    store.accept_transcript_append_receipt(&fourth, 3).unwrap();
+    assert_eq!(
+        store
+            .revalidate_refused_conversation("$2", cid, &second)
+            .unwrap(),
+        4
+    );
+    let last =
+        TranscriptAppendBatch::owned_rows(vec![entry(cid, 5, TranscriptRole::Assistant)]).unwrap();
+    store.commit_accounted_transcript_batch(&last, 4).unwrap();
+    assert!(store.delete_entry(cid, 5).is_err());
+    let later =
+        TranscriptAppendBatch::owned_rows(vec![entry(cid, 6, TranscriptRole::Assistant)]).unwrap();
+    store.accept_transcript_append_receipt(&later, 5).unwrap();
+    assert!(
+        store
+            .recover_scoped_append_receipts_for_startup(
+                "$3",
+                &Default::default(),
+                Default::default()
+            )
+            .unwrap()
+            .is_empty()
+    );
+    assert!(journals(&root).is_empty());
+    assert_eq!(
+        store
+            .lock_resume_replay_snapshot(cid, true)
+            .unwrap()
+            .position
+            .logical_high_water,
+        6
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// Only untouched sealed frames may defer detection past retirement. The
 /// previously active frame stays protected even though a newer row landed.
 #[test]
@@ -393,22 +1351,62 @@ fn converted_mixed_system_sources_require_checked_scan_not_point_lookup() {
 
 #[test]
 fn legacy_partial_receipt_repairs_torn_summary_in_one_retry() {
-    let root = temp_root("legacy-partial-summary");
-    let store = AgentTranscriptStore::new(&root);
-    let original = batch("partial");
-    store.fail_transcript_append_after_first();
-    assert!(
-        store
-            .commit_accounted_transcript_batch(&original, 1)
-            .is_err()
-    );
-    fs::write(root.join("partial/summary.json"), b"{\"version\":").unwrap();
-    let cold = AgentTranscriptStore::new(&root);
-    cold.recover_append_receipts().unwrap();
-    assert_eq!(cold.inspect("partial").unwrap(), original.entries());
-    assert_eq!(cold.summary("partial").unwrap().unwrap().entries, 2);
-    assert!(journals(&root).is_empty());
-    fs::remove_dir_all(root).unwrap();
+    for mode in ["global", "scoped", "operator"] {
+        let root = temp_root("legacy-partial-summary");
+        let store = AgentTranscriptStore::new(&root);
+        let original = batch("partial");
+        store.fail_transcript_append_after_first();
+        assert!(
+            store
+                .commit_accounted_transcript_batch(&original, 1)
+                .is_err()
+        );
+        fs::write(root.join("partial/summary.json"), b"{\"version\":").unwrap();
+        let cold = AgentTranscriptStore::new(&root);
+        match mode {
+            "global" => cold.recover_append_receipts().unwrap(),
+            "scoped" => {
+                let failures = cold
+                    .recover_scoped_append_receipts_for_startup(
+                        "$1",
+                        &[("partial", 2)].into_iter().collect(),
+                        Default::default(),
+                    )
+                    .unwrap();
+                assert!(failures.is_empty(), "{failures:?}");
+            }
+            _ => {
+                let mut record = agent_session_metadata("$1", "partial");
+                record.transcript_entries = 2;
+                let records = [record];
+                cold.save_agent_session_metadata("$1", &records).unwrap();
+                let backup = cold
+                    .preserve_refused_startup_metadata(
+                        "$1",
+                        &records,
+                        &["partial"].into_iter().collect(),
+                    )
+                    .unwrap();
+                let digest = backup
+                    .file_stem()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .rsplit('-')
+                    .next()
+                    .unwrap();
+                assert_eq!(
+                    cold.revalidate_refused_conversation("$1", "partial", digest)
+                        .unwrap(),
+                    2
+                );
+            }
+        }
+        assert_eq!(cold.inspect("partial").unwrap(), original.entries());
+        assert_eq!(cold.summary("partial").unwrap().unwrap().entries, 2);
+        assert!(journals(&root).is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
 }
 
 /// Historical framing is physical evidence, not a request to normalize it.
@@ -709,6 +1707,24 @@ fn ordinary_accounted_cold_replay_recovers_partial_publication_under_one_lease()
             })
             .unwrap();
         let prefix = fs::read(store.transcript_path(original.conversation_id()).unwrap()).unwrap();
+        if whole_raw {
+            let before = journals(&root);
+            let error = store
+                .lock_direct_resume_replay_snapshot(original.conversation_id())
+                .err()
+                .unwrap();
+            assert!(
+                error
+                    .message()
+                    .contains("occurrence publication is incomplete"),
+                "{error}"
+            );
+            assert_eq!(journals(&root), before);
+            assert_eq!(
+                fs::read(store.transcript_path(original.conversation_id()).unwrap()).unwrap(),
+                prefix
+            );
+        }
         let (tx, rx) = mpsc::channel();
         let worker = thread::spawn({
             let cold = AgentTranscriptStore::new(&root);

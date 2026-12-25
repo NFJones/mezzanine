@@ -820,13 +820,12 @@ async fn initialize_session_dependencies(
         let eligible = records
             .iter()
             .filter(|record| {
-                record.transcript_entries > 0
-                    && session.windows().iter().any(|window| {
-                        window
-                            .panes()
-                            .iter()
-                            .any(|pane| pane.id.as_str() == record.pane_id)
-                    })
+                session.windows().iter().any(|window| {
+                    window
+                        .panes()
+                        .iter()
+                        .any(|pane| pane.id.as_str() == record.pane_id)
+                })
             })
             .map(|record| record.conversation_id.as_str())
             .collect();
@@ -1686,15 +1685,178 @@ mod tests {
 
     #[test]
     fn initial_startup_retains_receipt_that_cannot_complete_required_history() {
-        assert_initial_startup_receipt_coverage(3);
+        assert_initial_startup_receipt_coverage(3, false);
     }
 
     #[test]
     fn initial_startup_recovers_receipt_that_completes_required_history() {
-        assert_initial_startup_receipt_coverage(2);
+        assert_initial_startup_receipt_coverage(2, false);
     }
 
-    fn assert_initial_startup_receipt_coverage(required: u64) {
+    /// A receipt that survived acknowledgement cannot recreate a committed
+    /// row whose RAW bytes were subsequently lost. The sibling still starts.
+    #[test]
+    fn initial_startup_refuses_receipt_for_missing_committed_row() {
+        assert_initial_startup_receipt_coverage(2, true);
+    }
+
+    fn assert_initial_startup_receipt_coverage(required: u64, committed_loss: bool) {
+        assert_initial_startup_receipt_evidence(required, committed_loss, false, false);
+    }
+
+    /// Even when placement and summary are lost too, the orphan fingerprint
+    /// precludes rebuilding the committed row at startup or by operator retry.
+    #[test]
+    fn initial_startup_refuses_receipt_for_missing_row_with_orphan_fingerprint() {
+        assert_initial_startup_receipt_evidence(2, true, true, false);
+    }
+
+    /// The receipt matches its own row but must not settle when an earlier
+    /// committed row has diverged from its original fingerprint.
+    #[test]
+    fn initial_startup_refuses_duplicate_receipt_over_divergent_history() {
+        assert_initial_startup_receipt_evidence(2, true, false, true);
+    }
+
+    /// A settled receipt does not waive the durable row fingerprint. Refuse
+    /// startup and direct resume without disturbing the healthy sibling, then
+    /// allow resume only after the original bytes are restored and revalidated.
+    #[test]
+    fn initial_startup_refuses_divergent_history_without_receipts() {
+        assert_initial_startup_refuses_divergent_history_without_receipts(2);
+    }
+
+    /// A zero-count checkpoint permits absent RAW, not contradictory evidence
+    /// in rows that became durable after the checkpoint was taken.
+    #[test]
+    fn initial_startup_checks_existing_archive_at_zero_checkpoint_frontier() {
+        assert_initial_startup_refuses_divergent_history_without_receipts(0);
+    }
+
+    fn assert_initial_startup_refuses_divergent_history_without_receipts(required: u64) {
+        let mut fixture = RestoredAgentBindingFixture::new("initial-no-receipt-divergence");
+        let store = AgentTranscriptStore::new(fixture.transcript_root.clone());
+        let owner = fixture.service.session().id.as_str().to_owned();
+        let mut records = store.load_agent_session_metadata(&owner).unwrap();
+        let cid = records[0].conversation_id.clone();
+        records[0].transcript_entries = required;
+        let mut sibling = records[0].clone();
+        sibling.pane_id.clone_from(&fixture.unbound_pane_id);
+        sibling.conversation_id = "no-receipt-healthy".into();
+        sibling.prompt_cache_lineage_id = "no-receipt-healthy-lineage".into();
+        sibling.transcript_entries = 1;
+        let healthy = sibling.conversation_id.clone();
+        records.push(sibling);
+        store.save_agent_session_metadata(&owner, &records).unwrap();
+        let row = |sequence| mez_agent::TranscriptEntry {
+            conversation_id: cid.clone(),
+            sequence,
+            created_at_unix_seconds: sequence,
+            role: mez_agent::TranscriptRole::Assistant,
+            turn_id: "original-turn".into(),
+            agent_id: format!("agent-{}", fixture.bound_pane_id),
+            pane_id: fixture.bound_pane_id.clone(),
+            content: format!("original response {sequence}"),
+        };
+        let batch =
+            mez_transcript_store::TranscriptAppendBatch::owned_rows(vec![row(1), row(2)]).unwrap();
+        store.commit_accounted_transcript_batch(&batch, 1).unwrap();
+        let mut healthy_row = row(1);
+        healthy_row.conversation_id.clone_from(&healthy);
+        healthy_row.pane_id.clone_from(&fixture.unbound_pane_id);
+        healthy_row.agent_id = format!("agent-{}", fixture.unbound_pane_id);
+        store.append(&healthy_row).unwrap();
+        assert!(!store.has_unsettled_append_receipts(&cid).unwrap());
+        let archive = store.transcript_path(&cid).unwrap();
+        let original = fs::read_to_string(&archive).unwrap();
+        let changed = original.replacen("original response 1", "Original response 1", 1);
+        assert_ne!(original, changed);
+        let placement = fixture
+            .transcript_root
+            .join(&cid)
+            .join("row-origins.sqlite3");
+        let original_placement = fs::read(&placement).unwrap();
+        fs::write(&archive, &changed).unwrap();
+        assert!(store.lock_resume_replay_snapshot(&cid, true).is_err());
+        start_session(
+            &mut fixture.service,
+            SessionRuntimeStartup::Initial {
+                explicit_command: Some("cat >/dev/null".into()),
+                start_directory: None,
+                environment: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            fixture
+                .service
+                .agent_shell_store()
+                .get(&fixture.bound_pane_id)
+                .is_none_or(|binding| binding.session_id != cid)
+        );
+        assert_eq!(
+            fixture
+                .service
+                .agent_shell_store()
+                .get(&fixture.unbound_pane_id)
+                .unwrap()
+                .session_id,
+            healthy
+        );
+        assert!(fixture.service.pending_agent_provider_tasks().is_empty());
+        assert!(store.startup_refusal_is_retained(&cid).unwrap());
+        assert_eq!(fs::read_to_string(&archive).unwrap(), changed);
+        assert_eq!(fs::read(&placement).unwrap(), original_placement);
+        assert!(!store.has_unsettled_append_receipts(&cid).unwrap());
+        let checkpoint = store.agent_session_metadata_checkpoint_file(&owner);
+        let backup = fs::read_dir(checkpoint.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("startup-refusal-")
+            })
+            .unwrap();
+        let digest = backup
+            .file_stem()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .rsplit('-')
+            .next()
+            .unwrap();
+        assert!(
+            store
+                .revalidate_refused_conversation(&owner, &cid, digest)
+                .is_err()
+        );
+        fs::write(&archive, original).unwrap();
+        assert!(store.lock_resume_replay_snapshot(&cid, true).is_err());
+        assert_eq!(
+            store
+                .revalidate_refused_conversation(&owner, &cid, digest)
+                .unwrap(),
+            required
+        );
+        assert_eq!(
+            store
+                .lock_resume_replay_snapshot(&cid, true)
+                .unwrap()
+                .position
+                .logical_high_water,
+            2
+        );
+        fixture.cleanup();
+    }
+
+    fn assert_initial_startup_receipt_evidence(
+        required: u64,
+        committed_loss: bool,
+        orphan: bool,
+        divergent: bool,
+    ) {
         let mut fixture = RestoredAgentBindingFixture::new("initial-receipt-coverage");
         let store = AgentTranscriptStore::new(fixture.transcript_root.clone());
         let session_id = fixture.service.session().id.as_str().to_owned();
@@ -1732,11 +1894,69 @@ mod tests {
         sibling_row.conversation_id.clone_from(&healthy_id);
         sibling_row.pane_id.clone_from(&fixture.unbound_pane_id);
         sibling_row.agent_id = format!("agent-{}", fixture.unbound_pane_id);
-        store.append(&first).unwrap();
+        if divergent {
+            let initial =
+                mez_transcript_store::TranscriptAppendBatch::owned_rows(vec![first.clone()])
+                    .unwrap();
+            store
+                .commit_accounted_transcript_batch(&initial, 1)
+                .unwrap();
+        } else {
+            store.append(&first).unwrap();
+        }
         store.append(&sibling_row).unwrap();
-        store
-            .accept_append_receipt(std::slice::from_ref(&pending), 1)
-            .unwrap();
+        if committed_loss {
+            use mez_transcript_store::TranscriptAppendBatch;
+            let archive = store.transcript_path(&conversation).unwrap();
+            let retained = fs::read(&archive).unwrap();
+            let batch = TranscriptAppendBatch::owned_rows(vec![pending.clone()]).unwrap();
+            store.accept_transcript_append_receipt(&batch, 1).unwrap();
+            let dir = fixture.transcript_root.join(".append-receipts");
+            let receipt = fs::read_dir(dir).unwrap().next().unwrap().unwrap().path();
+            let original = fs::read(&receipt).unwrap();
+            store.commit_accounted_transcript_batch(&batch, 1).unwrap();
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(receipt)
+                .unwrap()
+                .write_all(&original)
+                .unwrap();
+            let raw = store.transcript_path(&conversation).unwrap();
+            if divergent {
+                let text = fs::read_to_string(&raw).unwrap();
+                let changed = text.replace("original durable row", "Original durable row");
+                assert_ne!(changed, text);
+                fs::write(raw, changed).unwrap();
+            } else {
+                fs::write(raw, retained).unwrap();
+            }
+            if orphan {
+                let dir = fixture.transcript_root.join(&conversation);
+                let db = rusqlite::Connection::open(dir.join("row-origins.sqlite3")).unwrap();
+                assert_eq!(
+                    db.execute("DELETE FROM origins WHERE sequence='2'", [])
+                        .unwrap(),
+                    1
+                );
+                let fingerprint: String = db
+                    .query_row(
+                        "SELECT digest FROM row_digests WHERE sequence='2'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert!(!fingerprint.is_empty());
+                fs::remove_file(dir.join("summary.json")).unwrap();
+            }
+        } else {
+            store
+                .accept_append_receipt(std::slice::from_ref(&pending), 1)
+                .unwrap();
+        }
         let receipt_dir = fixture.transcript_root.join(".append-receipts");
         let receipt = fs::read_dir(receipt_dir)
             .unwrap()
@@ -1747,6 +1967,11 @@ mod tests {
         let receipt_before = fs::read(&receipt).unwrap();
         let archive = store.transcript_path(&conversation).unwrap();
         let raw_before = fs::read(&archive).unwrap();
+        let placement = fixture
+            .transcript_root
+            .join(&conversation)
+            .join("row-origins.sqlite3");
+        let placement_before = orphan.then(|| fs::read(&placement).unwrap());
         let started = start_session(
             &mut fixture.service,
             SessionRuntimeStartup::Initial {
@@ -1773,9 +1998,40 @@ mod tests {
         let receipt_after = fs::read(&receipt);
         let rows = store.inspect(&conversation).unwrap();
         let no_provider_work = fixture.service.pending_agent_provider_tasks().is_empty();
+        if let Some(placement_before) = placement_before {
+            let checkpoint = store.agent_session_metadata_checkpoint_file(&session_id);
+            let backup = fs::read_dir(checkpoint.parent().unwrap())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| {
+                    path.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with("startup-refusal-")
+                })
+                .unwrap();
+            let digest = backup
+                .file_stem()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .rsplit('-')
+                .next()
+                .unwrap();
+            let error = store
+                .revalidate_refused_conversation(&session_id, &conversation, digest)
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("committed row identity"),
+                "{error}"
+            );
+            assert_eq!(fs::read(&archive).unwrap(), raw_before);
+            assert_eq!(fs::read(&receipt).unwrap(), receipt_before);
+            assert_eq!(fs::read(&placement).unwrap(), placement_before);
+        }
         fixture.cleanup();
         started.unwrap();
-        if required == 2 {
+        if required == 2 && !committed_loss {
             assert_eq!(installed, Some((conversation, 2)));
             assert_eq!(rows, [first, pending]);
             assert_eq!(
@@ -2140,6 +2396,83 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn initial_session_cold_catalog_serves_control_with_invalid_utf8() {
         assert_initial_startup_serves_control_with_refused_history(false, b"\xff\n").await;
+    }
+
+    /// A torn derived summary is omitted from a cold import, not declared a
+    /// refusal ahead of its exact receipt. Both original bindings can hydrate
+    /// after the ordinary writer repairs the interrupted batch.
+    #[test]
+    fn initial_startup_cold_catalog_defers_torn_summary_to_receipt_owner() {
+        let mut fixture = RestoredAgentBindingFixture::new("cold-torn-summary");
+        let store = AgentTranscriptStore::new(&fixture.transcript_root);
+        let owner = fixture.service.session().id.to_string();
+        let mut records = store.load_agent_session_metadata(&owner).unwrap();
+        let cid = records[0].conversation_id.clone();
+        records[0].transcript_entries = 2;
+        let mut sibling = records[0].clone();
+        sibling.conversation_id = "cold-summary-sibling".into();
+        sibling.prompt_cache_lineage_id = "cold-summary-sibling-lineage".into();
+        sibling.pane_id.clone_from(&fixture.unbound_pane_id);
+        sibling.transcript_entries = 1;
+        let healthy = sibling.conversation_id.clone();
+        records.push(sibling);
+        store.save_agent_session_metadata(&owner, &records).unwrap();
+        let row = |conversation_id: String, pane_id: String, sequence| mez_agent::TranscriptEntry {
+            conversation_id,
+            sequence,
+            created_at_unix_seconds: sequence,
+            role: mez_agent::TranscriptRole::Assistant,
+            turn_id: "prior-turn".into(),
+            agent_id: format!("agent-{pane_id}"),
+            pane_id,
+            content: format!("original row {sequence}"),
+        };
+        store
+            .append(&row(healthy.clone(), fixture.unbound_pane_id.clone(), 1))
+            .unwrap();
+        let batch = mez_transcript_store::TranscriptAppendBatch::owned_rows(
+            (1..=2)
+                .map(|seq| row(cid.clone(), fixture.bound_pane_id.clone(), seq))
+                .collect(),
+        )
+        .unwrap();
+        store.fail_transcript_append_after_first();
+        assert!(store.commit_accounted_transcript_batch(&batch, 1).is_err());
+        let summary = store
+            .transcript_path(&cid)
+            .unwrap()
+            .with_file_name("summary.json");
+        fs::write(&summary, b"{\"version\":").unwrap();
+        assert!(!store.catalog_status().migration_complete);
+        let cold = AgentTranscriptStore::new(&fixture.transcript_root);
+        let eligible = [cid.as_str(), healthy.as_str()].into_iter().collect();
+        let refusals = cold.initialize_for_initial_startup(100, &eligible).unwrap();
+        assert!(refusals.is_empty());
+        assert!(!cold.catalog_status().migration_complete);
+        assert_eq!(fs::read(&summary).unwrap(), b"{\"version\":");
+        fixture.service.set_agent_transcript_store(cold.clone());
+        assert_eq!(
+            fixture
+                .service
+                .restore_agent_sessions_for_initial_startup(Some(records), refusals)
+                .unwrap(),
+            2
+        );
+        assert_eq!(cold.inspect(&cid).unwrap(), batch.entries());
+        assert_eq!(cold.summary(&cid).unwrap().unwrap().entries, 2);
+        assert!(!cold.has_unsettled_append_receipts(&cid).unwrap());
+        assert!(!cold.startup_refusal_is_retained(&cid).unwrap());
+        assert_eq!(
+            fixture
+                .service
+                .agent_shell_store()
+                .get(&fixture.unbound_pane_id)
+                .unwrap()
+                .session_id,
+            healthy
+        );
+        assert!(fixture.service.pending_agent_provider_tasks().is_empty());
+        fixture.cleanup();
     }
 
     async fn assert_initial_startup_serves_control_with_refused_history(

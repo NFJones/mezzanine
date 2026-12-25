@@ -417,6 +417,324 @@ impl AgentTranscriptStore {
         Ok(())
     }
 
+    /// Checks the original identity state without initializing a new database.
+    /// Unsealed rows need an exact retained receipt or an existing fingerprint.
+    pub(super) fn check_revalidation_origins_locked(
+        &self,
+        conversation: &str,
+        committed: u64,
+        interrupted: bool,
+        receipt_covers: impl FnMut(u64) -> bool,
+    ) -> Result<()> {
+        self.check_revalidation_origin_chain_locked(
+            conversation,
+            committed,
+            interrupted,
+            receipt_covers,
+            None,
+        )
+    }
+
+    /// Also qualifies the prospective occurrence placements before a receipt
+    /// can write. Existing placement and authored identity remain authoritative.
+    pub(super) fn check_revalidation_origin_chain_locked(
+        &self,
+        conversation: &str,
+        committed: u64,
+        interrupted: bool,
+        mut receipt_covers: impl FnMut(u64) -> bool,
+        proposed: Option<&BTreeMap<u64, (&TranscriptEntry, Option<ContextBlockOccurrenceId>)>>,
+    ) -> Result<()> {
+        let directory = self.root.join(conversation);
+        check_ordinary_placement_destination(&directory)?;
+        let path = directory.join(FILE_NAME);
+        let db = if path.try_exists()? {
+            let db = Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )?;
+            Self::validate_placement_schema(&db)?;
+            let rewrite: bool =
+                db.query_row("SELECT EXISTS(SELECT 1 FROM rewrite_intent)", [], |row| {
+                    row.get(0)
+                })?;
+            if rewrite {
+                return Err(TranscriptStoreError::conflict(
+                    "row-origin rewrite must be resolved before revalidation",
+                ));
+            }
+            Some(db)
+        } else {
+            if self.row_origins_required_locked(conversation)? {
+                return Err(TranscriptStoreError::conflict(
+                    "required row-origin state is missing",
+                ));
+            }
+            None
+        };
+        let mut placements = BTreeMap::new();
+        let mut record_placement = |origin, sequence| {
+            if placements
+                .insert(origin, sequence)
+                .is_some_and(|prior| prior != sequence)
+            {
+                return Err(TranscriptStoreError::conflict(
+                    "one occurrence has multiple original placements",
+                ));
+            }
+            Ok(())
+        };
+        if let Some(db) = &db {
+            let version: u32 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+            let sources = [
+                (1, "SELECT sequence, origin FROM origins"),
+                (4, "SELECT sequence, origin FROM row_digests"),
+                (5, "SELECT sequence, origin FROM execution_sources"),
+            ];
+            for (_, sql) in sources.into_iter().filter(|(since, _)| *since <= version) {
+                let mut query = db.prepare(sql)?;
+                let mut rows = query.query([])?;
+                while let Some(row) = rows.next()? {
+                    let sequence: String = row.get(0)?;
+                    let sequence = sequence.parse::<u64>().ok()
+                        .filter(|n| *n > 0 && *n <= committed && n.to_string() == sequence)
+                        .ok_or_else(|| TranscriptStoreError::conflict(
+                            "committed row identity is invalid or extends beyond the available archive",
+                        ))?;
+                    let origin = ContextBlockOccurrenceId::try_from(row.get::<_, String>(1)?)?;
+                    record_placement(origin, sequence)?;
+                }
+            }
+        }
+        // Interrupted sealed RAW was verified through its committed cut by the
+        // checked suffix preflight. The final scan verifies the settled cut.
+        let sealed = interrupted || self.sealed_reader(conversation)?.is_some();
+        let namespace: String = match &db {
+            Some(db) => db.query_row(
+                "SELECT namespace FROM origin_meta WHERE singleton=1",
+                [],
+                |row| row.get(0),
+            )?,
+            None => conversation.to_owned(),
+        };
+        let mut checked = Ok(());
+        let mut observe = |row: TranscriptEntry| {
+            if checked.is_err() {
+                return;
+            }
+            checked = (|| {
+                let authored = authored_origin(&row)?;
+                let mut stored = None;
+                if let Some(db) = &db {
+                    let origin: Option<String> = db
+                        .query_row(
+                            "SELECT origin FROM origins WHERE sequence=?1",
+                            [row.sequence.to_string()],
+                            |value| value.get(0),
+                        )
+                        .optional()?;
+                    if let Some(origin) = origin {
+                        let origin = ContextBlockOccurrenceId::try_from(origin)?;
+                        if authored.is_some_and(|authored| authored != origin) {
+                            return Err(TranscriptStoreError::conflict(
+                                "authored row origin changed",
+                            ));
+                        }
+                        stored = Some(origin);
+                    }
+                }
+                let candidate = proposed
+                    .and_then(|proposed| proposed.get(&row.sequence))
+                    .and_then(|(_, origin)| *origin);
+                if let Some(candidate) = candidate
+                    && stored
+                        .or(authored)
+                        .is_some_and(|existing| existing != candidate)
+                {
+                    return Err(TranscriptStoreError::conflict(
+                        "receipt changes original row placement",
+                    ));
+                }
+                let origin = stored.or(authored).or(candidate).map_or_else(
+                    || {
+                        ContextBlockOccurrenceId::for_legacy_archive_row(
+                            &namespace,
+                            row.sequence,
+                            0,
+                        )
+                    },
+                    Ok,
+                )?;
+                record_placement(origin, row.sequence)?;
+                if sealed {
+                    return Ok(());
+                }
+                if let Some(db) = &db
+                    && !self
+                        .read_indexed_row_origins(db, conversation, std::slice::from_ref(&row))?
+                        .is_empty()
+                {
+                    return Ok(());
+                }
+                if receipt_covers(row.sequence) {
+                    return Ok(());
+                }
+                Err(TranscriptStoreError::conflict(
+                    "committed row has no exact receipt or durable image for revalidation",
+                ))
+            })();
+        };
+        let count = if committed == 0 {
+            0
+        } else if interrupted {
+            Self::visit_validated_transcript(
+                conversation,
+                self.revalidation_committed_reader(conversation)?,
+                &mut observe,
+            )?
+        } else {
+            let file =
+                self.reconciliation_reader(conversation, &self.selected_raw_path(conversation)?)?;
+            Self::visit_validated_transcript(conversation, file, &mut observe)?
+        };
+        checked?;
+        if count != committed {
+            return Err(TranscriptStoreError::conflict(
+                "archive frontier changed during origin validation",
+            ));
+        }
+        if let Some(proposed) = proposed {
+            for (&sequence, &(row, candidate)) in proposed.range(committed.saturating_add(1)..) {
+                let authored = authored_origin(row)?;
+                if let (Some(authored), Some(candidate)) = (authored, candidate)
+                    && authored != candidate
+                {
+                    return Err(TranscriptStoreError::conflict(
+                        "receipt changes authored row placement",
+                    ));
+                }
+                let origin = authored.or(candidate).map_or_else(
+                    || ContextBlockOccurrenceId::for_legacy_archive_row(&namespace, sequence, 0),
+                    Ok,
+                )?;
+                record_placement(origin, sequence)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Binds effective occurrence placement, whether implicit in the archive
+    /// or stored in SQLite. Normalization may materialize the same identities
+    /// but may not replace them or change their namespace.
+    pub(super) fn revalidation_placement_digest_locked(
+        &self,
+        conversation: &str,
+        through: u64,
+        bind_namespace: bool,
+        interrupted: bool,
+        proposed_origin: impl Fn(u64) -> Option<ContextBlockOccurrenceId>,
+    ) -> Result<([u8; 32], bool)> {
+        let directory = self.root.join(conversation);
+        check_ordinary_placement_destination(&directory)?;
+        let path = directory.join(FILE_NAME);
+        let mut digest = Sha256::new();
+        digest.update(b"mez-revalidated-placement-v2\0");
+        let db = if path.try_exists()? {
+            let db = Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )?;
+            Self::validate_placement_schema(&db)?;
+            Some(db)
+        } else {
+            if bind_namespace || self.row_origins_required_locked(conversation)? {
+                return Err(TranscriptStoreError::conflict(
+                    "original row-origin database is missing",
+                ));
+            }
+            None
+        };
+        let namespace: String = match &db {
+            Some(db) => db.query_row(
+                "SELECT namespace FROM origin_meta WHERE singleton=1",
+                [],
+                |row| row.get(0),
+            )?,
+            None => conversation.to_owned(),
+        };
+        digest.update((namespace.len() as u64).to_le_bytes());
+        digest.update(namespace.as_bytes());
+        if through == 0 {
+            return Ok((digest.finalize().into(), db.is_some()));
+        }
+        let mut query = db
+            .as_ref()
+            .map(|db| db.prepare("SELECT origin FROM origins WHERE sequence=?1"))
+            .transpose()?;
+        let mut result = Ok(());
+        let mut observe = |row: TranscriptEntry| {
+            if row.sequence > through || result.is_err() {
+                return;
+            }
+            result = (|| {
+                let stored: Option<String> = match &mut query {
+                    Some(query) => query
+                        .query_row([row.sequence.to_string()], |r| r.get(0))
+                        .optional()?,
+                    None => None,
+                };
+                let authored = authored_origin(&row)?;
+                let origin = match (stored, authored) {
+                    (Some(stored), authored) => {
+                        let origin = ContextBlockOccurrenceId::try_from(stored)?;
+                        if authored.is_some_and(|authored| authored != origin) {
+                            return Err(TranscriptStoreError::conflict(
+                                "authored row origin changed",
+                            ));
+                        }
+                        origin
+                    }
+                    (None, Some(origin)) => origin,
+                    (None, None) => ContextBlockOccurrenceId::for_legacy_archive_row(
+                        &namespace,
+                        row.sequence,
+                        0,
+                    )?,
+                };
+                if proposed_origin(row.sequence).is_some_and(|proposed| proposed != origin) {
+                    return Err(TranscriptStoreError::conflict(
+                        "receipt changes a verified startup occurrence placement",
+                    ));
+                }
+                let origin = String::from(origin);
+                digest.update(row.sequence.to_le_bytes());
+                digest.update((origin.len() as u64).to_le_bytes());
+                digest.update(origin.as_bytes());
+                Ok(())
+            })();
+        };
+        let count = if interrupted {
+            Self::visit_validated_transcript(
+                conversation,
+                self.revalidation_committed_reader(conversation)?,
+                &mut observe,
+            )?
+        } else {
+            Self::visit_validated_transcript(
+                conversation,
+                self.history_reader(conversation)?,
+                &mut observe,
+            )?
+        };
+        result?;
+        if count < through {
+            return Err(TranscriptStoreError::conflict(
+                "verified row placement is incomplete",
+            ));
+        }
+        Ok((digest.finalize().into(), db.is_some()))
+    }
+
     /// Resolves only the checked logical window. Unmapped rows use the durable
     /// current namespace; persisted overrides describe survivors and saved copies.
     pub(super) fn transcript_row_origins_locked(

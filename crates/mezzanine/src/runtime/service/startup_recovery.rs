@@ -22,25 +22,29 @@ impl RuntimeSessionService {
         catalog_refusals: BTreeMap<String, TranscriptStoreError>,
     ) -> Result<Vec<AgentSessionMetadata>> {
         let mut required = BTreeMap::<&str, u64>::new();
-        if check_required_raw {
-            for record in &records {
-                if record.transcript_entries > 0
-                    && runtime_pane_by_id(&self.session, &record.pane_id).is_ok()
-                {
-                    let count = required.entry(&record.conversation_id).or_default();
-                    *count = (*count).max(record.transcript_entries);
-                }
+        for record in &records {
+            if runtime_pane_by_id(&self.session, &record.pane_id).is_ok()
+                && (check_required_raw
+                    || store
+                        .revalidated_startup_frontier(&record.conversation_id)?
+                        .is_some())
+            {
+                let count = required.entry(&record.conversation_id).or_default();
+                *count = (*count).max(record.transcript_entries);
             }
         }
-        let mut failures =
-            store.recover_append_receipts_for_startup(&required, catalog_refusals)?;
+        let mut failures = store.recover_scoped_append_receipts_for_startup(
+            self.session.id.as_str(),
+            &required,
+            catalog_refusals,
+        )?;
         for record in &records {
             if store.startup_refusal_is_retained(&record.conversation_id)? {
                 failures
                     .entry(record.conversation_id.clone())
                     .or_insert_with(|| {
                         MezError::conflict(
-                            "conversation startup recovery was refused; repair the saved source and clear its startup refusal before resuming",
+                            "conversation startup recovery was refused; use checked session-catalog revalidation after repairing the saved source",
                         )
                         .into_transcript_store_error()
                     });
@@ -58,7 +62,16 @@ impl RuntimeSessionService {
             .iter()
             .any(|record| failures.contains_key(&record.conversation_id))
         {
-            Some(store.preserve_refused_startup_metadata(self.session.id.as_str(), &records)?)
+            let refused = records
+                .iter()
+                .map(|record| record.conversation_id.as_str())
+                .filter(|id| failures.contains_key(*id))
+                .collect();
+            Some(store.preserve_refused_startup_metadata(
+                self.session.id.as_str(),
+                &records,
+                &refused,
+            )?)
         } else {
             None
         };
@@ -67,12 +80,13 @@ impl RuntimeSessionService {
         }
         for (conversation, error) in &failures {
             let notice = format!(
-                "agent: conversation {conversation} was not restored: {error}; saved history and append receipts retained; start a new conversation or repair the saved source before resuming"
+                "agent: conversation {conversation} was not restored: {error}; saved history and append receipts retained; repair and revalidate the saved source or use /new"
             );
             self.append_runtime_diagnostic_event(
                 serde_json::json!({
                     "kind": "transcript_startup_recovery_refused",
                     "conversation_id": conversation,
+                    "mezzanine_session_id": self.session.id.as_str(),
                     "detail": notice,
                     "metadata_backup": backup.as_ref().map(|path| path.display().to_string()),
                 })

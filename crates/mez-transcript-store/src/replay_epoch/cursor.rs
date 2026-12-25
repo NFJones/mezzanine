@@ -277,6 +277,36 @@ impl ArchiveCut {
         items: &[escrow::EscrowOccurrence],
     ) -> Result<()> {
         self.verify(store, cid, false, false)?;
+        self.verify_archived_placements(store, cid, items)
+    }
+
+    /// Checks the exact typed boundary with an authenticated writer still
+    /// present. Only committed bytes and indexed placements supply authority.
+    pub(super) fn verify_archived_during_recovery(
+        &self,
+        store: &AgentTranscriptStore,
+        cid: &str,
+        items: &[escrow::EscrowOccurrence],
+    ) -> Result<()> {
+        self.validate()?;
+        let mut file =
+            store.revalidation_archive_boundary(cid, self.through_sequence, self.byte_offset)?;
+        if anchor(&mut file, self.byte_offset)? != self.anchor_sha256
+            || prefix_digest(&mut file, &Self::empty(), self.byte_offset)? != self.prefix_sha256
+        {
+            return Err(invalid("archive cut prefix changed"));
+        }
+        self.verify_last_image(store, cid)?;
+        self.verify_archived_placements(store, cid, items)
+    }
+
+    /// An archived occurrence must still have its original indexed placement.
+    fn verify_archived_placements(
+        &self,
+        store: &AgentTranscriptStore,
+        cid: &str,
+        items: &[escrow::EscrowOccurrence],
+    ) -> Result<()> {
         for item in items.iter().filter(|item| item.is_archived()) {
             let reference = store
                 .indexed_occurrence_reference_locked(
@@ -821,6 +851,7 @@ impl AgentTranscriptStore {
             ));
         }
         let window = read_window(self, cid, cut, false, Some(&snapshot.identity))?;
+        self.check_revalidated_typed_read_locked(cid, cut.through_sequence, &window.rows)?;
         let mut old = BTreeMap::<u64, &TranscriptEntry>::new();
         let mut logical = window
             .rows
@@ -878,6 +909,91 @@ impl AgentTranscriptStore {
         allow_absent: bool,
     ) -> Result<Vec<TranscriptEntry>> {
         Ok(read_window(self, cid, cut, allow_absent, None)?.rows)
+    }
+
+    /// Captures the physical tail already qualified by offline source repair.
+    /// No pending rows or missing required backing can supply image evidence.
+    pub(crate) fn capture_revalidated_replay_tail_locked(
+        &self,
+        cid: &str,
+        snapshot: &ReplayEpochSnapshot,
+        settled: u64,
+    ) -> Result<()> {
+        let Some(cut) = &snapshot.archive_cut else {
+            return Ok(());
+        };
+        if cut.through_sequence >= settled {
+            return Ok(());
+        }
+        let rows = self.replay_archive_tail_locked(cid, cut, false)?;
+        if rows.last().map(|row| row.sequence) != Some(settled) {
+            return Err(invalid(
+                "archive frontier changed before verified tail capture",
+            ));
+        }
+        self.capture_verified_tail_images_locked(cid, &rows)
+    }
+
+    /// Before retiring any row-only receipts, recheck the exact committed
+    /// tail images required by typed replay. A retry must not treat the
+    /// earlier verified-state rename as proof that those images still exist.
+    pub(crate) fn check_revalidated_replay_tail_locked(
+        &self,
+        cid: &str,
+        snapshot: &ReplayEpochSnapshot,
+    ) -> Result<()> {
+        if let Some(cut) = &snapshot.archive_cut {
+            let rows = self.replay_archive_tail_locked(cid, cut, false)?;
+            self.check_revalidated_typed_read_locked(cid, cut.through_sequence, &rows)?;
+        }
+        Ok(())
+    }
+
+    /// Rechecks the previously bound tail before recovery can write or retire
+    /// receipts. An interrupted writer's uncommitted suffix is not evidence.
+    pub(crate) fn check_bound_replay_tail_locked(
+        &self,
+        cid: &str,
+        snapshot: &ReplayEpochSnapshot,
+        through: u64,
+        interrupted: bool,
+    ) -> Result<()> {
+        let Some(cut) = snapshot
+            .archive_cut
+            .as_ref()
+            .filter(|cut| cut.through_sequence < through)
+        else {
+            return Ok(());
+        };
+        let rows = if interrupted {
+            let mut reader = self.revalidation_committed_reader(cid)?;
+            let remaining = reader
+                .limit()
+                .checked_sub(cut.byte_offset)
+                .ok_or_else(|| invalid("verified archive cut exceeds committed RAW"))?;
+            reader.get_mut().seek(SeekFrom::Start(cut.byte_offset))?;
+            reader.set_limit(remaining);
+            decode_window(
+                self,
+                cid,
+                cut,
+                BufReader::new(reader),
+                Window {
+                    rows: Vec::new(),
+                    ends: Vec::new(),
+                },
+            )?
+            .rows
+        } else {
+            self.replay_archive_tail_locked(cid, cut, false)?
+        };
+        let verified = &rows[..rows.partition_point(|row| row.sequence <= through)];
+        if verified.last().map(|row| row.sequence) != Some(through)
+            || self.indexed_row_origins_locked(cid, verified)?.is_none()
+        {
+            return Err(invalid("required verified startup tail image is missing"));
+        }
+        Ok(())
     }
 }
 

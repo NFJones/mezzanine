@@ -1447,7 +1447,7 @@ to the processes that existed when the snapshot was taken.
 | `mez sandbox` | Inspect sandbox status, plan or enable the platform backend, disable confinement, manage presets and profiles, inspect managed-home caches, and manage project trust. If the required backend is unavailable, enablement fails without changing settings. `mez sandbox trust` supports `list`, `inspect PATH`, `add PATH`, `reject PATH`, and `revoke PATH`. |
 | `mez issue` | Add, show, update, query, and delete local project issues. |
 | `mez memory` | List, inspect, add, edit, delete, archive, mark stale, restore, record use or confirmation, supersede, prune, export, and search persistent memory records. |
-| `mez session-catalog` | Inspect and rebuild the saved-session discovery catalog. |
+| `mez session-catalog` | Inspect or rebuild saved-session discovery, or revalidate one refused ordinary conversation with the store stopped. |
 | `mez storage export STORE` | Export `memory`, `sessions`, `leases`, `assignments`, `history`, `project-trust`, or `snapshots` as TSV for inspection. Output remains TSV even with `--json`; a missing store is an error. |
 | `mez remote` | Use authenticated local Unix control for `status`, `invite`, `clients`, `rename CLIENT_ID LABEL`, and `revoke CLIENT_ID [--reason TEXT]`. Client-local commands are `pair --invite-file PATH [--name NAME]`, `invitation inspect PATH`, and `profile list\|show\|rename\|remove\|check`. Paired Iroh clients cannot use server trust-administration methods. |
 | `mez completion <shell>` | Generate a completion definition for `bash`, `elvish`, `fish`, `powershell`, or `zsh`. |

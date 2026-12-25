@@ -1839,46 +1839,98 @@ impl AgentTranscriptStore {
             // The scan must observe the selected source without entering edit
             // recovery here. Replay acquires its own lease and rechecks it.
             let _lease = self.acquire_conversation_lock_without_recovery(conversation_id)?;
-            let committed_count = if let Some((count, _)) = self.preflight_sealed_suffix(
-                conversation_id,
-                receipts
-                    .iter()
-                    .filter(|(_, r, _)| r.conversation_id == conversation_id)
-                    .map(|(_, r, rows)| (r.suffix_owner(), rows.as_slice())),
-            )? {
-                count
-            } else {
-                match self.inspect_claimed_transcript_rows_locked(conversation_id, |sequence| {
-                    claimed.get(&(conversation_id, sequence)).copied()
-                }) {
-                    Ok((count, true)) => count,
-                    Ok((_, false)) => {
-                        return Err(TranscriptStoreError::conflict(
-                            "transcript recovery receipt conflicts with durable contents",
-                        ));
-                    }
-                    Err(error) if error.kind() == TranscriptStoreErrorKind::NotFound => 0,
-                    Err(error) => return Err(error),
-                }
-            };
-            let mut next = committed_count.checked_add(1).ok_or_else(|| {
-                TranscriptStoreError::invalid_state("transcript recovery sequence overflow")
-            })?;
-            for (&(_, sequence), _) in
-                claimed.range((conversation_id, next)..=(conversation_id, u64::MAX))
-            {
-                if sequence != next {
-                    return Err(TranscriptStoreError::invalid_state(
-                        "transcript recovery receipts are missing an earlier entry",
-                    ));
-                }
-                next = next.checked_add(1).ok_or_else(|| {
-                    TranscriptStoreError::invalid_state("transcript recovery sequence overflow")
-                })?;
-            }
-            frontiers.insert(conversation_id, next - 1);
+            let (_, frontier, _, _) =
+                self.checked_append_frontier_locked(conversation_id, receipts, &claimed)?;
+            frontiers.insert(conversation_id, frontier);
         }
         Ok(frontiers)
+    }
+
+    /// Explicit resume may observe a receipt, but only its original owner can
+    /// settle it. Reject incomplete or contradictory retained history.
+    pub(super) fn check_direct_resume_receipts_locked(
+        &self,
+        conversation: &str,
+        committed: u64,
+    ) -> Result<()> {
+        let (directory, paths) = self.append_receipt_inventory(Some(conversation), None)?;
+        let receipts =
+            self.read_append_admission_receipts_locked(conversation, directory.as_ref(), paths)?;
+        if receipts.is_empty() {
+            return Ok(());
+        }
+        let claims = ordinary_accounting::ordinary_receipt_claims(&receipts)?;
+        let (observed, frontier, pending, _) =
+            self.checked_append_frontier_locked(conversation, &receipts, &claims)?;
+        if observed != committed || frontier != committed || pending.is_some() {
+            return Err(TranscriptStoreError::conflict(
+                "saved conversation has unsettled transcript history; recover it in the owning session before resuming",
+            ));
+        }
+        self.preflight_initial_projection_receipts_locked(&receipts)?;
+        for (_, receipt, _) in &receipts {
+            let batch = receipt.batch()?;
+            self.verify_initial_projection_committed_locked(&batch)?;
+            self.verify_ordinary_accounting_committed_locked(&batch)?;
+        }
+        Ok(())
+    }
+
+    /// Checks exact overlap and contiguous suffix under the original lease.
+    /// Returns the committed and prospective frontiers and any interrupted writer.
+    fn checked_append_frontier_locked(
+        &self,
+        conversation_id: &str,
+        receipts: &[ordinary_accounting::StoredReceipt],
+        claimed: &ordinary_accounting::ReceiptRowClaims<'_>,
+    ) -> Result<(u64, u64, Option<String>, u64)> {
+        let pending = self.preflight_sealed_suffix(
+            conversation_id,
+            receipts
+                .iter()
+                .filter(|(_, r, _)| r.conversation_id == conversation_id)
+                .map(|(_, r, rows)| (r.suffix_owner(), rows.as_slice())),
+        )?;
+        let committed_count = if let Some((count, _, _)) = &pending {
+            *count
+        } else {
+            match self.inspect_claimed_transcript_rows_locked(conversation_id, |sequence| {
+                claimed.get(&(conversation_id, sequence)).copied()
+            }) {
+                Ok((count, true)) => count,
+                Ok((_, false)) => {
+                    return Err(TranscriptStoreError::conflict(
+                        "transcript recovery receipt conflicts with durable contents",
+                    ));
+                }
+                Err(error) if error.kind() == TranscriptStoreErrorKind::NotFound => 0,
+                Err(error) => return Err(error),
+            }
+        };
+        let mut next = committed_count.checked_add(1).ok_or_else(|| {
+            TranscriptStoreError::invalid_state("transcript recovery sequence overflow")
+        })?;
+        for (&(_, sequence), _) in
+            claimed.range((conversation_id, next)..=(conversation_id, u64::MAX))
+        {
+            if sequence != next {
+                return Err(TranscriptStoreError::invalid_state(
+                    "transcript recovery receipts are missing an earlier entry",
+                ));
+            }
+            next = next.checked_add(1).ok_or_else(|| {
+                TranscriptStoreError::invalid_state("transcript recovery sequence overflow")
+            })?;
+        }
+        let published = pending
+            .as_ref()
+            .map_or(committed_count, |(_, _, count)| *count);
+        Ok((
+            committed_count,
+            next - 1,
+            pending.map(|(_, owner, _)| owner),
+            published,
+        ))
     }
 
     /// Replays only inventories already checked by the caller's recovery policy.

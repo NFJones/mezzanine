@@ -41,6 +41,26 @@ pub(crate) fn read_direct_resume(
     selector: &str,
     projection_work: Option<&crate::runtime::RuntimeDirectResumeProjectionWork>,
 ) -> Result<crate::runtime::RuntimeDirectResumeRead> {
+    read_direct_resume_with_budget(store, selector, projection_work, |id| {
+        projection_work
+            .map(|work| work.budget.prepare(store, id))
+            .transpose()
+            .map(Option::flatten)
+    })
+}
+
+/// Prepares the budget owner before locking and retains the checked transcript
+/// snapshot through either form of actor adoption.
+fn read_direct_resume_with_budget(
+    store: &AgentTranscriptStore,
+    selector: &str,
+    projection_work: Option<&crate::runtime::RuntimeDirectResumeProjectionWork>,
+    prepare_budget: impl FnOnce(
+        &str,
+    ) -> Result<
+        Option<crate::runtime::agent::token_budget::RuntimeBudgetRestore>,
+    >,
+) -> Result<crate::runtime::RuntimeDirectResumeRead> {
     let conversation_id = match selector {
         "--latest" | "latest" => store
             .latest_root_session()?
@@ -55,14 +75,11 @@ pub(crate) fn read_direct_resume(
     };
     // Accounting preflight takes the same conversation lock internally, so it
     // must precede the replay snapshot lock rather than recursively acquire it.
-    let budget = projection_work
-        .map(|work| work.budget.prepare(store, &conversation_id))
-        .transpose()?
-        .flatten();
+    let budget = prepare_budget(&conversation_id)?;
     // Discovery and transcript metadata must be read after acquiring the same
     // lease as fork adoption. A reader queued behind compensation must not keep
     // a pre-lock saved-session snapshot and later bind deleted/replaced history.
-    let snapshot = store.lock_resume_replay_snapshot(&conversation_id, false)?;
+    let snapshot = store.lock_direct_resume_replay_snapshot(&conversation_id)?;
     let snapshot_lock = snapshot.lease;
     let presentation_entries = snapshot.presentation_entries;
     let transcript_position = snapshot.position;
@@ -127,12 +144,7 @@ pub(crate) fn read_direct_resume(
         }
         Err(error) => return Err(error.into()),
     };
-    let presentation_lock = if projection_work.is_some() {
-        Some(std::sync::Arc::new(snapshot_lock))
-    } else {
-        drop(snapshot_lock);
-        None
-    };
+    let presentation_lock = Some(std::sync::Arc::new(snapshot_lock));
     let resume_directory_available = runtime_resume_directory_from_summary(&saved.summary)
         .or_else(|| runtime_resume_directory_from_entries(&entries))
         .is_some_and(|directory| PathBuf::from(directory).is_dir());
@@ -572,10 +584,10 @@ impl RuntimeSessionService {
                     .to_string(),
             });
         }
-        let mut prepared_read = read_direct_resume(&store, selector, None)?;
-        prepared_read.budget = self
-            .capture_runtime_budget_resume(pane_id)?
-            .prepare(&store, &prepared_read.conversation_id)?;
+        let budget = self.capture_runtime_budget_resume(pane_id)?;
+        let prepared_read = read_direct_resume_with_budget(&store, selector, None, |id| {
+            budget.prepare(&store, id)
+        })?;
         self.execute_agent_shell_resume_command_with_read(pane_id, store, prepared_read, false)
     }
 
@@ -829,13 +841,11 @@ impl RuntimeSessionService {
                     projection.steering_receipt_ids,
                 )?;
                 self.set_agent_prompt_history_for_pane(pane_id, projection.prompt_history);
-                // This is the presentation linearization point. The worker
-                // retained the durable conversation lock from its coherent
-                // read through projection, so a concurrent writer cannot
-                // append a row before this candidate becomes visible. Release
-                // it before the remaining actor-owned transaction work.
-                drop(presentation_lock);
-            } else {
+            }
+            // The coherent read remains fenced through binding installation,
+            // including the fallback path. Later writers take their own lease.
+            drop(presentation_lock);
+            if !has_projection {
                 self.reload_agent_prompt_history_for_pane(pane_id)?;
             }
             if !has_projection

@@ -610,7 +610,22 @@ fn initial_projection_global_preflight_rejects_conflicting_valid_receipts() {
     let target = root
         .join(".append-receipts")
         .join(source.file_name().unwrap());
-    fs::copy(source, target).unwrap();
+    fs::copy(source, &target).unwrap();
+    let before = fs::read(&target).unwrap();
+    let raw = store.transcript_path(batch.conversation_id()).unwrap();
+    let original = fs::read(&raw).unwrap();
+    let error = store
+        .lock_direct_resume_replay_snapshot(batch.conversation_id())
+        .err()
+        .unwrap();
+    assert!(
+        error
+            .message()
+            .contains("different complete initial payloads"),
+        "{error}"
+    );
+    assert_eq!(fs::read(&target).unwrap(), before);
+    assert_eq!(fs::read(&raw).unwrap(), original);
     store
         .accept_append_receipt(&[entry("unrelated", 1, TranscriptRole::Assistant)], 21)
         .unwrap();

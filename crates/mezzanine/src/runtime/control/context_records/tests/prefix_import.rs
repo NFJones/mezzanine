@@ -393,6 +393,115 @@ fn legacy_prefix_normalization_preserves_flat_archive() {
     assert!(!path.exists());
 }
 
+/// Row-only repair binds the original implicit occurrences. Production
+/// normalization materializes those identities without rewriting RAW, so a
+/// cold adoption must succeed until the original namespace actually changes.
+#[test]
+fn legacy_prefix_normalization_preserves_revalidated_occurrences() {
+    let fixture = Projection::new();
+    let store = &fixture.store;
+    let rows = store.inspect(CID).unwrap();
+    let raw = store.transcript_path(CID).unwrap();
+    let original = std::fs::read(&raw).unwrap();
+    let session = "$1";
+    let records = [mez_agent::transcript::AgentSessionMetadata {
+        mezzanine_session_id: session.into(),
+        pane_id: "%1".into(),
+        conversation_id: CID.into(),
+        budget_reference: None,
+        native_message_incarnation: None,
+        persistent_subagent_owned: false,
+        primary_display_name: None,
+        steering_recovery: Vec::new(),
+        prompt_cache_lineage_id: CID.into(),
+        visibility: "visible".into(),
+        running_turn_id: None,
+        running_turn_kind: None,
+        transcript_entries: 3,
+        log_level: "normal".into(),
+        pane_model_profile: None,
+        pane_model_profile_selection: None,
+        planning_enabled: false,
+        response_style: None,
+        directive: None,
+        routing_enabled: None,
+        root_routing_policy: None,
+        approval_policy: None,
+        pane_permission_preset_override: None,
+        pane_approval_policy_override: None,
+        working_directory: None,
+        project_root: None,
+        context_usage: None,
+        context_usage_snapshot: None,
+        latest_request_usage: None,
+        allowed_actions: None,
+        token_usage: Default::default(),
+        token_usage_by_model: Default::default(),
+        project_token_usage: Vec::new(),
+    }];
+    store
+        .save_agent_session_metadata(session, &records)
+        .unwrap();
+    store.accept_append_receipt(&rows, 1).unwrap();
+    let backup = store
+        .preserve_refused_startup_metadata(session, &records, &[CID].into_iter().collect())
+        .unwrap();
+    let digest = backup
+        .file_stem()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .rsplit('-')
+        .next()
+        .unwrap();
+    assert_eq!(
+        store
+            .revalidate_refused_conversation(session, CID, digest)
+            .unwrap(),
+        3
+    );
+    assert!(!store.has_unsettled_append_receipts(CID).unwrap());
+    store
+        .normalize_legacy_prefix(
+            CID,
+            &fixture.epoch,
+            &fixture.owner,
+            &fixture.captured,
+            RuntimeContextRecords::import_legacy_prefix_backing_store,
+        )
+        .unwrap();
+    let cold = AgentTranscriptStore::new(&fixture.directory.0);
+    cold.lock_direct_resume_replay_snapshot(CID).unwrap();
+    let (_, replay) = cold
+        .load_replay_epoch(CID, AgentContext::empty())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        replay.context().chronology(),
+        fixture.owner.context().chronology()
+    );
+    let db = rusqlite::Connection::open(fixture.directory.0.join(CID).join("row-origins.sqlite3"))
+        .unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE origin_meta SET namespace = ?1",
+            ["different-namespace"]
+        )
+        .unwrap(),
+        1
+    );
+    drop(db);
+    let cold = AgentTranscriptStore::new(&fixture.directory.0);
+    let error = cold.lock_direct_resume_replay_snapshot(CID).err().unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("verified startup archive prefix changed"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read(raw).unwrap(), original);
+}
+
 /// Unknown lifecycle ancestry is not permission to assign an arbitrary group.
 /// Only the historical renderer's grouping can describe plain assistant rows.
 #[test]

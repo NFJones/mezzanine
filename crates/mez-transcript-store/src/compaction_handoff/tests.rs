@@ -167,8 +167,20 @@ fn failed_publication_recovers_through_exact_append_receipt() {
     );
     assert_eq!(store.pending_append_receipts().unwrap(), vec![rows.clone()]);
     let reopened = AgentTranscriptStore::new(store.root());
+    let scoped_recovery = || {
+        reopened
+            .recover_scoped_append_receipts_for_startup(
+                "$1",
+                &Default::default(),
+                Default::default(),
+            )
+            .unwrap()
+    };
     for _ in 0..2 {
         let error = reopened.recover_append_receipts().unwrap_err();
+        assert!(error.message().contains("normalization"), "{error}");
+        let failures = scoped_recovery();
+        let error = &failures["handoff-conversation"];
         assert!(error.message().contains("normalization"), "{error}");
         assert_eq!(
             reopened.pending_append_receipts().unwrap(),
@@ -191,7 +203,7 @@ fn failed_publication_recovers_through_exact_append_receipt() {
         )
         .unwrap();
     let successor = reopened.compaction_epoch("handoff-conversation").unwrap();
-    reopened.recover_append_receipts().unwrap();
+    assert!(scoped_recovery().is_empty());
     assert!(reopened.pending_append_receipts().unwrap().is_empty());
     assert_eq!(
         reopened.compaction_epoch("handoff-conversation").unwrap(),

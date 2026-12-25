@@ -161,6 +161,7 @@ impl ReplayEpochSnapshot {
             .as_ref()
             .map_or(0, |cut| cut.through_sequence())
     }
+
     /// Original conversation captured with the parent, independent of row count.
     pub fn conversation_id(&self) -> &str {
         &self.conversation_id
@@ -951,7 +952,9 @@ impl AgentTranscriptStore {
             .then(|| self.acquire_conversation_lock(conversation_id))
             .transpose()?;
         if let Some(lease) = &lease {
+            self.require_no_startup_refusal(conversation_id)?;
             self.recover_accounted_appends_for_replay_locked(conversation_id, lease)?;
+            self.check_revalidated_startup_prefix_locked(conversation_id)?;
         }
         let current = if expected_parent.is_some() {
             self.read_replay_envelope_locked(conversation_id)?
@@ -1189,6 +1192,36 @@ impl AgentTranscriptStore {
         &self,
         conversation_id: &str,
     ) -> Result<Option<(ReplayEpochSnapshot, ReplayEpochContext)>> {
+        self.inspect_replay_epoch_snapshot_locked(conversation_id, true)
+    }
+
+    /// Validates typed authority without publishing a missing marker during
+    /// operator preflight. Canonical replay retains its existing publication.
+    pub(super) fn inspect_replay_epoch_snapshot_locked(
+        &self,
+        conversation_id: &str,
+        publish_marker: bool,
+    ) -> Result<Option<(ReplayEpochSnapshot, ReplayEpochContext)>> {
+        self.inspect_replay_epoch_at_boundary_locked(conversation_id, publish_marker, false)
+    }
+
+    /// Validates replay authority read-only after authenticating the exact
+    /// interrupted suffix owner under the same conversation lease.
+    pub(super) fn inspect_replay_epoch_during_recovery_locked(
+        &self,
+        conversation_id: &str,
+        interrupted: bool,
+    ) -> Result<Option<(ReplayEpochSnapshot, ReplayEpochContext)>> {
+        self.inspect_replay_epoch_at_boundary_locked(conversation_id, false, interrupted)
+    }
+
+    /// Loads the same typed authority for ordinary replay and checked recovery.
+    fn inspect_replay_epoch_at_boundary_locked(
+        &self,
+        conversation_id: &str,
+        publish_marker: bool,
+        interrupted: bool,
+    ) -> Result<Option<(ReplayEpochSnapshot, ReplayEpochContext)>> {
         let Some(bytes) = self.read_replay_manifest_bytes(conversation_id)? else {
             return Ok(None);
         };
@@ -1221,23 +1254,28 @@ impl AgentTranscriptStore {
             .collect();
         let copy_backing = envelope.read_escrow_payloads(&directory, &current, true)?;
         if let Some(cut) = &envelope.manifest.archive_cut {
-            cut.verify_archived(
-                self,
-                conversation_id,
-                envelope
-                    .manifest
-                    .source_escrow
-                    .as_deref()
-                    .unwrap_or_default(),
-            )?;
+            let escrow = envelope
+                .manifest
+                .source_escrow
+                .as_deref()
+                .unwrap_or_default();
+            if interrupted {
+                cut.verify_archived_during_recovery(self, conversation_id, escrow)?;
+            } else {
+                cut.verify_archived(self, conversation_id, escrow)?;
+            }
         }
         let checkpoint = owner
             .checkpoint()
             .map_err(context_error)?
             .with_stable_records(envelope.manifest.checkpoint.stable_records().to_vec())
             .map_err(context_error)?;
-        self.require_compaction_epoch_locked(conversation_id)?;
-        sync_directory(&directory)?;
+        if publish_marker {
+            self.require_compaction_epoch_locked(conversation_id)?;
+            sync_directory(&directory)?;
+        } else if !self.compaction_epoch_marker_is_committed(conversation_id)? {
+            return Err(invalid("required replay authority marker is missing"));
+        }
         let snapshot = ReplayEpochSnapshot {
             root: self.root.clone(),
             conversation_id: conversation_id.to_owned(),
@@ -1461,6 +1499,7 @@ impl AgentTranscriptStore {
         mut hook: impl FnMut(Phase) -> Result<()>,
     ) -> Result<ReplayEpochIdentity> {
         let manifest = &proposal.envelope.manifest;
+        self.require_no_startup_refusal(&manifest.conversation_id)?;
         let current = self.read_replay_envelope_locked(&manifest.conversation_id)?;
         let exact_retry = current
             .as_ref()
@@ -1591,6 +1630,7 @@ impl AgentTranscriptStore {
             }
         }
         self.recover_accounted_appends_for_replay_locked(&manifest.conversation_id, lease)?;
+        self.check_revalidated_startup_prefix_locked(&manifest.conversation_id)?;
         let rows = match self.replay_archive_tail_locked(
             &manifest.conversation_id,
             &proposal.backing.archive.cut,
@@ -1643,6 +1683,11 @@ impl AgentTranscriptStore {
                     payload::read(&directory, reference)
                 }
             },
+        )?;
+        self.capture_verified_tail_for_publication_locked(
+            &manifest.conversation_id,
+            proposal.backing.archive.cut.through_sequence(),
+            &rows,
         )?;
         self.migrate_replay_archive_layout_locked(&manifest.conversation_id, lease)?;
         let directory = self.ensure_session_dir(&manifest.conversation_id)?;

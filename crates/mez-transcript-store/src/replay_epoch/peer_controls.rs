@@ -18,6 +18,31 @@ impl AgentTranscriptStore {
         controls: impl Iterator<Item = &'a TranscriptEntry>,
         proposed_sources: impl Iterator<Item = &'a TranscriptEntry>,
     ) -> Result<()> {
+        self.check_peer_control_sources_locked(conversation, controls, proposed_sources, None)
+    }
+
+    /// Preflights accepted controls without altering replay authority. An
+    /// interrupted cut must already be authenticated against its exact receipt
+    /// under this same conversation lease.
+    pub(crate) fn check_startup_peer_control_sources_locked<'a>(
+        &self,
+        conversation: &str,
+        rows: impl Iterator<Item = &'a TranscriptEntry> + Clone,
+        interrupted: bool,
+    ) -> Result<()> {
+        self.check_peer_control_sources_locked(conversation, rows.clone(), rows, Some(interrupted))
+    }
+
+    /// Shares source qualification between live append and startup preflight.
+    /// A startup read never upgrades replay authority or reads an unfinished
+    /// physical suffix as an original source.
+    fn check_peer_control_sources_locked<'a>(
+        &self,
+        conversation: &str,
+        controls: impl Iterator<Item = &'a TranscriptEntry>,
+        proposed_sources: impl Iterator<Item = &'a TranscriptEntry>,
+        startup_interrupted: Option<bool>,
+    ) -> Result<()> {
         let mut requested = BTreeSet::new();
         let mut rows = Vec::new();
         for row in controls.filter(|row| row.role == TranscriptRole::System) {
@@ -45,21 +70,24 @@ impl AgentTranscriptStore {
             }
             Ok(())
         };
-        if let Some(originals) = self.sealed_occurrences(conversation, &requested)? {
+        let mut scan = |file: &mut dyn std::io::Read| {
+            let mut checked = Ok(());
+            Self::visit_validated_transcript(conversation, file, |row| {
+                if checked.is_ok() {
+                    checked = select(&row);
+                }
+            })?;
+            checked
+        };
+        if startup_interrupted == Some(true) {
+            scan(&mut self.revalidation_committed_reader(conversation)?)?;
+        } else if let Some(originals) = self.sealed_occurrences(conversation, &requested)? {
             for row in originals {
                 select(&row)?;
             }
         } else {
             match self.history_reader(conversation) {
-                Ok(file) => {
-                    let mut checked = Ok(());
-                    Self::visit_validated_transcript(conversation, file, |row| {
-                        if checked.is_ok() {
-                            checked = select(&row);
-                        }
-                    })?;
-                    checked?;
-                }
+                Ok(mut file) => scan(&mut file)?,
                 Err(error) if error.kind() == crate::TranscriptStoreErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
@@ -75,6 +103,9 @@ impl AgentTranscriptStore {
         })?;
         let mut snapshot = if requested.is_subset(&found) {
             None
+        } else if let Some(interrupted) = startup_interrupted {
+            self.inspect_replay_epoch_during_recovery_locked(conversation, interrupted)?
+                .map(|(snapshot, _)| snapshot)
         } else {
             self.replay_epoch_snapshot_locked(conversation)?
         };

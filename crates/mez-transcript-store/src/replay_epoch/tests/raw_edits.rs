@@ -75,6 +75,365 @@ pub(super) fn saved_raw() -> (Fixture, mez_agent::TranscriptEntry) {
     (fixture, rows[1].clone())
 }
 
+/// Bind the fixture's actual saved checkpoint and return its refusal digest.
+fn bind_refused_checkpoint(fixture: &Fixture, frontier: u64) -> String {
+    let mut record = crate::tests::agent_session_metadata("$1", CID);
+    record.transcript_entries = frontier;
+    let records = [record];
+    fixture
+        .store
+        .save_agent_session_metadata("$1", &records)
+        .unwrap();
+    let backup = fixture
+        .store
+        .preserve_refused_startup_metadata("$1", &records, &[CID].into_iter().collect())
+        .unwrap();
+    backup
+        .file_stem()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .rsplit('-')
+        .next()
+        .unwrap()
+        .to_owned()
+}
+
+/// Verify the exact saved checkpoint and its original source.
+fn revalidate(fixture: &Fixture, frontier: u64) {
+    let digest = bind_refused_checkpoint(fixture, frontier);
+    assert_eq!(
+        fixture
+            .store
+            .revalidate_refused_conversation("$1", CID, &digest)
+            .unwrap(),
+        frontier
+    );
+}
+
+/// A verified refusal does not make ordinary typed history decode already
+/// covered RAW. Cold cross-session adoption still audits the bound originals.
+#[test]
+fn revalidated_typed_history_keeps_no_receipt_reads_bounded() {
+    use crate::store::REVALIDATION_ROW_DECODES;
+
+    let (fixture, _) = saved_raw();
+    revalidate(&fixture, 3);
+    let store = AgentTranscriptStore::new(&fixture.root);
+    assert!(!store.has_unsettled_append_receipts(CID).unwrap());
+    for _ in 0..2 {
+        let strict_before = REVALIDATION_ROW_DECODES.with(|count| count.get());
+        let tail_before = cursor::TAIL_ROW_DECODES.with(|count| count.get());
+        let replay = store
+            .conversation_replay_snapshot(CID, &[], |_| None)
+            .unwrap();
+        assert_eq!(replay.replay.unwrap().covered_archive_frontier(), 3);
+        assert!(replay.view.committed.is_empty());
+        assert_eq!(
+            REVALIDATION_ROW_DECODES.with(|count| count.get()),
+            strict_before
+        );
+        assert_eq!(
+            cursor::TAIL_ROW_DECODES.with(|count| count.get()),
+            tail_before
+        );
+    }
+    let strict_before = REVALIDATION_ROW_DECODES.with(|count| count.get());
+    AgentTranscriptStore::new(&fixture.root)
+        .lock_direct_resume_replay_snapshot(CID)
+        .unwrap();
+    assert_eq!(
+        REVALIDATION_ROW_DECODES.with(|count| count.get()) - strict_before,
+        3
+    );
+}
+
+/// A settled row can retain its original ordinary receipt. A checked typed
+/// read needs its exact indexed image, not a lifetime audit or a synthetic ACK.
+#[test]
+fn revalidated_typed_history_keeps_complete_receipt_reads_bounded() {
+    use crate::store::REVALIDATION_ROW_DECODES;
+
+    let (fixture, _) = saved_raw();
+    revalidate(&fixture, 3);
+    let batch =
+        crate::TranscriptAppendBatch::owned_rows(fixture.store.inspect(CID).unwrap()).unwrap();
+    fixture
+        .store
+        .accept_transcript_append_receipt(&batch, 7)
+        .unwrap();
+    let store = AgentTranscriptStore::new(&fixture.root);
+    let before = REVALIDATION_ROW_DECODES.with(|count| count.get());
+    for _ in 0..2 {
+        let replay = store
+            .conversation_replay_snapshot(CID, &[], |_| None)
+            .unwrap();
+        assert_eq!(replay.replay.unwrap().covered_archive_frontier(), 3);
+        assert!(replay.view.committed.is_empty());
+        assert!(store.has_unsettled_append_receipts(CID).unwrap());
+    }
+    assert_eq!(REVALIDATION_ROW_DECODES.with(|count| count.get()), before);
+}
+
+/// Retain an exact row-only receipt for a new fact outside the typed cut.
+fn saved_raw_with_row_only_receipt() -> (Fixture, mez_agent::TranscriptEntry) {
+    let (fixture, mut row) = saved_raw();
+    row.sequence = 4;
+    let (_, mut owner) = load(&fixture);
+    owner
+        .append_fact("arrival", "original receipt tail")
+        .unwrap();
+    let event = owner.context().chronology().last().unwrap();
+    let semantic = Event::prompt_boundary_with_event_sequence(
+        event.block().source,
+        event.sequence().get(),
+        &event.block().label,
+        &event.block().content,
+    )
+    .unwrap();
+    row.content = Record::new(semantic, event.record(), None)
+        .unwrap()
+        .to_transcript_content()
+        .unwrap();
+    fixture
+        .store
+        .accept_append_receipt(std::slice::from_ref(&row), 7)
+        .unwrap();
+    (fixture, row)
+}
+
+/// Row-only repair must preserve original images for the part of the verified
+/// prefix a model read still consumes. Neither an exact warm cache hit nor a
+/// valid rewrite of the tail may substitute different verified bytes.
+#[test]
+fn revalidated_typed_history_verifies_consumed_row_only_tail() {
+    use crate::store::REVALIDATION_ROW_DECODES;
+
+    let (fixture, mut row) = saved_raw_with_row_only_receipt();
+    revalidate(&fixture, 4);
+    let store = AgentTranscriptStore::new(&fixture.root);
+    assert!(!store.has_unsettled_append_receipts(CID).unwrap());
+    let before = REVALIDATION_ROW_DECODES.with(|count| count.get());
+    for _ in 0..2 {
+        let replay = store
+            .conversation_replay_snapshot(CID, &[], |_| None)
+            .unwrap();
+        assert_eq!(replay.replay.unwrap().covered_archive_frontier(), 3);
+        assert_eq!(replay.view.committed, [row.clone()]);
+    }
+    let raw = store.transcript_path(CID).unwrap();
+    let mut bytes = fs::read(&raw).unwrap();
+    let old = crate::encoding::encode_transcript_entry(&row).unwrap();
+    assert!(bytes.ends_with(format!("{old}\n").as_bytes()));
+    bytes.truncate(bytes.len() - old.len() - 1);
+    row.created_at_unix_seconds += 1;
+    bytes.extend_from_slice(
+        crate::encoding::encode_transcript_entry(&row)
+            .unwrap()
+            .as_bytes(),
+    );
+    bytes.push(b'\n');
+    fs::write(raw, bytes).unwrap();
+    let error = store
+        .conversation_replay_snapshot(CID, &[], |_| None)
+        .err()
+        .expect("changed verified row must refuse replay");
+    assert!(
+        error.to_string().contains("selected row image changed"),
+        "{error}"
+    );
+    assert_eq!(REVALIDATION_ROW_DECODES.with(|count| count.get()), before);
+}
+
+/// If verification became visible but retirement did not run, a cold startup
+/// retry must still check the verified post-cut image before dropping the only
+/// retained receipt. Healthy evidence settles exactly once; a missing image
+/// refuses locally without changing RAW or discarding the original receipt.
+#[test]
+fn verified_typed_startup_retry_requires_tail_images_before_receipt_retirement() {
+    for lose_image in [false, true] {
+        let (fixture, row) = saved_raw_with_row_only_receipt();
+        let digest = bind_refused_checkpoint(&fixture, 4);
+        fixture.store.fail_active_metadata_phase_for_tests(9);
+        assert!(
+            fixture
+                .store
+                .revalidate_refused_conversation("$1", CID, &digest)
+                .is_err()
+        );
+        let store = AgentTranscriptStore::new(&fixture.root);
+        assert_eq!(store.revalidated_startup_frontier(CID).unwrap(), Some(4));
+        let receipts = store.pending_append_receipts().unwrap();
+        assert_eq!(receipts, vec![vec![row.clone()]]);
+        let raw = store.transcript_path(CID).unwrap();
+        let original = fs::read(&raw).unwrap();
+        if lose_image {
+            let db = rusqlite::Connection::open(fixture.root.join(CID).join("row-origins.sqlite3"))
+                .unwrap();
+            assert_eq!(
+                db.execute("DELETE FROM row_digests WHERE sequence = '4'", [])
+                    .unwrap(),
+                1
+            );
+        }
+        let failures = store
+            .recover_scoped_append_receipts_for_startup(
+                "$1",
+                &[(CID, 4)].into_iter().collect(),
+                Default::default(),
+            )
+            .unwrap();
+        if lose_image {
+            assert!(
+                failures[CID]
+                    .to_string()
+                    .contains("required verified startup tail image is missing"),
+                "{failures:?}"
+            );
+            assert_eq!(store.pending_append_receipts().unwrap(), receipts);
+        } else {
+            assert!(failures.is_empty(), "{failures:?}");
+            assert!(!store.has_unsettled_append_receipts(CID).unwrap());
+            let replay = store
+                .conversation_replay_snapshot(CID, &[], |_| None)
+                .unwrap();
+            assert_eq!(replay.view.committed, [row]);
+        }
+        assert_eq!(fs::read(raw).unwrap(), original);
+    }
+}
+
+/// A new exact receipt is not authority to replace an older missing image.
+/// Neither row-only nor accounted recovery may mutate RAW or retire evidence
+/// before validating the original post-cut images of the verified prefix.
+#[test]
+fn verified_typed_startup_checks_old_tail_before_later_receipt_writes() {
+    for accounted in [false, true] {
+        let (fixture, mut row) = saved_raw_with_row_only_receipt();
+        revalidate(&fixture, 4);
+        row.sequence = 5;
+        row.content = "ordinary non-model audit metadata".into();
+        if accounted {
+            let batch = crate::TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+            fixture
+                .store
+                .accept_transcript_append_receipt(&batch, 8)
+                .unwrap();
+        } else {
+            fixture
+                .store
+                .accept_append_receipt(std::slice::from_ref(&row), 8)
+                .unwrap();
+        }
+        let store = AgentTranscriptStore::new(&fixture.root);
+        let raw = store.transcript_path(CID).unwrap();
+        let original = fs::read(&raw).unwrap();
+        let receipts = store.pending_append_receipts().unwrap();
+        assert_eq!(receipts, vec![vec![row]]);
+        let db_path = fixture.root.join(CID).join("row-origins.sqlite3");
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        assert_eq!(
+            db.execute("DELETE FROM row_digests WHERE sequence = '4'", [])
+                .unwrap(),
+            1
+        );
+        drop(db);
+
+        let failures = store
+            .recover_scoped_append_receipts_for_startup(
+                "$1",
+                &[(CID, 5)].into_iter().collect(),
+                Default::default(),
+            )
+            .unwrap();
+        assert!(
+            failures.get(CID).is_some_and(|error| error
+                .to_string()
+                .contains("required verified startup tail image is missing")),
+            "accounted={accounted}: {failures:?}"
+        );
+        assert_eq!(store.revalidated_startup_frontier(CID).unwrap(), Some(4));
+        assert_eq!(store.pending_append_receipts().unwrap(), receipts);
+        assert_eq!(fs::read(raw).unwrap(), original);
+        let db = rusqlite::Connection::open(db_path).unwrap();
+        let present: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM row_digests WHERE sequence IN ('4', '5'))",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!present, "accounted={accounted}");
+    }
+}
+
+/// A committed typed epoch remains authoritative during settlement of an
+/// interrupted sealed suffix. Its manifest and covered cut stay unchanged.
+#[test]
+fn startup_recovers_interrupted_sealed_append_after_typed_epoch() {
+    let (fixture, mut row) = saved_raw();
+    let manifest = fixture.root.join(CID).join(MANIFEST_NAME);
+    let original_epoch = fs::read(&manifest).unwrap();
+    let expected_identity = load(&fixture).0;
+    row.role = mez_agent::TranscriptRole::Assistant;
+    let append = |first: u64, last| {
+        crate::TranscriptAppendBatch::owned_rows(
+            (first..=last)
+                .map(|sequence| {
+                    let mut row = row.clone();
+                    row.sequence = sequence;
+                    row.content = format!("ordinary tail {sequence}");
+                    row
+                })
+                .collect(),
+        )
+        .unwrap()
+    };
+    let prefix = append(4, 128);
+    fixture
+        .store
+        .commit_accounted_transcript_batch(&prefix, 2)
+        .unwrap();
+    revalidate(&fixture, 128);
+    let suffix = append(129, 129);
+    fixture.store.fail_transcript_append_before_sync();
+    assert!(
+        fixture
+            .store
+            .commit_accounted_transcript_batch(&suffix, 3)
+            .is_err()
+    );
+    let reopened = AgentTranscriptStore::new(&fixture.root);
+    assert_eq!(
+        reopened.inspect(CID).unwrap_err().kind(),
+        crate::TranscriptStoreErrorKind::Conflict
+    );
+    for _ in 0..2 {
+        let reopened = AgentTranscriptStore::new(&fixture.root);
+        let failures = reopened
+            .recover_scoped_append_receipts_for_startup(
+                "$1",
+                &[(CID, 129)].into_iter().collect(),
+                Default::default(),
+            )
+            .unwrap();
+        assert!(failures.is_empty(), "{failures:?}");
+        let rows = reopened.inspect(CID).unwrap();
+        assert_eq!(rows.len(), 129);
+        assert_eq!(rows.last(), suffix.entries().last());
+        assert!(!reopened.has_unsettled_append_receipts(CID).unwrap());
+        assert_eq!(fs::read(&manifest).unwrap(), original_epoch);
+        assert_eq!(
+            reopened
+                .load_replay_epoch(CID, super::prefix())
+                .unwrap()
+                .unwrap()
+                .0,
+            expected_identity
+        );
+    }
+}
+
 /// Replay can reuse decoded durable rows only after reading their exact bytes.
 /// Pending overlap, epoch ownership and physical corruption stay independent.
 #[test]

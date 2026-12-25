@@ -44,6 +44,7 @@ pub struct TranscriptStoreError {
     message: String,
     io_kind: Option<io::ErrorKind>,
     raw_row_decode: bool,
+    summary_decode: bool,
     /// Set when the exact failure happened before any durable write became
     /// visible, so the same immutable original batch may be retried once.
     local_transcript_precommit_retryable: bool,
@@ -64,6 +65,7 @@ impl TranscriptStoreError {
             message: message.into(),
             io_kind: None,
             raw_row_decode: false,
+            summary_decode: false,
             local_transcript_precommit_retryable: false,
             ordinary_append_stage: None,
             recovered_prior_history: false,
@@ -93,6 +95,16 @@ impl TranscriptStoreError {
 
     pub(super) fn is_raw_row_decode(&self) -> bool {
         self.raw_row_decode
+    }
+
+    /// Distinguishes a malformed derived summary from a namespace or I/O failure.
+    pub(super) fn mark_summary_decode(mut self) -> Self {
+        self.summary_decode = true;
+        self
+    }
+
+    pub(super) fn is_summary_decode(&self) -> bool {
+        self.summary_decode
     }
 
     /// Prepends one caller-supplied context label to the diagnostic.
@@ -131,6 +143,7 @@ impl TranscriptStoreError {
             message: message.into(),
             io_kind,
             raw_row_decode: false,
+            summary_decode: false,
             local_transcript_precommit_retryable: false,
             ordinary_append_stage: None,
             recovered_prior_history: false,
@@ -222,6 +235,7 @@ impl From<io::Error> for TranscriptStoreError {
             message: error.to_string(),
             io_kind: Some(error.kind()),
             raw_row_decode: false,
+            summary_decode: false,
             local_transcript_precommit_retryable: false,
             ordinary_append_stage: None,
             recovered_prior_history: false,

@@ -158,7 +158,7 @@ impl AgentTranscriptStore {
         &self,
         cid: &str,
         proposals: impl Iterator<Item = (String, &'a [TranscriptEntry])>,
-    ) -> Result<Option<(u64, String)>> {
+    ) -> Result<Option<(u64, String, u64)>> {
         let directory = self.session_dir_for(cid)?;
         let Some(db) = open(&directory)? else {
             return Ok(None);
@@ -168,18 +168,27 @@ impl AgentTranscriptStore {
         };
         let file = verified_file(&directory, cid, true)?.ok_or_else(conflict)?;
         let cut = Cut::read(&db, cid, &directory, &file)?;
-        let mut found = false;
+        let mut published = None;
         for (id, entries) in proposals {
             if !cut.verify_span(&db, &file, cid, entries.iter())? {
                 return Err(conflict());
             }
             if id == owner {
-                check(&cut, &file, entries, &owner, expected)?;
-                found = true;
+                let mut present = check(&cut, &file, entries, &owner, expected)?;
+                let mut complete = cut.count;
+                for row in entries.iter().filter(|row| row.sequence > cut.count) {
+                    let bytes = encode_transcript_entry(row)?.len() as u64 + 1;
+                    let Some(remaining) = present.checked_sub(bytes) else {
+                        break;
+                    };
+                    present = remaining;
+                    complete = row.sequence;
+                }
+                published = Some(complete);
             }
         }
-        found
-            .then_some(Some((cut.count, owner)))
+        published
+            .map(|complete| Some((cut.count, owner, complete)))
             .ok_or_else(conflict)
     }
 

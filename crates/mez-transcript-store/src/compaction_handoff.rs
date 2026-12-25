@@ -317,7 +317,7 @@ impl AgentTranscriptStore {
             }
             Err(error) => return Err(error),
         };
-        self.validate_terminal_handoff_rows(conversation_id, &entries)
+        self.validate_terminal_handoff_rows(conversation_id, &entries, None)
     }
 
     /// Gives canonical replay the same checked rows used for handoff validation.
@@ -332,7 +332,7 @@ impl AgentTranscriptStore {
         }
         match self.read_cached_legacy_replay_rows(conversation_id) {
             Ok(entries) => {
-                self.validate_terminal_handoff_rows(conversation_id, &entries)?;
+                self.validate_terminal_handoff_rows(conversation_id, &entries, None)?;
                 Ok(Some(entries))
             }
             Err(_) => {
@@ -342,10 +342,13 @@ impl AgentTranscriptStore {
         }
     }
 
-    fn validate_terminal_handoff_rows(
+    /// Validates original terminal coverage; interrupted replay supplies the
+    /// epoch already checked against its authenticated committed rows.
+    pub(super) fn validate_terminal_handoff_rows(
         &self,
         conversation_id: &str,
         entries: &[TranscriptEntry],
+        checked_epoch: Option<Option<&AgentCompactionEpoch>>,
     ) -> Result<()> {
         for entry in entries {
             if entry.role != TranscriptRole::System {
@@ -366,7 +369,10 @@ impl AgentTranscriptStore {
                     ))
                 })?;
             handoff.validate()?;
-            let mut previous = self.read_compaction_epoch_unmigrated(conversation_id)?;
+            let mut previous = match checked_epoch {
+                Some(epoch) => epoch.cloned(),
+                None => self.read_compaction_epoch_unmigrated(conversation_id)?,
+            };
             if let Some(epoch) = previous.as_mut()
                 && epoch.version == 3
             {

@@ -230,6 +230,22 @@ impl AgentTranscriptStore {
         &self,
         receipts: &[StoredReceipt],
     ) -> Result<()> {
+        self.preflight_initial_projection_receipts_inner(receipts, true)
+    }
+
+    /// Checks a single conversation's inventory under its existing lease.
+    pub(super) fn preflight_initial_projection_receipts_locked(
+        &self,
+        receipts: &[StoredReceipt],
+    ) -> Result<()> {
+        self.preflight_initial_projection_receipts_inner(receipts, false)
+    }
+
+    fn preflight_initial_projection_receipts_inner(
+        &self,
+        receipts: &[StoredReceipt],
+        acquire_lease: bool,
+    ) -> Result<()> {
         let mut projections = BTreeMap::new();
         for (_, receipt, rows) in receipts {
             let payload = (
@@ -253,7 +269,9 @@ impl AgentTranscriptStore {
         // cause any recovery writer, including another conversation, to run.
         for (_, receipt, _) in receipts {
             if require_supported_initial_projection(receipt.compaction_epoch.as_ref()).is_err() {
-                let _lease = self.acquire_conversation_lock(&receipt.conversation_id)?;
+                let _lease = acquire_lease
+                    .then(|| self.acquire_conversation_lock(&receipt.conversation_id))
+                    .transpose()?;
                 if self
                     .verify_missing_append_receipt(&receipt.batch()?)
                     .is_err()
@@ -263,7 +281,9 @@ impl AgentTranscriptStore {
             }
         }
         for (conversation_id, (epoch, initial, accounting, _)) in projections {
-            let _lease = self.acquire_conversation_lock(conversation_id)?;
+            let _lease = acquire_lease
+                .then(|| self.acquire_conversation_lock(conversation_id))
+                .transpose()?;
             if let Some(initial) = initial {
                 self.initial_replay_matches_locked(initial)?;
             } else if self

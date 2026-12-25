@@ -242,6 +242,30 @@ impl AgentTranscriptStore {
         )
     }
 
+    /// Acquires the original conversation lock without touching archive or
+    /// identity evidence before the operator's checkpoint is qualified.
+    pub(super) fn acquire_startup_revalidation_lock(&self, conversation: &str) -> Result<File> {
+        let file = self.open_conversation_lock(conversation)?;
+        let start = std::time::Instant::now();
+        loop {
+            match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => {
+                    self.check_acquired_conversation_lock(conversation, &file)?;
+                    return Ok(file);
+                }
+                Err(rustix::io::Errno::WOULDBLOCK) if start.elapsed().as_secs() < 2 => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(rustix::io::Errno::WOULDBLOCK) => {
+                    return Err(TranscriptStoreError::conflict(
+                        "startup revalidation conversation lock timed out",
+                    ));
+                }
+                Err(error) => return Err(std::io::Error::from(error).into()),
+            }
+        }
+    }
+
     /// Interruptible acquisition only; once held, recovery and the checked
     /// read run under the original lease without interruption.
     pub(super) fn acquire_cancellable_conversation_lock(
@@ -901,6 +925,7 @@ impl AgentTranscriptStore {
                 let _ = self.remove_session_title_mirror(conversation_id);
                 self.note_session_title_mirror_deleted(conversation_id);
                 catalog::delete(self, conversation_id)?;
+                self.retire_deleted_startup_refusal_locked(conversation_id)?;
             }
             ArchiveRecoveryOperation::PromoteLegacy => {
                 self.upsert_catalog_from_active_files(conversation_id)?;

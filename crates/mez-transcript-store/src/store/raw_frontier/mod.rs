@@ -434,6 +434,42 @@ pub(super) fn verified_file(directory: &Path, cid: &str, recovery: bool) -> Resu
 }
 
 impl AgentTranscriptStore {
+    /// Opens only the sealed committed cut after the caller has preflighted
+    /// the exact receipt that owns any bytes beyond it, under the same lease.
+    pub(crate) fn revalidation_committed_reader(&self, cid: &str) -> Result<std::io::Take<File>> {
+        let directory = self.session_dir_for(cid)?;
+        let db = open(&directory)?.ok_or_else(conflict)?;
+        let file = verified_file(&directory, cid, true)?.ok_or_else(conflict)?;
+        let end = Cut::read(&db, cid, &directory, &file)?.end;
+        Ok(file.take(end))
+    }
+
+    /// Selects a typed replay boundary inside the already authenticated cut.
+    /// The caller has checked the interrupted suffix owner under the same lease.
+    pub(crate) fn revalidation_archive_boundary(
+        &self,
+        cid: &str,
+        through: u64,
+        offset: u64,
+    ) -> Result<File> {
+        let directory = self.session_dir_for(cid)?;
+        let db = open(&directory)?.ok_or_else(conflict)?;
+        let file = verified_file(&directory, cid, true)?.ok_or_else(conflict)?;
+        let cut = Cut::read(&db, cid, &directory, &file)?;
+        let end = if through == 0 {
+            0
+        } else {
+            let (start, bytes) = cut
+                .read_frame(&db, &file, through, false)?
+                .ok_or_else(conflict)?;
+            start.checked_add(bytes.len() as u64).ok_or_else(conflict)?
+        };
+        if through > cut.count || offset > cut.end || end != offset {
+            return Err(conflict());
+        }
+        Ok(file)
+    }
+
     /// Reconstructs a converted conversation's frame offsets and proof nodes.
     /// Returns false for legacy history. Never repairs or adopts RAW, missing
     /// placement, a lost frontier or an interrupted writer's suffix.

@@ -160,12 +160,16 @@ pub(super) fn initialize_with_initial_bindings(
 
     let mut refusals = BTreeMap::new();
     if !marker.try_exists()? {
-        let candidates =
-            store.catalog_migration_candidates_with_initial_bindings(eligible, &mut refusals)?;
+        let mut deferred = BTreeSet::new();
+        let candidates = store.catalog_migration_candidates_with_initial_bindings(
+            eligible,
+            &mut refusals,
+            &mut deferred,
+        )?;
         mutation::replace_all(&mut connection, &candidates, now_unix_seconds)?;
         set_catalog_permissions(store)?;
         let _ = quarantine_unrestorable_legacy_subagents(store, &connection, &BTreeSet::new())?;
-        if refusals.is_empty() {
+        if refusals.is_empty() && deferred.is_empty() {
             write_migration_marker(store)?;
         }
     }

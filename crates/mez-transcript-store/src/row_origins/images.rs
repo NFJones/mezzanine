@@ -191,8 +191,38 @@ impl AgentTranscriptStore {
                 ));
             }
         }
+        self.capture_checked_descriptive_images_locked(conversation, rows)
+    }
+
+    /// Records missing full-field images of rows already independently proved
+    /// by the checked startup repair. The caller holds the same lease through
+    /// source preflight, settlement and proof publication. This neither moves
+    /// the typed cut nor publishes original append or execution accounting.
+    pub(crate) fn capture_verified_tail_images_locked(
+        &self,
+        conversation: &str,
+        rows: &[TranscriptEntry],
+    ) -> Result<()> {
+        let indexed = self.available_indexed_row_origins_locked(conversation, rows)?;
+        if indexed.len() == rows.len() {
+            return Ok(());
+        }
+        let missing = rows
+            .iter()
+            .filter(|row| !indexed.contains_key(&row.sequence))
+            .cloned()
+            .collect::<Vec<_>>();
+        self.capture_checked_descriptive_images_locked(conversation, &missing)
+    }
+
+    /// Materializes only the supplied checked rows' effective identities.
+    fn capture_checked_descriptive_images_locked(
+        &self,
+        conversation: &str,
+        rows: &[TranscriptEntry],
+    ) -> Result<()> {
         let origins = self.transcript_row_origins_locked(conversation, rows)?;
-        // Legacy capture can add previously absent placement. Verify the old
+        // Descriptive capture can add previously absent placement. Verify the old
         // physical generation first, then invalidate atomically with capture.
         self.sealed_reader(conversation)?;
         let mut connection = self.open_row_origins_locked(conversation)?;

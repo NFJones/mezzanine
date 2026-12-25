@@ -85,6 +85,8 @@ impl AgentTranscriptStore {
         ) -> Result<(AgentContext, Vec<(u64, ContextBlockRecord)>)>,
     ) -> Result<()> {
         let _lease = self.acquire_conversation_lock(conversation)?;
+        self.require_no_startup_refusal(conversation)?;
+        self.check_revalidated_startup_prefix_locked(conversation)?;
         let directory = self.session_dir_path(conversation)?;
         // Grouped wire framing is descriptive source, not an original producer
         // interval or completion witness. The pure import protects all groups;
@@ -214,6 +216,11 @@ impl AgentTranscriptStore {
         // Original row images and costs are descriptive migration state, never
         // authored append receipts or evidence of execution completion.
         self.capture_legacy_prefix_images_locked(conversation, &frozen)?;
+        self.capture_verified_tail_for_publication_locked(
+            conversation,
+            through,
+            &rows[frozen.len()..],
+        )?;
         let escrow::LegacyPrefixSource {
             items,
             mut payloads,

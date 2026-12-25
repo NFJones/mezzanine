@@ -15,8 +15,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::os::unix::fs::MetadataExt;
 use std::{collections::BTreeMap, fs::File, path::PathBuf};
 
-type StoredReceipt = (PathBuf, AppendReceipt, Vec<TranscriptEntry>);
-type ReceiptRowClaims<'a> = BTreeMap<(&'a str, u64), &'a TranscriptEntry>;
+pub(super) type StoredReceipt = (PathBuf, AppendReceipt, Vec<TranscriptEntry>);
+pub(super) type ReceiptRowClaims<'a> = BTreeMap<(&'a str, u64), &'a TranscriptEntry>;
 
 /// Original RAW source and placement connection for one accounted write.
 /// The separate placement descriptor prevents inode reuse during settlement.
@@ -70,7 +70,7 @@ impl PlacementSelection {
 
 /// Checks all retained raw and occurrence claims before any publication. This
 /// pure check is shared by global recovery and one already-locked replay lane.
-fn ordinary_receipt_claims(receipts: &[StoredReceipt]) -> Result<ReceiptRowClaims<'_>> {
+pub(super) fn ordinary_receipt_claims(receipts: &[StoredReceipt]) -> Result<ReceiptRowClaims<'_>> {
     let mut rows = BTreeMap::new();
     let mut origins = BTreeMap::new();
     let mut placements = BTreeMap::new();
@@ -127,9 +127,41 @@ fn ordinary_receipt_claims(receipts: &[StoredReceipt]) -> Result<ReceiptRowClaim
 }
 
 impl AgentTranscriptStore {
+    /// Checks the original committed rows together with the exact receipt
+    /// proposals before recovery may publish or retire any of those rows.
+    pub(super) fn check_receipt_origin_chain_locked(
+        &self,
+        cid: &str,
+        committed: u64,
+        interrupted: bool,
+        receipts: &[StoredReceipt],
+        receipt_covers: impl FnMut(u64) -> bool,
+    ) -> Result<()> {
+        let proposed = receipts
+            .iter()
+            .flat_map(|(_, receipt, rows)| {
+                rows.iter().map(|row| {
+                    let origin = receipt
+                        .row_accounting
+                        .as_ref()
+                        .and_then(|accounting| accounting.origins().get(&row.sequence))
+                        .copied();
+                    (row.sequence, (row, origin))
+                })
+            })
+            .collect();
+        self.check_revalidation_origin_chain_locked(
+            cid,
+            committed,
+            interrupted,
+            receipt_covers,
+            Some(&proposed),
+        )
+    }
+
     /// Reads existing explicit placement and available costs without migration.
     /// Missing overrides are repairable only by an actual retained receipt.
-    fn ordinary_accounting_state_locked(
+    pub(super) fn ordinary_accounting_state_locked(
         &self,
         batch: &TranscriptAppendBatch,
     ) -> Result<BTreeMap<u64, ContextBlockOccurrenceId>> {
@@ -590,7 +622,7 @@ impl AgentTranscriptStore {
             .map(drop)
     }
 
-    fn commit_accounted_locked(
+    pub(super) fn commit_accounted_locked(
         &self,
         batch: &TranscriptAppendBatch,
         receipt: AppendReceipt,
@@ -681,7 +713,8 @@ impl AgentTranscriptStore {
             // Actual off-actor settlement still validates exact archive bytes.
             return Ok(false);
         }
-        let committed_count = if let Some((count, _)) = &pending {
+        self.check_verified_receipt_placements_locked(cid, &receipts, pending.is_some())?;
+        let committed_count = if let Some((count, _, _)) = &pending {
             *count
         } else {
             match self.inspect_claimed_transcript_rows_locked(cid, |sequence| {
@@ -700,6 +733,13 @@ impl AgentTranscriptStore {
         // Preflight every typed initial claim before changing rows or roots.
         // These helpers share this held lease; global preflight would reacquire
         // it and deadlock. Only the exact retained receipt owns partial writes.
+        self.check_receipt_origin_chain_locked(
+            cid,
+            committed_count,
+            pending.is_some(),
+            &receipts,
+            |_| true,
+        )?;
         for (_, receipt, _) in &receipts {
             if receipt.initial_replay_epoch.is_some() {
                 self.check_initial_projection_admission_locked(
@@ -713,7 +753,7 @@ impl AgentTranscriptStore {
             (
                 pending
                     .as_ref()
-                    .is_some_and(|(_, id)| receipt.suffix_owner() != *id),
+                    .is_some_and(|(_, id, _)| receipt.suffix_owner() != *id),
                 receipt.first_sequence,
                 receipt.generation,
             )

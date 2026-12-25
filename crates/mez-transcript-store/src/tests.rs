@@ -1546,7 +1546,7 @@ fn primary_agent_identity_checkpoint_rolls_back_and_preserves_capture() {
 }
 
 /// Builds minimal valid active-session metadata for persistence and migration tests.
-fn agent_session_metadata(
+pub(super) fn agent_session_metadata(
     mezzanine_session_id: &str,
     conversation_id: &str,
 ) -> AgentSessionMetadata {

@@ -288,7 +288,9 @@ impl AgentTranscriptStore {
         // Only an authenticated interrupted writer may precede the normal
         // handoff probe. Strict readers cannot consume its unfinished frame.
         let interrupted = self.sealed_suffix_owner(conversation_id)?.is_some();
-        if interrupted {
+        if interrupted
+            && !self.recover_revalidated_interrupted_prefix_locked(conversation_id, &lease)?
+        {
             self.recover_accounted_appends_for_replay_locked(conversation_id, &lease)?;
         }
         let mut checked_legacy = self.checked_legacy_handoff_rows_locked(conversation_id)?;
@@ -324,6 +326,10 @@ impl AgentTranscriptStore {
             .map(|snapshot| self.replay_cursor_view_locked(conversation_id, snapshot, pending))
             .transpose()?
             .flatten();
+        // Only a successful typed cursor can substitute for a lifetime scan.
+        if cursor_view.is_none() {
+            self.check_revalidated_startup_prefix_locked(conversation_id)?;
+        }
         let mut settled_pending_origins = super::TranscriptRowOrigins::new();
         let mut view = if let Some((view, origins)) = cursor_view {
             settled_pending_origins = origins;
@@ -436,12 +442,32 @@ impl AgentTranscriptStore {
         conversation_id: &str,
         required_archive: bool,
     ) -> Result<ResumeReplaySnapshot> {
+        self.lock_resume_replay_snapshot_impl(conversation_id, required_archive, false)
+    }
+
+    /// Captures an explicit resume source only when its committed chronology
+    /// covers current checkpoint and receipt evidence without settling either.
+    pub fn lock_direct_resume_replay_snapshot(
+        &self,
+        conversation_id: &str,
+    ) -> Result<ResumeReplaySnapshot> {
+        self.lock_resume_replay_snapshot_impl(conversation_id, false, true)
+    }
+
+    /// Shares the source lease and replay checks without imposing explicit
+    /// adoption's cross-session inventory check on automatic restore.
+    fn lock_resume_replay_snapshot_impl(
+        &self,
+        conversation_id: &str,
+        required_archive: bool,
+        direct: bool,
+    ) -> Result<ResumeReplaySnapshot> {
         self.require_no_startup_refusal(conversation_id)?;
         let (lease, presentation_entries, _) = self.lock_presentation_snapshot(conversation_id)?;
         self.require_no_startup_refusal(conversation_id)?;
+        self.check_revalidated_startup_prefix_locked(conversation_id)?;
+        let revalidated_frontier = self.revalidated_startup_frontier(conversation_id)?;
         self.check_replay_compatibility_locked(conversation_id)?;
-        self.validate_terminal_compaction_handoffs_locked(conversation_id)?;
-        let replay = self.replay_epoch_snapshot_locked(conversation_id)?;
         let logical_high_water = match self.validate_restored_transcript(conversation_id) {
             Ok(count) => count,
             Err(error)
@@ -453,11 +479,36 @@ impl AgentTranscriptStore {
             }
             Err(error) => return Err(error),
         };
+        self.check_revalidation_origins_locked(conversation_id, logical_high_water, false, |_| {
+            true
+        })?;
+        if direct {
+            self.check_recovery_summary_frontier_locked(conversation_id, logical_high_water)?;
+            if self.has_checkpoint_beyond_resume_locked(conversation_id, logical_high_water)? {
+                return Err(TranscriptStoreError::conflict(
+                    "saved conversation is shorter than a current session checkpoint; recover it in the owning session before resuming",
+                ));
+            }
+            self.check_direct_resume_receipts_locked(conversation_id, logical_high_water)?;
+        }
+        if let Some(required) = revalidated_frontier
+            && logical_high_water < required
+        {
+            return Err(TranscriptStoreError::conflict(
+                "revalidated archive no longer meets its saved checkpoint frontier; repair the source or use /new",
+            ));
+        }
         // A typed authority owns retained membership independently of physical
         // row counts. Reuse its checked cut for counters; never decode that
         // manifest as a legacy prefix or infer its head from the pane count.
-        let prefix = match replay {
-            Some(replay) => replay.covered_archive_frontier(),
+        self.validate_terminal_compaction_handoffs_locked(conversation_id)?;
+        let prefix = match self.replay_epoch_snapshot_locked(conversation_id)? {
+            Some(replay) => {
+                if revalidated_frontier.is_some() {
+                    self.check_revalidated_replay_tail_locked(conversation_id, &replay)?;
+                }
+                replay.covered_archive_frontier()
+            }
             None => self
                 .compaction_epoch_locked(conversation_id)?
                 .map_or(0, |epoch| epoch.through_sequence),
