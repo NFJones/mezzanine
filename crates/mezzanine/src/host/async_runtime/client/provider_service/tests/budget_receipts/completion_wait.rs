@@ -114,6 +114,19 @@ async fn budget_completed_response_search_pane_denial_retains_applied_audit_fail
     Box::pin(qualify(CompletionCase::SearchPaneDenialAuditRefusal)).await;
 }
 
+#[tokio::test]
+async fn budget_completed_response_search_pane_denial_retains_physical_audit_failure() {
+    Box::pin(qualify(
+        CompletionCase::SearchPaneDenialPhysicalAuditFailure,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn budget_completed_response_search_pane_denial_retains_project_write_failure() {
+    Box::pin(qualify(CompletionCase::SearchPaneDenialProjectWriteFailure)).await;
+}
+
 /// A failed memory worker cannot strand a later unstarted issue query.
 #[tokio::test]
 async fn budget_completed_response_search_local_failure_preserves_pane_approval() {
@@ -1597,6 +1610,8 @@ enum CompletionCase {
     SearchWithPaneDenial,
     FailedSearchWithPaneDenial,
     SearchPaneDenialAuditRefusal,
+    SearchPaneDenialPhysicalAuditFailure,
+    SearchPaneDenialProjectWriteFailure,
     SearchLocalFailureWithPaneApproval,
     UnavailableSearchWithPaneRedirect,
     PaneApprovalDetached,
@@ -1966,18 +1981,34 @@ impl crate::integrations::http::AsyncProviderHttpTransport for PaneSearchTranspo
     }
 }
 
+struct SearchPaneCase<'a> {
+    unavailable: bool,
+    success: bool,
+    spawn_conflict: bool,
+    capacity_pane: Option<&'a str>,
+    retry_denial: bool,
+    deny_audit_refused: bool,
+    denial_audit_path: Option<&'a std::path::Path>,
+    deny_project_write_failure: bool,
+}
+
 async fn settle_search_before_pane_approval(
     handle: &crate::host::async_runtime::AsyncRuntimeSessionHandle,
     primary: &mez_core::ids::ClientId,
     store: &crate::storage::token_usage::TokenUsageStore,
     turn: &str,
-    unavailable: bool,
-    success: bool,
-    spawn_conflict: bool,
-    capacity_pane: Option<&str>,
-    retry_denial: bool,
-    deny_audit_refused: bool,
+    case: SearchPaneCase<'_>,
 ) -> std::result::Result<(), String> {
+    let SearchPaneCase {
+        unavailable,
+        success,
+        spawn_conflict,
+        capacity_pane,
+        retry_denial,
+        deny_audit_refused,
+        denial_audit_path,
+        deny_project_write_failure,
+    } = case;
     let pending = pane_approval_control(
         handle,
         primary,
@@ -2104,10 +2135,13 @@ async fn settle_search_before_pane_approval(
             .is_some_and(|message| message.contains("still in flight")),
         "{redirect}"
     );
-    let deny = serde_json::json!({
+    let mut deny = serde_json::json!({
         "approval_id":pane["id"], "decision":"disapprove",
         "idempotency_key":"deny-during-issued-search"
     });
+    if denial_audit_path.is_some() {
+        deny["scope"] = serde_json::json!({"persistence":"project"});
+    }
     let denial = pane_approval_control(handle, primary, "approval/decide", deny.clone()).await;
     assert!(
         denial["error"]["message"]
@@ -2234,6 +2268,63 @@ async fn settle_search_before_pane_approval(
         )
         .await;
         assert_eq!(pending["result"]["approvals"], serde_json::json!([]));
+        if let Some(path) = denial_audit_path {
+            let project_config = path.parent().unwrap().join(".mezzanine/config.toml");
+            assert!(!project_config.exists());
+            // Make only this fixture's destination unwritable after the exact
+            // decision commits. The ordered worker still owns the queued bytes.
+            let result = if deny_project_write_failure {
+                // Reading the uncreated config succeeds at admission. Only
+                // the physical writer touches the obstructed publication lock.
+                let project_dir = project_config.parent().unwrap();
+                std::fs::create_dir_all(project_dir).unwrap();
+                let lock = project_dir.join(".mez-config-write.lock");
+                std::fs::create_dir(&lock).unwrap();
+                let result = run_fixture_bookkeeping(handle, true).await;
+                std::fs::remove_dir(&lock).unwrap();
+                result
+            } else {
+                let original = std::fs::read(path).unwrap();
+                std::fs::remove_file(path).unwrap();
+                std::fs::create_dir(path).unwrap();
+                let result = run_fixture_bookkeeping(handle, true).await;
+                std::fs::remove_dir(path).unwrap();
+                std::fs::write(path, &original).unwrap();
+                result
+            };
+            result.map_err(|error| error.to_string())?;
+            waiting::browser_input(handle, primary, b"/list-agents --all\r").await;
+            waiting::assert_browser_paused(handle, "%1", true).await;
+            waiting::browser_input(handle, primary, b"p").await;
+            waiting::browser_input(handle, primary, b"\x1b").await;
+            settle_external_fixture_bookkeeping(handle)
+                .await
+                .map_err(|error| error.to_string())?;
+            let rows = std::fs::read_to_string(path).unwrap();
+            assert!(
+                !project_config.exists(),
+                "failed persistence installed a project rule"
+            );
+            let applied_denials = rows
+                .lines()
+                .filter(|line| {
+                    let row: serde_json::Value = serde_json::from_str(line).unwrap();
+                    row["event_type"] == "approval"
+                        && row["approval_state"] == "disapprove"
+                        && row["outcome"] == "applied"
+                })
+                .count();
+            assert_eq!(applied_denials, usize::from(deny_project_write_failure));
+            assert_eq!(
+                handle
+                    .provider_turn_state_and_ownership_for_tests(turn)
+                    .await
+                    .unwrap(),
+                (Some(mez_agent::AgentTurnState::Blocked), (false, false)),
+            );
+            assert!(handle.agent_turn_is_running(sibling).await.unwrap());
+            return Ok(());
+        }
         if success {
             settle_external_fixture_bookkeeping(handle)
                 .await
@@ -2887,13 +2978,19 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
         CompletionCase::SearchWithPaneDenial
             | CompletionCase::FailedSearchWithPaneDenial
             | CompletionCase::SearchPaneDenialAuditRefusal
+            | CompletionCase::SearchPaneDenialPhysicalAuditFailure
+            | CompletionCase::SearchPaneDenialProjectWriteFailure
     );
     let deny_audit_refused = mode == CompletionCase::SearchPaneDenialAuditRefusal;
+    let deny_audit_physical_failure = mode == CompletionCase::SearchPaneDenialPhysicalAuditFailure;
+    let deny_project_write_failure = mode == CompletionCase::SearchPaneDenialProjectWriteFailure;
+    let project_denial = deny_audit_physical_failure || deny_project_write_failure;
     let successful_search = mode == CompletionCase::SuccessfulSearchWithPaneApproval
         || local_failure
         || (spawn_conflict && !failed_spawn)
         || shell_conflict
         || deny_audit_refused
+        || project_denial
         || mode == CompletionCase::SearchWithPaneDenial;
     let search_with_pane = mode == CompletionCase::SearchWithPaneApproval
         || unavailable_search
@@ -2931,6 +3028,8 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
             | CompletionCase::SearchWithPaneDenial
             | CompletionCase::FailedSearchWithPaneDenial
             | CompletionCase::SearchPaneDenialAuditRefusal
+            | CompletionCase::SearchPaneDenialPhysicalAuditFailure
+            | CompletionCase::SearchPaneDenialProjectWriteFailure
             | CompletionCase::SearchLocalFailureWithPaneApproval
             | CompletionCase::UnavailableSearchWithPaneRedirect
             | CompletionCase::PaneApprovalDetached
@@ -3289,18 +3388,35 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
         pane.to_string()
     });
     let turn = dispatch.turn.turn_id.clone();
-    if deny_audit_refused {
+    let denial_audit_path = root.0.as_ref().unwrap().join("denial-audit.jsonl");
+    if project_denial {
+        use crate::security::project::{ProjectTrustStore, TrustDecision};
+        let path = root.0.as_ref().unwrap().canonicalize().unwrap();
+        std::fs::create_dir_all(path.join(".git")).unwrap();
+        let mut trust = ProjectTrustStore::default();
+        trust
+            .decide(
+                path.clone(),
+                TrustDecision::Trusted,
+                Some(path.join(".git")),
+            )
+            .unwrap();
+        service.set_project_trust_store(trust, None);
+    }
+    if deny_audit_refused || project_denial {
         use crate::security::audit::{AuditConfig, AuditLog};
         let mut log = AuditLog::new(AuditConfig {
             enabled: true,
-            path: root.0.as_ref().unwrap().join("denial-audit.jsonl"),
+            path: denial_audit_path.clone(),
             hash_chain: false,
             required: true,
         });
-        log.reject_next_applied_disapproval_for_tests();
+        if deny_audit_refused {
+            log.reject_next_applied_disapproval_for_tests();
+        }
         service.set_audit_log(log);
     }
-    let denial_archive = (retry_denial && !deny_audit_refused).then(|| {
+    let denial_archive = (retry_denial && !deny_audit_refused && !project_denial).then(|| {
         service
             .execute_agent_shell_command(&primary, "/log-level verbose")
             .unwrap();
@@ -3834,7 +3950,16 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
                         Box::pin(handle.refresh_held_provider_budget_activity()).await.unwrap();
                         assert!(Box::pin(handle.drain_pane_process_io_side_effects(instance.clone(), 64)).await.unwrap().is_empty());
                         if search_with_pane {
-                            Box::pin(settle_search_before_pane_approval(&handle, &primary, &store, &turn, unavailable_search, successful_search, spawn_conflict || shell_conflict, capacity_pane.as_deref(), retry_denial, deny_audit_refused)).await?;
+                            Box::pin(settle_search_before_pane_approval(&handle, &primary, &store, &turn, SearchPaneCase {
+                                unavailable: unavailable_search,
+                                success: successful_search,
+                                spawn_conflict: spawn_conflict || shell_conflict,
+                                capacity_pane: capacity_pane.as_deref(),
+                                retry_denial,
+                                deny_audit_refused,
+                                denial_audit_path: project_denial.then_some(denial_audit_path.as_path()),
+                                deny_project_write_failure,
+                            })).await?;
                             let pane_effects = Box::pin(handle.drain_pane_process_io_side_effects(instance.clone(), 64)).await.unwrap();
                             for effect in pane_effects {
                                 if let RuntimeSideEffect::PaneProcessIo {
@@ -4940,7 +5065,7 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
         Ok(())
     };
     exit.service.terminate_all_pane_processes().unwrap();
-    if deny_audit_refused && matches!(&exercise, Ok(Ok(_))) {
+    if (deny_audit_refused || project_denial) && matches!(&exercise, Ok(Ok(_))) {
         let retained = exit
             .service
             .retained_completion_execution_for_tests(&turn)
@@ -4958,6 +5083,35 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
                 mez_agent::ActionStatus::Cancelled
             ]
         );
+        let evidence = exit.service.completion_evidence_for_tests(&turn);
+        let settlement = &evidence["completion_settlement"];
+        assert_eq!(settlement["turn_id"], turn);
+        assert_eq!(
+            settlement["required_failures"][0]["stage"],
+            if deny_project_write_failure {
+                "search_pane_denial_rule"
+            } else {
+                "search_pane_denial_approval_audit"
+            }
+        );
+        if project_denial {
+            assert!(
+                !exit.service.config_layers().iter().any(|layer| {
+                    layer.path.as_deref()
+                        == Some(
+                            &denial_audit_path
+                                .parent()
+                                .unwrap()
+                                .join(".mezzanine/config.toml"),
+                        )
+                }),
+                "failed persistence installed a live project rule"
+            );
+            assert_eq!(
+                settlement["required_failures"][0]["error_kind"],
+                "internal_error"
+            );
+        }
         assert!(!exit.service.agent_provider_task_is_pending(&turn));
     }
     if refuse_external_audit && matches!(&exercise, Ok(Ok(_))) {
@@ -5260,6 +5414,8 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
                     | CompletionCase::SearchWithPaneDenial
                     | CompletionCase::FailedSearchWithPaneDenial
                     | CompletionCase::SearchPaneDenialAuditRefusal
+                    | CompletionCase::SearchPaneDenialPhysicalAuditFailure
+                    | CompletionCase::SearchPaneDenialProjectWriteFailure
                     | CompletionCase::SearchLocalFailureWithPaneApproval
                     | CompletionCase::UnavailableSearchWithPaneRedirect
                     | CompletionCase::PaneApprovalDetached

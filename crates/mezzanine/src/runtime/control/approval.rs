@@ -18,6 +18,21 @@ use super::{
 };
 use std::fs;
 
+/// Exact rule and (for project scope) the root captured by the accepted
+/// approval. The completion group owns this until the applied audit returns.
+pub(in crate::runtime) struct DeferredSearchDenialRule {
+    rule: CommandRule,
+    project_root: Option<PathBuf>,
+}
+
+/// The original project proposal is adopted only after its own physical write.
+pub(in crate::runtime) struct ProjectDenialRuleWrite {
+    pub(in crate::runtime) receipt: crate::runtime::persistence::ConfigWriteReceipt,
+    root: PathBuf,
+    prior_layer: Option<String>,
+    updated: String,
+}
+
 impl RuntimeSessionService {
     /// Runs the dispatch runtime approval request operation for this subsystem.
     ///
@@ -200,6 +215,16 @@ impl RuntimeSessionService {
         {
             return runtime_json_rpc_error(&request.id, error.kind(), error.message());
         }
+        let track_denial = request.method == "approval/decide"
+            && request.params.as_deref().is_some_and(|params| {
+                runtime_json_string_field(params, "decision")
+                    .as_deref()
+                    .and_then(runtime_approval_decision_name_to_kind)
+                    == Some(ApprovalDecision::Disapprove)
+                    && runtime_json_string_field(params, "approval_id")
+                        .is_some_and(|id| self.is_group_owned_search_pane_denial(&id))
+            });
+        let mut applied_audit_receipt = None;
         let mut committed_audit_failure = None;
         let mut response = if let Some(audit_log) = self.persistence.audit_log_mut() {
             dispatch_control_request_with_approvals_and_audit(
@@ -209,6 +234,7 @@ impl RuntimeSessionService {
                 self.integration.blocked_approvals_mut(),
                 audit_log,
                 &mut committed_audit_failure,
+                track_denial.then_some(&mut applied_audit_receipt),
             )
         } else {
             dispatch_control_request_with_approvals(
@@ -241,7 +267,8 @@ impl RuntimeSessionService {
                     if let Err(error) = self.settle_decided_blocked_agent_action_with_audit(
                         &approval_id,
                         approval,
-                        Some(error),
+                        Err(error),
+                        None,
                     ) {
                         response =
                             runtime_json_rpc_error(&request.id, error.kind(), error.message());
@@ -252,6 +279,7 @@ impl RuntimeSessionService {
                 // when the dispatcher failed its post-decision audit.
             } else {
                 let mut rule_failure = None;
+                let mut deferred_rule = None;
                 if let Some(rule_decision) = (match decision_kind {
                     Some(ApprovalDecision::Approve) => Some(RuleDecision::Allow),
                     Some(ApprovalDecision::Disapprove) => Some(RuleDecision::Forbid),
@@ -267,12 +295,20 @@ impl RuntimeSessionService {
                         )
                     )
                 {
-                    match self.persist_shell_approval_rule(
-                        approval,
-                        requested_scope
-                            .expect("requested_scope is Some for persisted approval decision"),
-                        rule_decision,
-                    ) {
+                    let scope = requested_scope
+                        .expect("requested_scope is Some for persisted approval decision");
+                    let persistence = if search_pane_denial
+                        && (scope == ApprovalDecisionScopePersistence::Project
+                            || applied_audit_receipt
+                                .as_ref()
+                                .is_some_and(|receipt| !receipt.worker_joined()))
+                    {
+                        self.prepare_shell_approval_rule(approval, scope, rule_decision)
+                            .map(|rule| deferred_rule = rule)
+                    } else {
+                        self.persist_shell_approval_rule(approval, scope, rule_decision)
+                    };
+                    match persistence {
                         Ok(_) => {}
                         Err(error) if search_pane_denial => rule_failure = Some(error),
                         Err(error) => {
@@ -327,8 +363,12 @@ impl RuntimeSessionService {
                     Some(ApprovalDecision::Disapprove | ApprovalDecision::Redirect)
                 ) && let Some(approval) = decided_approval.as_ref()
                 {
-                    let settlement =
-                        self.settle_decided_blocked_agent_action(&approval_id, approval);
+                    let settlement = self.settle_decided_blocked_agent_action_with_audit(
+                        &approval_id,
+                        approval,
+                        Ok(applied_audit_receipt),
+                        deferred_rule,
+                    );
                     if let Some(error) = rule_failure {
                         // The queue decision is committed. Preserve the original
                         // rule error even if settlement latched a separate failure.
@@ -404,9 +444,21 @@ impl RuntimeSessionService {
         persistence: ApprovalDecisionScopePersistence,
         decision: RuleDecision,
     ) -> Result<()> {
+        if let Some(rule) = self.prepare_shell_approval_rule(approval, persistence, decision)? {
+            self.publish_shell_approval_rule(rule)?;
+        }
+        Ok(())
+    }
+
+    fn prepare_shell_approval_rule(
+        &self,
+        approval: &BlockedApprovalRequest,
+        persistence: ApprovalDecisionScopePersistence,
+        decision: RuleDecision,
+    ) -> Result<Option<DeferredSearchDenialRule>> {
         let normalized = normalize_exact_command_text(&approval.action_summary, false);
         let scope = match persistence {
-            ApprovalDecisionScopePersistence::Once => return Ok(()),
+            ApprovalDecisionScopePersistence::Once => return Ok(None),
             ApprovalDecisionScopePersistence::Session => CommandRuleScope::Session,
             ApprovalDecisionScopePersistence::Project => CommandRuleScope::Project,
             ApprovalDecisionScopePersistence::Global => CommandRuleScope::User,
@@ -421,10 +473,95 @@ impl RuntimeSessionService {
             "approval {} for pane {}",
             approval.id, approval.pane_id
         ));
-        if matches!(persistence, ApprovalDecisionScopePersistence::Project) {
-            self.persist_project_shell_approval_rule(approval, &rule)?;
+        let project_root = if matches!(persistence, ApprovalDecisionScopePersistence::Project) {
+            Some(self.validate_project_shell_approval_persistence(approval)?)
         } else {
-            self.permission_policy_mut().add_rule(rule);
+            None
+        };
+        Ok(Some(DeferredSearchDenialRule { rule, project_root }))
+    }
+
+    /// Starts the exact audited project rule, without projecting queued bytes
+    /// as live policy. A competing live-only revision must settle separately.
+    pub(in crate::runtime) fn publish_search_denial_rule(
+        &mut self,
+        proposal: DeferredSearchDenialRule,
+    ) -> Result<Option<ProjectDenialRuleWrite>> {
+        let Some(root) = proposal.project_root else {
+            self.permission_policy_mut().add_rule(proposal.rule);
+            return Ok(None);
+        };
+        self.validate_project_shell_approval_root(&root)?;
+        let path = root.join(".mezzanine/config.toml");
+        let prior_layer = self.project_config_layer_text(&path).map(str::to_owned);
+        let previous = match fs::read_to_string(&path) {
+            Ok(text) => Some(text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        if prior_layer.is_some() && prior_layer != previous {
+            return Err(MezError::conflict(
+                "project config has a different live revision",
+            ));
+        }
+        let updated = append_project_command_rule_text(
+            previous
+                .as_deref()
+                .unwrap_or(crate::config::DEFAULT_PROJECT_CONFIG_TOML),
+            &proposal.rule,
+        )?;
+        if self.persistence.config_uses_adapter() {
+            let receipt =
+                self.persistence
+                    .queue_project_rule_write(path, previous, updated.clone());
+            Ok(Some(ProjectDenialRuleWrite {
+                receipt,
+                root,
+                prior_layer,
+                updated,
+            }))
+        } else {
+            crate::config::publish_private_config_file(
+                &path,
+                Some(previous.as_deref()),
+                Some(&updated),
+            )?;
+            self.upsert_project_config_layer(path, updated, root)?;
+            Ok(None)
+        }
+    }
+
+    pub(in crate::runtime) fn adopt_search_denial_rule(
+        &mut self,
+        write: ProjectDenialRuleWrite,
+    ) -> Result<()> {
+        self.validate_project_shell_approval_root(&write.root)?;
+        let path = write.receipt.path();
+        if self.project_config_layer_text(path) != write.prior_layer.as_deref() {
+            return Err(MezError::conflict(
+                "project config changed before rule adoption",
+            ));
+        }
+        let previous = self.integration.config_layers().to_vec();
+        if let Err(error) =
+            self.upsert_project_config_layer(path.to_owned(), write.updated, write.root)
+        {
+            self.integration.replace_config_layers(previous);
+            let _ = self.restore_runtime_config_layers_without_catalog_freeze();
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(in crate::runtime) fn publish_shell_approval_rule(
+        &mut self,
+        proposal: DeferredSearchDenialRule,
+    ) -> Result<()> {
+        if let Some(project_root) = proposal.project_root {
+            self.validate_project_shell_approval_root(&project_root)?;
+            self.persist_project_shell_approval_rule(project_root, &proposal.rule)?;
+        } else {
+            self.permission_policy_mut().add_rule(proposal.rule);
         }
         Ok(())
     }
@@ -436,10 +573,9 @@ impl RuntimeSessionService {
     /// on duplicated control-flow logic.
     fn persist_project_shell_approval_rule(
         &mut self,
-        approval: &BlockedApprovalRequest,
+        project_root: PathBuf,
         rule: &CommandRule,
     ) -> Result<()> {
-        let project_root = self.validate_project_shell_approval_persistence(approval)?;
         let config_path = project_root.join(".mezzanine/config.toml");
         let parent = config_path.parent().ok_or_else(|| {
             MezError::invalid_args(format!(
@@ -469,6 +605,11 @@ impl RuntimeSessionService {
         approval: &BlockedApprovalRequest,
     ) -> Result<PathBuf> {
         let project_root = self.project_root_for_approval(approval)?;
+        self.validate_project_shell_approval_root(&project_root)?;
+        Ok(project_root)
+    }
+
+    fn validate_project_shell_approval_root(&self, project_root: &Path) -> Result<()> {
         let config_path = project_root.join(".mezzanine/config.toml");
         if self.integration.config_layers().iter().any(|layer| {
             layer.scope == ConfigScope::Primary
@@ -484,11 +625,11 @@ impl RuntimeSessionService {
         let trust_store = self.project_trust_store().ok_or_else(|| {
             MezError::invalid_state("project approval persistence requires a project trust store")
         })?;
-        let record = trust_store.get(&project_root).ok_or_else(|| {
+        let record = trust_store.get(project_root).ok_or_else(|| {
             MezError::forbidden("project approval persistence requires a trusted project root")
         })?;
         match record.state {
-            TrustDecision::Trusted => Ok(project_root),
+            TrustDecision::Trusted => Ok(()),
             TrustDecision::Pending => Err(MezError::conflict(
                 "project approval persistence is blocked until project trust is decided",
             )),
@@ -546,14 +687,8 @@ impl RuntimeSessionService {
     /// the owning module so callers receive typed results instead of relying
     /// on duplicated control-flow logic.
     fn project_config_text_for_update(&self, config_path: &Path) -> Result<String> {
-        if let Some(layer) = self.integration.config_layers().iter().rev().find(|layer| {
-            layer.scope == ConfigScope::ProjectOverlay
-                && layer
-                    .path
-                    .as_ref()
-                    .is_some_and(|layer_path| paths_equivalent(layer_path, config_path))
-        }) {
-            return Ok(layer.text.clone());
+        if let Some(text) = self.project_config_layer_text(config_path) {
+            return Ok(text.to_owned());
         }
         match fs::read_to_string(config_path) {
             Ok(text) => Ok(text),
@@ -562,6 +697,21 @@ impl RuntimeSessionService {
             }
             Err(error) => Err(error.into()),
         }
+    }
+
+    fn project_config_layer_text(&self, config_path: &Path) -> Option<&str> {
+        self.integration
+            .config_layers()
+            .iter()
+            .rev()
+            .find(|layer| {
+                layer.scope == ConfigScope::ProjectOverlay
+                    && layer
+                        .path
+                        .as_ref()
+                        .is_some_and(|path| paths_equivalent(path, config_path))
+            })
+            .map(|layer| layer.text.as_str())
     }
 
     /// Returns the runtime-owned facts captured when an approval was queued.

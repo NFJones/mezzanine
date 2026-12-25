@@ -2278,16 +2278,17 @@ impl RuntimeSessionService {
         approval_id: &str,
         approval: &BlockedApprovalRequest,
     ) -> Result<Option<usize>> {
-        self.settle_decided_blocked_agent_action_with_audit(approval_id, approval, None)
+        self.settle_decided_blocked_agent_action_with_audit(approval_id, approval, Ok(None), None)
     }
 
     /// The queue has committed an exact denial. Keep a required audit failure
     /// on that same terminal owner; do not replay the audit or run correction.
-    pub(crate) fn settle_decided_blocked_agent_action_with_audit(
+    pub(in crate::runtime) fn settle_decided_blocked_agent_action_with_audit(
         &mut self,
         approval_id: &str,
         approval: &BlockedApprovalRequest,
-        audit_failure: Option<MezError>,
+        audit: Result<Option<crate::security::audit::AuditAppendReceipt>>,
+        deferred_rule: Option<crate::runtime::control::DeferredSearchDenialRule>,
     ) -> Result<Option<usize>> {
         let Some(decision) = approval.decision else {
             return Ok(None);
@@ -2427,12 +2428,23 @@ impl RuntimeSessionService {
                         self.integration.blocked_approvals_mut().cancel_pending(&id);
                     }
                     self.agent.blocked_agent_approval_refs.remove(approval_id);
-                    if let Some(error) = audit_failure {
-                        return Err(self.retain_completion_settlement_error(
-                            &turn.turn_id,
-                            "search_pane_denial_approval_audit",
-                            error,
-                        ));
+                    let mut deferred_rule = deferred_rule;
+                    match audit {
+                        Err(error) => {
+                            return Err(self.retain_completion_settlement_error(
+                                &turn.turn_id,
+                                "search_pane_denial_approval_audit",
+                                error,
+                            ));
+                        }
+                        Ok(Some(receipt)) if !receipt.worker_joined() => {
+                            self.retain_search_pane_denial_audit(
+                                &turn.turn_id,
+                                receipt,
+                                deferred_rule.take(),
+                            );
+                        }
+                        Ok(_) => {}
                     }
                     self.commit_settled_action_results_context(&turn.turn_id, &observed)
                         .map_err(|error| {
@@ -2442,6 +2454,9 @@ impl RuntimeSessionService {
                                 error,
                             )
                         })?;
+                    if let Some(rule) = deferred_rule {
+                        self.start_search_pane_denial_rule(&turn.turn_id, rule)?;
+                    }
                     // This may release an external result held behind the pane
                     // slot. The original publication pump still owns that receipt.
                     let publication = self.publish_accepted_search_pane_denial(&turn, &execution);

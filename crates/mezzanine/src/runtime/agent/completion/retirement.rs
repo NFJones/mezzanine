@@ -202,6 +202,10 @@ pub(super) struct CompletionGroup {
     pub(super) continuation: CompletionMilestone,
     /// One unresolved ordinary settlement, not a provider claim or payload queue.
     pub(super) pending_settlement: Option<CompletionSettlementIntent>,
+    /// The applied denial's original audit writer, until its joined result is observed.
+    pub(super) search_pane_denial_audit: Option<super::settlement::SearchPaneDenialAudit>,
+    /// The project rule awaiting its exact physical config write result.
+    pub(super) search_pane_denial_rule: Option<crate::runtime::control::ProjectDenialRuleWrite>,
     /// Exact group/failure-qualified required audit entry/acceptance state.
     pub(super) failure_audit: Option<CompletionFailureAudit>,
     /// Optional group paint diagnostic when no per-action receipt remains.
@@ -650,6 +654,8 @@ impl RuntimeSessionService {
                 human_resume_generation: None,
                 continuation: CompletionMilestone::NotEntered,
                 pending_settlement: None,
+                search_pane_denial_audit: None,
+                search_pane_denial_rule: None,
                 failure_audit: None,
                 publication_failure: None,
                 publication_held: false,
@@ -2171,6 +2177,8 @@ impl RuntimeSessionService {
         };
         if self.message_completion_pending(turn_id)
             || self.filesystem_completion_pending(turn_id)
+            || group.search_pane_denial_audit.is_some()
+            || group.search_pane_denial_rule.is_some()
             || group.scope.is_some()
             || group.primary_failure.is_some()
             || group.failed_backing.is_some()

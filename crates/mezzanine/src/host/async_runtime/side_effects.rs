@@ -1585,12 +1585,17 @@ where
                             ))
                         });
                     receipt.settle(&result);
+                    let target = if receipt.is_project_rule() {
+                        PersistenceTarget::ProjectConfig
+                    } else {
+                        PersistenceTarget::Config
+                    };
                     match result {
                         Ok(()) => {
                             report.completed = report.completed.saturating_add(1);
                             report.bytes_written = report.bytes_written.saturating_add(byte_count);
                             batch.push(RuntimeEvent::Persistence(PersistenceEvent::Completed {
-                                target: PersistenceTarget::Config,
+                                target,
                                 path: receipt.path().to_path_buf(),
                                 bytes: byte_count,
                             }));
@@ -1598,11 +1603,16 @@ where
                         Err(error) => {
                             report.failed = report.failed.saturating_add(1);
                             batch.push(RuntimeEvent::Persistence(PersistenceEvent::Failed {
-                                target: PersistenceTarget::Config,
+                                target,
                                 path: receipt.path().to_path_buf(),
                                 error: error.message().to_string(),
                             }));
                         }
+                    }
+                    if receipt.is_project_rule() {
+                        batch.push(RuntimeEvent::Persistence(
+                            PersistenceEvent::ProjectRuleWriteObserved { receipt },
+                        ));
                     }
                 }
                 RuntimeSideEffect::PersistConfig { .. } => {}

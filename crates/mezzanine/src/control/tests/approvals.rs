@@ -208,6 +208,7 @@ fn approval_decision_control_can_emit_required_audit_records() {
         &mut queue,
         &mut audit_log,
         &mut committed_audit_failure,
+        None,
     );
 
     assert!(committed_audit_failure.is_none());

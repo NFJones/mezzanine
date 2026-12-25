@@ -9,6 +9,11 @@
 use super::*;
 use sha2::{Digest, Sha256};
 
+pub(super) struct SearchPaneDenialAudit {
+    receipt: crate::security::audit::AuditAppendReceipt,
+    rule: Option<crate::runtime::control::DeferredSearchDenialRule>,
+}
+
 /// Truthful ordinary-settlement result; Retained is never Queued or Declined.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CompletionSettlementDisposition {
@@ -359,6 +364,137 @@ impl RuntimeSessionService {
         }
     }
 
+    /// Hold only deferred work. A successful synchronous append has already
+    /// returned its physical result and has no worker callback to wait for.
+    pub(in crate::runtime::agent) fn retain_search_pane_denial_audit(
+        &mut self,
+        turn_id: &str,
+        receipt: crate::security::audit::AuditAppendReceipt,
+        rule: Option<crate::runtime::control::DeferredSearchDenialRule>,
+    ) {
+        if !receipt.worker_joined()
+            && let Some(group) = self.agent.completion_settlements.groups.get_mut(turn_id)
+        {
+            group.search_pane_denial_audit = Some(SearchPaneDenialAudit { receipt, rule });
+        }
+    }
+
+    /// Consume the original allocation-bound result, never a path match or
+    /// an RPC success. A failed write may have changed disk; do not retry it.
+    pub(crate) fn observe_search_pane_denial_audit(
+        &mut self,
+        receipt: &crate::security::audit::AuditAppendReceipt,
+    ) -> Result<bool> {
+        use crate::security::audit::AuditAppendStatus;
+        if !receipt.worker_joined() {
+            return Ok(false);
+        }
+        let outcome = match receipt.status() {
+            AuditAppendStatus::Accepted => Ok(()),
+            AuditAppendStatus::ReturnedFailure(error) | AuditAppendStatus::Failed(error) => {
+                Err(error)
+            }
+            AuditAppendStatus::Queued | AuditAppendStatus::InFlight => return Ok(false),
+        };
+        let Some((turn_id, audit)) = self
+            .agent
+            .completion_settlements
+            .groups
+            .iter_mut()
+            .find_map(|(turn_id, group)| {
+                if group
+                    .search_pane_denial_audit
+                    .as_ref()
+                    .is_some_and(|audit| &audit.receipt == receipt)
+                {
+                    group
+                        .search_pane_denial_audit
+                        .take()
+                        .map(|audit| (turn_id.clone(), audit))
+                } else {
+                    None
+                }
+            })
+        else {
+            return Ok(false);
+        };
+        if let Err(error) = outcome {
+            return Err(self.retain_completion_settlement_error(
+                &turn_id,
+                "search_pane_denial_approval_audit",
+                error,
+            ));
+        }
+        if let Some(rule) = audit.rule
+            && self.completion_settlement_binding_current(&turn_id)
+            && self.completion_group_failure(&turn_id).is_none()
+        {
+            self.start_search_pane_denial_rule(&turn_id, rule)?;
+        }
+        self.recover_retained_completion_settlement(&turn_id)?;
+        self.retire_completion_group_after_transfer(&turn_id);
+        Ok(true)
+    }
+
+    /// The denial already owns its canonical result. Enroll only its one
+    /// audited rule write; no retry may recompute or republish the proposal.
+    pub(in crate::runtime::agent) fn start_search_pane_denial_rule(
+        &mut self,
+        turn_id: &str,
+        rule: crate::runtime::control::DeferredSearchDenialRule,
+    ) -> Result<()> {
+        let write = self.publish_search_denial_rule(rule).map_err(|error| {
+            self.retain_completion_settlement_error(turn_id, "search_pane_denial_rule", error)
+        })?;
+        if let Some(write) = write
+            && let Some(group) = self.agent.completion_settlements.groups.get_mut(turn_id)
+        {
+            group.search_pane_denial_rule = Some(write);
+        }
+        Ok(())
+    }
+
+    /// An exact, physically returned write consumes the single proposal. A
+    /// failure is retained on the original group, never retried by path.
+    pub(in crate::runtime) fn observe_search_pane_denial_rule(
+        &mut self,
+        receipt: &crate::runtime::persistence::ConfigWriteReceipt,
+    ) -> Result<bool> {
+        let Some(outcome) = receipt.outcome() else {
+            return Ok(false);
+        };
+        let Some((turn_id, write)) = self
+            .agent
+            .completion_settlements
+            .groups
+            .iter_mut()
+            .find_map(|(turn_id, group)| {
+                if group
+                    .search_pane_denial_rule
+                    .as_ref()
+                    .is_some_and(|write| &write.receipt == receipt)
+                {
+                    group
+                        .search_pane_denial_rule
+                        .take()
+                        .map(|write| (turn_id.clone(), write))
+                } else {
+                    None
+                }
+            })
+        else {
+            return Ok(false);
+        };
+        outcome
+            .and_then(|()| self.adopt_search_denial_rule(write))
+            .map_err(|error| {
+                self.retain_completion_settlement_error(&turn_id, "search_pane_denial_rule", error)
+            })?;
+        self.recover_retained_completion_settlement(&turn_id)?;
+        self.retire_completion_group_after_transfer(&turn_id);
+        Ok(true)
+    }
+
     /// Runs the unchanged failure-audit operation once for exact group/failure
     /// identity. Required error keeps Entered/unproven and the original backing;
     /// the publication pump must not append again after an ambiguous failure.
@@ -541,6 +677,8 @@ impl RuntimeSessionService {
                     && group.primary_failure.is_none()
                     && group.failed_backing.is_none()
                     && group.scope.is_none()
+                    && group.search_pane_denial_audit.is_none()
+                    && group.search_pane_denial_rule.is_none()
                     && self.completion_settlement_binding_current(turn_id)
                     && !self.agent_turn_is_human_paused(turn_id)
                     && !self.agent_provider_task_is_owned(turn_id)

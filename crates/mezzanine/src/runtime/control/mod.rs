@@ -13,6 +13,7 @@
 pub(crate) mod agent_browser;
 pub(crate) mod agent_lifecycle;
 mod approval;
+pub(super) use approval::{DeferredSearchDenialRule, ProjectDenialRuleWrite};
 mod component;
 mod configuration;
 pub(crate) use configuration::{ProjectedConfigReload, StagedAuditRestore};

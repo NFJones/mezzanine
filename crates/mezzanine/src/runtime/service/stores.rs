@@ -212,9 +212,19 @@ impl RuntimeSessionService {
             crate::runtime::PersistenceEvent::ReplayEpochCompleted { completion } => {
                 return self.apply_replay_epoch_completion(completion);
             }
+            crate::runtime::PersistenceEvent::ProjectRuleWriteObserved { receipt } => {
+                let state = match self.observe_search_pane_denial_rule(&receipt) {
+                    Ok(true) => "accepted",
+                    Ok(false) => "unchanged_or_unowned",
+                    Err(_) => "failed",
+                };
+                serde_json::json!({"worker":"async-persistence", "target":"tracked-project-rule", "state":state}).to_string()
+            }
             crate::runtime::PersistenceEvent::AuditAppendObserved { receipt } => {
                 use crate::security::audit::AuditAppendStatus;
-                let state = match self.observe_native_filesystem_audit(&receipt) {
+                let denial = self.observe_search_pane_denial_audit(&receipt);
+                let filesystem = self.observe_native_filesystem_audit(&receipt);
+                let state = match denial.and_then(|denial| filesystem.map(|fs| denial || fs)) {
                     Ok(true) => "accepted",
                     Ok(false) => "unchanged_or_unowned",
                     Err(_) => "failed",

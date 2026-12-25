@@ -686,6 +686,7 @@ pub fn dispatch_control_request_with_approvals_and_audit(
     approval_queue: &mut BlockedApprovalQueue,
     audit_log: &mut AuditLog,
     committed_audit_failure: &mut Option<MezError>,
+    applied_audit_receipt: Option<&mut Option<crate::security::audit::AuditAppendReceipt>>,
 ) -> String {
     *committed_audit_failure = None;
     let request = match parse_json_rpc_request(body) {
@@ -751,12 +752,15 @@ pub fn dispatch_control_request_with_approvals_and_audit(
                     Some(primary_client_id.to_string()),
                     control_current_unix_seconds(),
                 )?;
-                if let Err(error) = audit_log.append(approval_audit_record(
-                    session,
-                    primary_client_id,
-                    approval,
-                    "applied",
-                )) {
+                let record = approval_audit_record(session, primary_client_id, approval, "applied");
+                let appended = if let Some(receipt) = applied_audit_receipt {
+                    audit_log.append_tracked(record).map(|write| {
+                        *receipt = write.and_then(|write| write.receipt);
+                    })
+                } else {
+                    audit_log.append(record).map(|_| ())
+                };
+                if let Err(error) = appended {
                     // The exactly matched decision has already advanced. A
                     // caller must not infer a pending queue from the RPC error.
                     *committed_audit_failure = Some(error.clone());

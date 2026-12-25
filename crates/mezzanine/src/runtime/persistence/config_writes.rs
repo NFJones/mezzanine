@@ -15,7 +15,7 @@ enum State {
     Pending,
     Writing,
     Durable,
-    Failed(String),
+    Failed(crate::error::MezError),
 }
 
 /// Opaque allocation identity, not pathname/byte-count based acknowledgement.
@@ -34,6 +34,7 @@ struct Inner {
     previous: Option<String>,
     proposed: String,
     config_generation: u64,
+    project_rule: bool,
     state: Mutex<State>,
 }
 
@@ -52,12 +53,14 @@ impl ConfigWriteReceipt {
         previous: Option<String>,
         proposed: String,
         config_generation: u64,
+        project_rule: bool,
     ) -> Self {
         Self(Arc::new(Inner {
             path,
             previous,
             proposed,
             config_generation,
+            project_rule,
             state: Mutex::new(State::Pending),
         }))
     }
@@ -99,8 +102,21 @@ impl ConfigWriteReceipt {
         {
             *state = match result {
                 Ok(()) => State::Durable,
-                Err(error) => State::Failed(error.message().to_string()),
+                Err(error) => State::Failed(error.clone()),
             };
+        }
+    }
+
+    pub(crate) fn is_project_rule(&self) -> bool {
+        self.0.project_rule
+    }
+
+    /// The actual result of the one-shot ordered writer, not the event payload.
+    pub(crate) fn outcome(&self) -> Option<crate::error::Result<()>> {
+        match &*self.0.state.lock().ok()? {
+            State::Pending | State::Writing => None,
+            State::Durable => Some(Ok(())),
+            State::Failed(error) => Some(Err(error.clone())),
         }
     }
 
@@ -114,7 +130,7 @@ impl ConfigWriteReceipt {
                 State::Failed(error) => format!(
                     "failed (live applied; disk unconfirmed; prior {} bytes retained): {}",
                     self.0.previous.as_ref().map_or(0, String::len),
-                    error.replace(['\n', '\r', '|'], " ")
+                    error.message().replace(['\n', '\r', '|'], " ")
                 ),
             },
             Err(_) => "failed (write evidence unavailable; disk unconfirmed)".into(),
@@ -156,9 +172,23 @@ impl RuntimePersistenceComponent {
         proposed: String,
         config_generation: u64,
     ) {
-        let receipt = ConfigWriteReceipt::new(path, previous, proposed, config_generation);
+        let receipt = ConfigWriteReceipt::new(path, previous, proposed, config_generation, false);
         self.latest_primary_config_write = Some(receipt.clone());
         self.queue_config(RuntimeSideEffect::PersistConfig { receipt });
+    }
+
+    /// Uses the same serial writer, without replacing primary config status.
+    pub(crate) fn queue_project_rule_write(
+        &mut self,
+        path: PathBuf,
+        previous: Option<String>,
+        proposed: String,
+    ) -> ConfigWriteReceipt {
+        let receipt = ConfigWriteReceipt::new(path, previous, proposed, 0, true);
+        self.queue_config(RuntimeSideEffect::PersistConfig {
+            receipt: receipt.clone(),
+        });
+        receipt
     }
 
     /// Synchronous writer has already returned successfully, unlike queued acceptance.
@@ -169,7 +199,8 @@ impl RuntimePersistenceComponent {
         proposed: String,
         config_generation: u64,
     ) {
-        let receipt = ConfigWriteReceipt::new(path, Some(previous), proposed, config_generation);
+        let receipt =
+            ConfigWriteReceipt::new(path, Some(previous), proposed, config_generation, false);
         if receipt.claim() {
             receipt.settle(&Ok(()));
         }

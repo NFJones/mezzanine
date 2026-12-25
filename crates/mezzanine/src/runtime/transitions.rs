@@ -855,6 +855,10 @@ pub enum PersistenceEvent {
         /// Exact allocation with actual shared physical evidence.
         receipt: crate::security::audit::AuditAppendReceipt,
     },
+    /// Observation of an exact project-rule write, not a generic path notice.
+    ProjectRuleWriteObserved {
+        receipt: crate::runtime::persistence::ConfigWriteReceipt,
+    },
     /// Opaque physically joined native renewal, requiring final actor fencing.
     ExternalSourceRenewalCompleted {
         /// Original source and exact actor admission; no caller-supplied result.
