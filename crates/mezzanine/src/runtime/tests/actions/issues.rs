@@ -940,6 +940,132 @@ fn runtime_issue_add_dependency_failure_retries_without_duplicates() {
     assert!(records[0].depends_on.is_empty());
 }
 
+/// Repeating an unresolved resolution in a fresh provider response spends the
+/// ordinary failure budget, even with a new action ID. Neither attempt can
+/// persist notes or other fields, and exhaustion must not admit another call.
+#[test]
+fn runtime_issue_unresolved_prerequisites_exhaust_correction_budget() {
+    use mez_agent::issues::{IssueKind, IssueState, NewIssueRecord};
+
+    let mut service = test_runtime_service();
+    let root = temp_root("issue-unresolved-budget");
+    eprintln!("issue budget fixture: {}", root.display());
+    service.set_config_root(root.clone());
+    service.set_agent_action_failure_retry_limit(1);
+    let primary = service
+        .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
+        .unwrap();
+    let mut screen = TerminalScreen::new(Size::new(20, 4).unwrap(), 10).unwrap();
+    screen.feed(b"ready\n");
+    service.set_pane_screen("%1".to_string(), screen);
+    service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap();
+    let project = crate::storage::issues::project_key_for_working_directory(
+        service
+            .pane_current_working_directory("%1")
+            .unwrap_or_else(|| root.clone()),
+    );
+    let store = crate::storage::issues::IssueStore::under_config_root(&root);
+    let blocker = store
+        .add_issue(
+            project.clone(),
+            IssueKind::Task,
+            "Prerequisite".into(),
+            None,
+            None,
+            10,
+        )
+        .unwrap();
+    let issue = store
+        .add_issue_with_dependencies(
+            NewIssueRecord {
+                project: project.clone(),
+                kind: IssueKind::Defect,
+                state: Some(IssueState::InProgress),
+                priority: 10,
+                title: "Dependent".into(),
+                body: Some("original body".into()),
+                notes: Some("original notes".into()),
+                depends_on: vec![blocker.id.clone()],
+            },
+            11,
+        )
+        .unwrap();
+    let provider = |id: &str| RuntimeBatchProvider {
+        response: runtime_issue_response(mez_agent::MaapBatch {
+            rationale: "Try to resolve dependent work".into(),
+            actions: vec![mez_agent::AgentAction {
+                id: id.into(),
+                payload: mez_agent::AgentActionPayload::IssueUpdate {
+                    id: issue.id.clone(),
+                    kind: None,
+                    state: Some("resolved".into()),
+                    priority: None,
+                    title: None,
+                    body: None,
+                    clear_body: false,
+                    notes: Some("must not persist".into()),
+                    clear_notes: false,
+                    depends_on: None,
+                    clear_depends_on: false,
+                },
+            }],
+        }),
+    };
+    let start = service.dispatch_runtime_control_body(
+        r#"{"jsonrpc":"2.0","id":"agent-prompt","method":"agent/shell/command","params":{"idempotency_key":"agent-issue-unresolved-budget","input":"resolve dependent work"}}"#,
+        &primary,
+    );
+    assert!(start.contains(r#""state":"running""#), "{start}");
+    let budget_before = service.failure_feedback_attempt_total_for_tests();
+    let first = service
+        .execute_agent_turn_with_provider(
+            "turn-1",
+            &provider("first-close"),
+            runtime_model_profile("runtime-batch", "test"),
+        )
+        .unwrap();
+    assert_eq!(first.terminal_state, AgentTurnState::Running);
+    assert_eq!(
+        service.failure_feedback_attempt_total_for_tests(),
+        budget_before + 1
+    );
+    let last = service
+        .poll_agent_provider_tasks_with_provider(&provider("new-close"), 1)
+        .unwrap()
+        .remove(0);
+    assert_eq!(last.terminal_state, AgentTurnState::Failed);
+    for execution in [first, last] {
+        let [failure] = execution.action_results.as_slice() else {
+            panic!("each provider batch must return one issue failure");
+        };
+        assert_eq!(failure.status, ActionStatus::Failed);
+        let error = failure.error.as_ref().unwrap();
+        assert_eq!(error.code, "invalid_params");
+        let data: serde_json::Value =
+            serde_json::from_str(error.data_json.as_deref().unwrap()).unwrap();
+        assert_eq!(data["reason"], "unresolved_prerequisites");
+        assert_eq!(data["blocking_issue_ids"], serde_json::json!([blocker.id]));
+        assert_eq!(data["mutation_applied"], false);
+        assert_eq!(failure.structured_content_json, error.data_json);
+    }
+    assert!(service.pending_agent_provider_tasks().is_empty());
+    assert!(
+        service
+            .poll_agent_provider_tasks_with_provider(&provider("unexpected"), 1)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store.get_issue(project, issue.id.clone()).unwrap(),
+        Some(issue)
+    );
+    drop(service);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// Verifies `/loop` does not reset issue-query freshness inside one iteration.
 ///
 /// Loop ownership changes how turns are scheduled after completion, but every

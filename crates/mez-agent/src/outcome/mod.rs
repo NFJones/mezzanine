@@ -2125,6 +2125,31 @@ mod tests {
             &dependency_failure
         ));
 
+        dependency_failure.error.as_mut().unwrap().data_json = Some(
+            serde_json::json!({
+                "state": "issue_dependency_validation_failed",
+                "reason": "unresolved_prerequisites",
+                "blocking_issue_ids": ["open-prerequisite"],
+                "mutation_applied": false,
+            })
+            .to_string(),
+        );
+        assert!(runtime_action_result_is_feedback_candidate(
+            &dependency_failure
+        ));
+
+        let unrelated_failure = ActionResult::failed(
+            &turn(),
+            &action,
+            ActionStatus::Failed,
+            "invalid_params",
+            "issue title must not be empty",
+        )
+        .unwrap();
+        assert!(!runtime_action_result_is_feedback_candidate(
+            &unrelated_failure
+        ));
+
         let infrastructure_failure = ActionResult::failed(
             &turn(),
             &action,

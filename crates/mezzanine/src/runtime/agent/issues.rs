@@ -13,6 +13,7 @@ use super::{
     runtime_agent_turn_state_from_action_results, runtime_mezzanine_error_code,
 };
 use crate::runtime::runtime_effective_config_value;
+use crate::storage::issues::IssueWriteError;
 use mez_agent::issues::{
     issue_delete_action_result, issue_query_action_result, issue_query_freshness_key,
     issue_query_freshness_skip_action_result, issue_record_action_result,
@@ -247,7 +248,7 @@ pub(crate) fn execute_issue_action_with_context(
                     ))
                 }
                 Err(error) => Ok((
-                    issue_action_failure_result(turn, action, "add", None, depends_on, &error)?,
+                    issue_action_failure_result(turn, action, "add", None, depends_on, error)?,
                     false,
                 )),
             }
@@ -303,7 +304,7 @@ pub(crate) fn execute_issue_action_with_context(
                         "update",
                         Some(id),
                         depends_on.as_deref().unwrap_or_default(),
-                        &error,
+                        error,
                     )?,
                     false,
                 )),
@@ -397,8 +398,9 @@ fn issue_action_failure_result(
     operation: &str,
     issue_id: Option<&String>,
     dependency_ids: &[String],
-    error: &MezError,
+    rejection: IssueWriteError,
 ) -> Result<ActionResult> {
+    let (error, blocking_issue_ids) = rejection.into_error_and_blockers();
     let message = error.message();
     let dependency_failure = error.kind() == crate::error::MezErrorKind::InvalidArgs
         && (message.starts_with("issue dependency ")
@@ -411,7 +413,23 @@ fn issue_action_failure_result(
         runtime_mezzanine_error_code(error.kind()),
         message.to_string(),
     )?;
-    if dependency_failure {
+    let details = if let Some(blocking_issue_ids) = blocking_issue_ids {
+        let retry_guidance = if operation == "update" {
+            "inspect the blocking issues; if appropriate, submit a notes-only update without changing state or dependencies"
+        } else {
+            "inspect the blocking issues before requesting creation in the resolved state"
+        };
+        Some(serde_json::json!({
+            "state": "issue_dependency_validation_failed",
+            "operation": operation,
+            "issue_id": issue_id,
+            "dependency_ids": dependency_ids,
+            "blocking_issue_ids": blocking_issue_ids,
+            "reason": "unresolved_prerequisites",
+            "mutation_applied": false,
+            "retry_guidance": retry_guidance,
+        }))
+    } else if dependency_failure {
         let missing_dependency_id = message
             .strip_prefix("issue dependency `")
             .and_then(|message| message.split_once('`').map(|(id, _)| id));
@@ -426,7 +444,7 @@ fn issue_action_failure_result(
         } else {
             "invalid_dependency"
         };
-        let details = serde_json::json!({
+        Some(serde_json::json!({
             "state": "issue_dependency_validation_failed",
             "operation": operation,
             "issue_id": issue_id,
@@ -435,8 +453,12 @@ fn issue_action_failure_result(
             "reason": reason,
             "mutation_applied": false,
             "retry_guidance": "query or validate the referenced issue ids, correct depends_on, and retry; if the prior result was ambiguous, query for the same title before retrying",
-        })
-        .to_string();
+        }))
+    } else {
+        None
+    };
+    if let Some(details) = details {
+        let details = details.to_string();
         result.structured_content_json = Some(details.clone());
         if let Some(action_error) = result.error.as_mut() {
             action_error.data_json = Some(details);

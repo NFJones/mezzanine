@@ -5,6 +5,7 @@ use crate::host::async_runtime::run_async_agent_command_service;
 
 mod auth_refresh;
 mod compaction;
+mod issue_recovery;
 mod network_cancellation;
 mod patch_recovery;
 mod preparation;

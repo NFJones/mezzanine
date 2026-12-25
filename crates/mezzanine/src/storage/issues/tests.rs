@@ -889,7 +889,7 @@ fn issue_store_persists_dependencies_and_rejects_cycles() {
         },
         30,
     );
-    let missing = missing.unwrap_err();
+    let missing = super::MezError::from(missing.unwrap_err());
     assert!(
         missing
             .message()
@@ -915,7 +915,7 @@ fn issue_store_persists_dependencies_and_rejects_cycles() {
         },
         40,
     );
-    let cycle = cycle.unwrap_err();
+    let cycle = super::MezError::from(cycle.unwrap_err());
     assert!(cycle.message().contains(&prerequisite.id), "{cycle}");
     assert!(
         store
@@ -965,7 +965,10 @@ fn issue_store_resolution_requires_all_prerequisites() {
         vec![root.id.clone()],
     )
     .unwrap_err();
-    assert!(refused.message().contains(&root.id), "{refused}");
+    let (diagnostic, blockers) = refused.into_error_and_blockers();
+    assert_eq!(blockers, Some(vec![root.id.clone()]));
+    assert_eq!(diagnostic.kind(), crate::error::MezErrorKind::InvalidArgs);
+    assert!(diagnostic.message().ends_with(&root.id), "{diagnostic}");
     let records = store
         .query_issues(
             &IssueQuery::new_with_state(project.clone(), None, None, None, Some(10)).unwrap(),
@@ -974,16 +977,15 @@ fn issue_store_resolution_requires_all_prerequisites() {
     assert_eq!(records, vec![root.clone()]);
 
     let middle = create("Intermediate", None, vec![root.id.clone()]).unwrap();
-    change(&middle.id, IssueState::InProgress).unwrap();
+    let in_progress = change(&middle.id, IssueState::InProgress).unwrap().record;
     let refused = change(&middle.id, IssueState::Resolved).unwrap_err();
-    assert!(refused.message().contains(&root.id), "{refused}");
     assert_eq!(
-        store
-            .get_issue(project.clone(), middle.id.clone())
-            .unwrap()
-            .unwrap()
-            .state,
-        IssueState::InProgress
+        refused.into_error_and_blockers().1,
+        Some(vec![root.id.clone()])
+    );
+    assert_eq!(
+        store.get_issue(project.clone(), middle.id.clone()).unwrap(),
+        in_progress
     );
 
     change(&root.id, IssueState::Resolved).unwrap();
@@ -996,7 +998,10 @@ fn issue_store_resolution_requires_all_prerequisites() {
     .unwrap();
     change(&root.id, IssueState::Open).unwrap();
     let refused = change(&leaf.id, IssueState::Resolved).unwrap_err();
-    assert!(refused.message().contains(&root.id), "{refused}");
+    assert_eq!(
+        refused.into_error_and_blockers().1,
+        Some(vec![root.id.clone()])
+    );
     assert_eq!(
         store.get_issue(project.clone(), leaf.id.clone()).unwrap(),
         Some(leaf.clone())
@@ -1009,13 +1014,16 @@ fn issue_store_resolution_requires_all_prerequisites() {
             leaf.id.clone(),
             IssueUpdate {
                 title: Some("Must roll back".to_string()),
-                depends_on: Some(vec![replacement.id.clone()]),
+                notes: Some("Must also roll back".to_string()),
+                depends_on: Some(vec![middle.id.clone(), replacement.id.clone()]),
                 ..IssueUpdate::default()
             },
             30,
         )
         .unwrap_err();
-    assert!(refused.message().contains(&replacement.id), "{refused}");
+    let mut expected = vec![root.id.clone(), replacement.id];
+    expected.sort();
+    assert_eq!(refused.into_error_and_blockers().1, Some(expected));
     assert_eq!(
         store.get_issue(project.clone(), leaf.id.clone()).unwrap(),
         Some(leaf)

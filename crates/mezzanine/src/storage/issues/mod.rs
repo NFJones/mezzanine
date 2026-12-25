@@ -16,6 +16,7 @@ use mez_agent::issues::{
 mod store;
 
 pub use store::IssueStore;
+pub(crate) use store::IssueWriteError;
 
 /// Free-form issue field eligible for conflict-safe external editing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

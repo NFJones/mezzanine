@@ -21,6 +21,55 @@ use super::{
     set_private_issue_file_permissions,
 };
 
+/// Rejection of an issue add or update before its write transaction commits.
+#[derive(Debug)]
+pub(crate) enum IssueWriteError {
+    /// The final dependency graph contains unresolved direct or transitive prerequisites.
+    UnresolvedPrerequisites {
+        issue_id: String,
+        blocking_issue_ids: Vec<String>,
+    },
+    /// An existing validation or infrastructure failure without blocker evidence.
+    Other(MezError),
+}
+
+impl IssueWriteError {
+    /// Preserves the ordinary human-facing error and moves out any typed blocker evidence.
+    pub(crate) fn into_error_and_blockers(self) -> (MezError, Option<Vec<String>>) {
+        match self {
+            Self::UnresolvedPrerequisites {
+                issue_id,
+                blocking_issue_ids,
+            } => {
+                let error = MezError::invalid_args(format!(
+                    "issue `{issue_id}` cannot be resolved while prerequisites are unresolved: {}",
+                    blocking_issue_ids.join(", ")
+                ));
+                (error, Some(blocking_issue_ids))
+            }
+            Self::Other(error) => (error, None),
+        }
+    }
+}
+
+impl From<IssueWriteError> for MezError {
+    fn from(error: IssueWriteError) -> Self {
+        error.into_error_and_blockers().0
+    }
+}
+
+impl From<MezError> for IssueWriteError {
+    fn from(error: MezError) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl From<rusqlite::Error> for IssueWriteError {
+    fn from(error: rusqlite::Error) -> Self {
+        MezError::from(error).into()
+    }
+}
+
 /// SQLite-backed local issue store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IssueStore {
@@ -89,15 +138,17 @@ impl IssueStore {
             },
             now_unix_seconds,
         )
+        .map_err(MezError::from)
     }
 
     /// Adds one issue record with dependency ids and returns the persisted value.
-    pub fn add_issue_with_dependencies(
+    pub(crate) fn add_issue_with_dependencies(
         &self,
         fields: NewIssueRecord,
         now_unix_seconds: u64,
-    ) -> Result<IssueRecord> {
-        let record = IssueRecord::new_with_fields(generate_issue_id(), fields, now_unix_seconds)?;
+    ) -> std::result::Result<IssueRecord, IssueWriteError> {
+        let record = IssueRecord::new_with_fields(generate_issue_id(), fields, now_unix_seconds)
+            .map_err(MezError::from)?;
         let mut connection = self.open()?;
         let transaction = connection.transaction()?;
         insert_issue(&transaction, &record)?;
@@ -389,18 +440,18 @@ impl IssueStore {
     }
 
     /// Updates one issue by project and id and returns the updated record.
-    pub fn update_issue(
+    pub(crate) fn update_issue(
         &self,
         project: String,
         id: String,
         update: IssueUpdate,
         now_unix_seconds: u64,
-    ) -> Result<UpdateIssueResult> {
-        super::validate_project_key(&project)?;
+    ) -> std::result::Result<UpdateIssueResult, IssueWriteError> {
+        super::validate_project_key(&project).map_err(MezError::from)?;
         if id.trim().is_empty() {
-            return Err(MezError::invalid_args("issue id must not be empty"));
+            return Err(MezError::invalid_args("issue id must not be empty").into());
         }
-        update.validate()?;
+        update.validate().map_err(MezError::from)?;
         let mut connection = self.open()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let Some(mut record) = select_issue(&transaction, &project, &id)? else {
@@ -442,7 +493,7 @@ impl IssueStore {
             record.depends_on = depends_on;
         }
         record.updated_at_unix_seconds = now_unix_seconds;
-        record.validate()?;
+        record.validate().map_err(MezError::from)?;
         validate_issue_dependency_targets(&transaction, &project, &record.depends_on)?;
         update_issue_row(&transaction, &record)?;
         replace_issue_dependencies(&transaction, &project, &id, &record.depends_on)?;
@@ -850,7 +901,7 @@ fn ensure_issue_prerequisites_resolved(
     connection: &Connection,
     project: &str,
     issue_id: &str,
-) -> Result<()> {
+) -> std::result::Result<(), IssueWriteError> {
     let mut statement = connection.prepare(
         "WITH RECURSIVE prerequisites(id) AS (
              SELECT depends_on_id FROM issue_dependencies WHERE project = ?1 AND issue_id = ?2
@@ -865,10 +916,10 @@ fn ensure_issue_prerequisites_resolved(
     let rows = statement.query_map(params![project, issue_id], |row| row.get::<_, String>(0))?;
     let unresolved = rows.collect::<rusqlite::Result<Vec<_>>>()?;
     if !unresolved.is_empty() {
-        return Err(MezError::invalid_args(format!(
-            "issue `{issue_id}` cannot be resolved while prerequisites are unresolved: {}",
-            unresolved.join(", ")
-        )));
+        return Err(IssueWriteError::UnresolvedPrerequisites {
+            issue_id: issue_id.to_string(),
+            blocking_issue_ids: unresolved,
+        });
     }
     Ok(())
 }

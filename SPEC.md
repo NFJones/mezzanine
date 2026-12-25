@@ -24264,6 +24264,15 @@ partial writes and be identified by issue ID. Work MAY start before prerequisite
 resolve. Reopening a producer MUST NOT rewrite existing consumer history; later
 resolution checks account for the reopened prerequisite. Notes are the intended
 field for model working progress and handoff state.
+For a model-authored write rejected for unresolved prerequisites, the action
+result MUST preserve the `invalid_params` diagnostic and report structured
+`issue_dependency_validation_failed` feedback with `reason=unresolved_prerequisites`,
+`blocking_issue_ids` from the rejected transaction, and `mutation_applied=false`.
+Guidance MUST direct the model to inspect blockers and, for an update when
+appropriate, submit a notes-only update without changing state or dependencies.
+This feedback uses the existing bounded action-failure continuation and sibling
+settlement gates; neither the rejected write nor its siblings are automatically
+replayed.
 `issue_query` MUST carry a Boolean `refresh` field in compact provider-native
 schemas; compatibility inputs that omit it MUST behave as `false`. A successful
 query result MUST include the normalized query descriptor and a deterministic
