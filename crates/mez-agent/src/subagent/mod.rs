@@ -12,7 +12,10 @@ use crate::{AgentAction, AgentActionPayload, AllowedAction, PermissionPreset};
 
 mod scope;
 
-pub use scope::{DEFAULT_SUBAGENT_SCOPE_ENFORCEMENT, DefaultSubagentScopeEnforcement};
+pub use scope::{
+    DEFAULT_SUBAGENT_SCOPE_ENFORCEMENT, DefaultSubagentScopeEnforcement, FilesystemScopeMode,
+    subagent_scope_enforcement,
+};
 
 /// Stable categories for provider-independent subagent contract failures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -489,10 +492,10 @@ pub struct SubagentProfile {
     pub shell_env: BTreeMap<String, String>,
     /// Default cooperation mode.
     pub default_cooperation_mode: Option<CooperationMode>,
-    /// Default requested read scopes.
-    pub default_read_scopes: Vec<String>,
-    /// Default requested write scopes.
-    pub default_write_scopes: Vec<String>,
+    /// Default requested read scopes, including an explicit empty ceiling.
+    pub default_read_scopes: Option<Vec<String>>,
+    /// Default requested write scopes, including an explicit empty ceiling.
+    pub default_write_scopes: Option<Vec<String>>,
 }
 
 /// Registered active write ownership for one scope.
@@ -584,8 +587,8 @@ pub fn builtin_subagent_profiles() -> BTreeMap<String, SubagentProfile> {
             mcp_servers: Vec::new(),
             shell_env: BTreeMap::new(),
             default_cooperation_mode: Some(mode),
-            default_read_scopes: Vec::new(),
-            default_write_scopes: Vec::new(),
+            default_read_scopes: None,
+            default_write_scopes: None,
         };
         (profile.id.clone(), profile)
     })

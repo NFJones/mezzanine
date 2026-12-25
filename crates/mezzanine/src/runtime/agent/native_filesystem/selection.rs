@@ -104,6 +104,12 @@ impl RuntimeSessionService {
         };
         let operation = NativePatchOperation::parse(patch, *strip)?;
         let source = self.capture_native_filesystem_context(turn)?;
+        self.refresh_project_trust_store_from_disk_if_changed()?;
+        if let Some(denial) =
+            self.implicit_project_authority_denial_at(turn, source.operation_directory(), false)
+        {
+            return Err(denial);
+        }
         let semantic = semantic_identity(&operation)?;
         let key = (turn.turn_id.clone(), action.id.clone());
         let payload: [u8; 32] = Sha256::digest(patch.as_bytes()).into();

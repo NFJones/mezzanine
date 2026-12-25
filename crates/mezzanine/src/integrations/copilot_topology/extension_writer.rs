@@ -70,9 +70,9 @@ impl ExtensionWriter {
         let mut sessions = environment
             .iter()
             .filter(|entry| entry.key == b"SESSION_ID");
-        if !sessions
+        if sessions
             .next()
-            .is_some_and(|entry| entry.value.as_slice() == session.as_bytes())
+            .is_none_or(|entry| entry.value.as_slice() != session.as_bytes())
             || sessions.next().is_some()
         {
             return Err(MezError::forbidden(
@@ -104,9 +104,9 @@ impl ExtensionWriter {
         let mut extensions = environment
             .iter()
             .filter(|item| item.key == b"EXTENSION_PATH");
-        if !extensions
+        if extensions
             .next()
-            .is_some_and(|item| item.value.as_slice() == entry.as_os_str().as_encoded_bytes())
+            .is_none_or(|item| item.value.as_slice() != entry.as_os_str().as_encoded_bytes())
             || extensions.next().is_some()
         {
             return Err(MezError::forbidden("Copilot observer entry does not match"));

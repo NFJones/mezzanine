@@ -25,10 +25,8 @@ use super::{
 };
 use crate::runtime::config::SubagentNameMode;
 use crate::runtime::{RuntimeAgentPromptTurnStart, SandboxConfig};
-use mez_agent::{
-    AllowedAction, AllowedActionSet, SubagentApprovalProvenance, SubagentParentAuthority,
-    SubagentParentFilesystemBounds,
-};
+use crate::security::filesystem::host_resolved_path_scopes;
+use mez_agent::{AllowedAction, AllowedActionSet, SubagentApprovalProvenance};
 
 /// Minimum useful width for adding another pane to an existing subagent bucket.
 ///
@@ -592,16 +590,20 @@ impl RuntimeSessionService {
         {
             spawn.cooperation_mode = mode;
         }
-        let read_scopes_requested =
-            !spawn.read_scopes_defaulted || !profile.default_read_scopes.is_empty();
-        let write_scopes_requested =
-            !spawn.write_scopes_defaulted || !profile.default_write_scopes.is_empty();
-        if spawn.read_scopes_defaulted && !profile.default_read_scopes.is_empty() {
-            spawn.read_scopes = profile.default_read_scopes.clone();
+        if spawn.read_scopes_defaulted
+            && let Some(scopes) = &profile.default_read_scopes
+        {
+            spawn.read_scopes.clone_from(scopes);
+            spawn.read_scopes_defaulted = false;
         }
-        if spawn.write_scopes_defaulted && !profile.default_write_scopes.is_empty() {
-            spawn.write_scopes = profile.default_write_scopes.clone();
+        if spawn.write_scopes_defaulted
+            && let Some(scopes) = &profile.default_write_scopes
+        {
+            spawn.write_scopes.clone_from(scopes);
+            spawn.write_scopes_defaulted = false;
         }
+        let read_scopes_requested = !spawn.read_scopes_defaulted;
+        let write_scopes_requested = !spawn.write_scopes_defaulted;
         let parent_permission_policy = self.permission_policy_for_agent(&spawn.parent_agent_id);
         if let Some(preset) = profile.permission_preset
             && compare_permission_preset_authority(parent_permission_policy.preset, preset)
@@ -628,7 +630,7 @@ impl RuntimeSessionService {
                 "restored subagent lineage has no live parent authority for descendant delegation",
             ));
         }
-        let parent_authority = self.subagent_parent_authority(&spawn.parent_agent_id);
+        let parent_declaration = self.subagent_scope_declaration(&spawn.parent_agent_id);
         let inherited_sandbox_override =
             self.inherited_sandbox_override_for_child_agent(&spawn.parent_agent_id);
         let inherited_shell_mode =
@@ -638,9 +640,8 @@ impl RuntimeSessionService {
         // granted authority: an authenticated primary caller recorded at parse
         // time, or a genuinely inherited approved unrestricted parent. A child's
         // requested mode and synthetic root filesystem bounds never mint it.
-        if parent_authority
+        if parent_declaration
             .as_ref()
-            .and_then(SubagentParentAuthority::scoped_parent_declaration)
             .is_some_and(|declaration| declaration.carries_approved_unrestricted_authority())
         {
             spawn.explicit_user_approval = true;
@@ -658,10 +659,7 @@ impl RuntimeSessionService {
                 "unrestricted subagent writes require explicit user approval",
             ));
         }
-        if let Some(declaration) = parent_authority
-            .as_ref()
-            .and_then(SubagentParentAuthority::scoped_parent_declaration)
-        {
+        if let Some(declaration) = parent_declaration.as_ref() {
             // A scoped parent's genuine mode is the child's bound; the requested
             // unrestricted mode is only legal above after explicit approval.
             spawn.cooperation_mode =
@@ -671,34 +669,92 @@ impl RuntimeSessionService {
                     declaration.cooperation_mode
                 };
         }
-        if let Some(parent_authority) = parent_authority.as_ref() {
-            spawn.read_scopes = if read_scopes_requested {
-                narrow_subagent_scope_paths(
-                    parent_authority.current_directory(),
-                    parent_authority.read_scopes(),
-                    &spawn.read_scopes,
-                )
-            } else {
-                parent_authority.read_scopes().to_vec()
+        // Cooperation and approval are independent of path resolution. Refuse
+        // an inherited unrestricted mode before touching any path declarations.
+        if spawn.requires_user_approval() && !spawn.explicit_user_approval {
+            let message = "unrestricted subagent writes require explicit user approval";
+            self.append_subagent_spawn_denial_audit(&spawn, message);
+            return Err(MezError::forbidden(message));
+        }
+        let parent_pane = pane_id_from_runtime_agent_id(&spawn.parent_agent_id)
+            .ok_or_else(|| MezError::invalid_args("subagent parent agent id is invalid"))?;
+        let scope_mode = crate::runtime::config::filesystem_scope_mode(
+            &self.sandbox_config_for_pane(parent_pane.as_str()),
+            &parent_permission_policy,
+        );
+        let child_start_directory = if !scope_mode.filters_paths() {
+            // Keep cooperation mode and approval provenance, but do not turn
+            // dormant path lists into coordination or execution authority.
+            spawn.read_scopes.clear();
+            spawn.write_scopes.clear();
+            self.agent_effective_working_directory(parent_pane.as_str())
+        } else {
+            let cwd = self.qualified_subagent_scope_directory(parent_pane.as_str())?;
+            let maximum = self.effective_host_path_scopes(
+                parent_pane.as_str(),
+                &cwd,
+                parent_declaration.as_ref(),
+            )?;
+            let requested = host_resolved_path_scopes(
+                &cwd,
+                &[],
+                &[],
+                &spawn
+                    .read_scopes
+                    .iter()
+                    .chain(&spawn.write_scopes)
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )?;
+            let narrow = |inherited: &[String], declared: &[String], explicit| {
+                if explicit {
+                    let paths = declared
+                        .iter()
+                        .map(|path| requested.path_evidence[path].canonical_path.clone())
+                        .collect::<Vec<_>>();
+                    narrow_subagent_scope_paths(inherited, &paths)
+                } else {
+                    inherited.to_vec()
+                }
             };
-            spawn.write_scopes = if write_scopes_requested {
-                narrow_subagent_scope_paths(
-                    parent_authority.current_directory(),
-                    parent_authority.write_scopes(),
-                    &spawn.write_scopes,
-                )
-            } else {
-                parent_authority.write_scopes().to_vec()
-            };
-            for write_scope in &spawn.write_scopes {
-                if !spawn.read_scopes.contains(write_scope) {
-                    spawn.read_scopes.push(write_scope.clone());
+            spawn.read_scopes = narrow(
+                &maximum.read_scopes,
+                &spawn.read_scopes,
+                read_scopes_requested,
+            );
+            spawn.write_scopes = narrow(
+                &maximum.write_scopes,
+                &spawn.write_scopes,
+                write_scopes_requested,
+            );
+            // Every writable projection is also readable. Clip writes to the
+            // effective read axis instead of promoting reads past its ceiling.
+            spawn.write_scopes =
+                narrow_subagent_scope_paths(&spawn.read_scopes, &spawn.write_scopes);
+            if spawn.cooperation_mode == mez_agent::CooperationMode::ExploreOnly {
+                spawn.write_scopes.clear();
+            }
+            // A missing output can remain a grant only on the write axis.
+            // Dropping that write must not make unrelated existing reads fail.
+            let mut reads = Vec::new();
+            for path in spawn.read_scopes {
+                if spawn.write_scopes.contains(&path) {
+                    reads.push(path);
+                } else {
+                    let evidence = crate::security::filesystem::resolve_host_path(&cwd, &path)?;
+                    if evidence.canonical_path != path {
+                        return Err(MezError::conflict(
+                            "delegated read path changed during scope resolution",
+                        ));
+                    }
+                    if evidence.kind == mez_agent::permissions::ResolvedPathKind::Existing {
+                        reads.push(path);
+                    }
                 }
             }
-        }
-        if spawn.cooperation_mode == mez_agent::CooperationMode::ExploreOnly {
-            spawn.write_scopes.clear();
-        }
+            spawn.read_scopes = reads;
+            Some(cwd)
+        };
         if let Err(error) = spawn.validate() {
             // Every spawn denial is audited exactly once, before any child
             // state exists. This covers a scoped parent whose declared mode
@@ -766,7 +822,6 @@ impl RuntimeSessionService {
             RuntimeSubagentPlacement::NewPane { .. } => None,
         };
         spawn.placement = "new-window".to_string();
-        let child_start_directory = self.subagent_parent_working_directory(&spawn.parent_agent_id);
         let child_startup_mode =
             inherited_shell_mode.unwrap_or_else(|| self.agent_default_shell_mode());
         let started = self.spawn_subagent_pane_in_parent_group(
@@ -804,9 +859,8 @@ impl RuntimeSessionService {
             return Err(error);
         }
         self.set_subagent_lineage(child_agent_id.clone(), child_lineage);
-        let current_directory = self
-            .pane_current_working_directory(&started.pane_id)
-            .or_else(|| child_start_directory.clone())
+        let current_directory = child_start_directory
+            .or_else(|| self.pane_current_working_directory(&started.pane_id))
             .map(|path| path.to_string_lossy().to_string())
             .unwrap_or_else(|| ".".to_string());
         // The child declaration records the provenance that actually authorized
@@ -822,9 +876,9 @@ impl RuntimeSessionService {
             read_scopes: spawn.read_scopes.clone(),
             write_scopes: spawn.write_scopes.clone(),
             permission_preset: profile.permission_preset.or_else(|| {
-                parent_authority
+                parent_declaration
                     .as_ref()
-                    .and_then(SubagentParentAuthority::permission_preset)
+                    .and_then(|declaration| declaration.permission_preset)
             }),
         };
         self.set_subagent_scope_declaration(child_agent_id.clone(), child_scope.clone());
@@ -1493,51 +1547,68 @@ impl RuntimeSessionService {
         Some(name)
     }
 
-    /// Returns the best known working directory for the parent agent pane.
-    fn subagent_parent_working_directory(&self, parent_agent_id: &str) -> Option<PathBuf> {
-        let parent_pane_id = pane_id_from_runtime_agent_id(parent_agent_id)?;
-        self.agent_effective_working_directory(parent_pane_id.as_str())
-    }
-
-    /// Returns the genuine parent authority that may be inherited by a new child.
-    ///
-    /// Scoped parents retain their already narrowed declaration, including the
-    /// provenance of the approval that granted its cooperation mode. A root
-    /// parent contributes filesystem bounds only when Bubblewrap confinement is
-    /// active, preventing the child from discovering a different trusted-project
-    /// default after it starts. Root bounds never carry a cooperation mode or
-    /// approval provenance, so a child's requested mode can never be minted from
-    /// them and explore-only is never forced onto an unrelated request.
-    fn subagent_parent_authority(&self, parent_agent_id: &str) -> Option<SubagentParentAuthority> {
-        if let Some(scope) = self.subagent_scope_declaration(parent_agent_id) {
-            return Some(SubagentParentAuthority::ScopedParentDeclaration(scope));
+    /// A local child cannot inherit a foreign pane's path names as host grants.
+    /// Use owned native navigation or the live pane root's cwd, never cached
+    /// foreground metadata. Resolve without injecting input or probing a backend.
+    fn qualified_subagent_scope_directory(&self, pane: &str) -> Result<PathBuf> {
+        let pid = self
+            .primary_pid_for_live_pane_process(pane)
+            .ok_or_else(|| {
+                MezError::conflict("confined delegation requires a live parent pane process")
+            })?;
+        let lifetime = mez_mux::process::process_start_token_for_pid(pid).ok_or_else(|| {
+            MezError::conflict("confined delegation requires a qualified parent process lifetime")
+        })?;
+        if self.pane_has_foreign_shell_boundary(pane)
+            || (self.effective_agent_shell_mode_for_pane(pane)
+                != crate::runtime::config::ShellMode::Native
+                && !self
+                    .pane_foreground_process_group_observation(pane)
+                    .0
+                    .is_some_and(|group| {
+                        group == pid || group == self.pane_primary_process_group_id(pane, pid)
+                    }))
+        {
+            return Err(MezError::conflict(
+                "cannot delegate local filesystem grants from a foreign or unqualified pane",
+            ));
         }
-        let parent_pane_id = pane_id_from_runtime_agent_id(parent_agent_id)?;
-        let sandbox_config = self.sandbox_config_for_pane(parent_pane_id.as_str());
-        if !crate::runtime::config::sandbox_applies_to_policy(
-            &sandbox_config,
-            &self.permission_policy_for_agent(parent_agent_id),
-        ) {
-            return None;
-        }
-        let current_directory = self
-            .agent_effective_working_directory(parent_pane_id.as_str())
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_else(|| ".".to_string());
-        let (mut read_scopes, write_scopes) =
-            self.primary_path_scope_paths(parent_pane_id.as_str());
-        for write_scope in &write_scopes {
-            if !read_scopes.contains(write_scope) {
-                read_scopes.push(write_scope.clone());
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            // Matching the mount namespace alone does not exclude chroot.
+            for entry in ["ns/mnt", "root"] {
+                let identity = |owner: &str| -> std::io::Result<_> {
+                    let metadata = std::fs::metadata(format!("/proc/{owner}/{entry}"))?;
+                    Ok((metadata.dev(), metadata.ino()))
+                };
+                if !matches!((identity("self"), identity(&pid.to_string())), (Ok(host), Ok(parent)) if host == parent)
+                {
+                    return Err(MezError::conflict(
+                        "parent pane filesystem does not match the local delegation resolver",
+                    ));
+                }
             }
         }
-        Some(SubagentParentAuthority::RootFilesystemBounds(
-            SubagentParentFilesystemBounds {
-                current_directory,
-                read_scopes,
-                write_scopes,
-            },
-        ))
+        let cwd = self
+            .native_agent_working_directory(pane)
+            .map(Path::to_path_buf)
+            .or_else(|| mez_mux::process::current_working_directory_for_pid(pid))
+            .ok_or_else(|| MezError::conflict("parent pane working directory is unavailable"))?;
+        let physical = cwd.canonicalize().map_err(|error| {
+            MezError::conflict(format!(
+                "cannot resolve parent pane working directory: {error}"
+            ))
+        })?;
+        if !physical.is_dir()
+            || self.primary_pid_for_live_pane_process(pane) != Some(pid)
+            || mez_mux::process::process_start_token_for_pid(pid) != Some(lifetime)
+        {
+            return Err(MezError::conflict(
+                "parent pane source changed during delegation",
+            ));
+        }
+        Ok(physical)
     }
 
     /// Derives the immutable child action catalog from the parent's frozen
@@ -2065,26 +2136,14 @@ impl RuntimeSessionService {
     }
 }
 
-/// Intersects requested child paths with one parent authority axis.
-///
-/// This lexical pre-filter never grants a path outside the parent declaration.
-/// Pane-shell canonicalization remains the final authority boundary before
-/// Bubblewrap compilation.
-fn narrow_subagent_scope_paths(
-    current_directory: &str,
-    maximum: &[String],
-    requested: &[String],
-) -> Vec<String> {
+/// Intersects one axis of two already physically resolved authority sets.
+fn narrow_subagent_scope_paths(maximum: &[String], requested: &[String]) -> Vec<String> {
     let mut narrowed = Vec::new();
     for requested_path in requested {
-        let requested_normalized =
-            normalized_subagent_scope_path(current_directory, requested_path);
         for maximum_path in maximum {
-            let maximum_normalized =
-                normalized_subagent_scope_path(current_directory, maximum_path);
-            let selected = if requested_normalized.starts_with(&maximum_normalized) {
+            let selected = if Path::new(requested_path).starts_with(maximum_path) {
                 Some(requested_path)
-            } else if maximum_normalized.starts_with(&requested_normalized) {
+            } else if Path::new(maximum_path).starts_with(requested_path) {
                 Some(maximum_path)
             } else {
                 None
@@ -2097,29 +2156,6 @@ fn narrow_subagent_scope_paths(
         }
     }
     narrowed
-}
-
-/// Resolves lexical scope components against the parent's observed directory.
-fn normalized_subagent_scope_path(current_directory: &str, path: &str) -> PathBuf {
-    let path = Path::new(path);
-    let combined = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        PathBuf::from(current_directory).join(path)
-    };
-    let mut normalized = PathBuf::new();
-    for component in combined.components() {
-        match component {
-            std::path::Component::RootDir => normalized.push("/"),
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                let _ = normalized.pop();
-            }
-            std::path::Component::Normal(part) => normalized.push(part),
-            std::path::Component::Prefix(_) => {}
-        }
-    }
-    normalized
 }
 
 #[cfg(test)]

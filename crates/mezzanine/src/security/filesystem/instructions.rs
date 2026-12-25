@@ -26,10 +26,22 @@ pub(crate) const INSTRUCTION_FILE_READ_LIMIT: u64 = 32_768;
 /// UTF-8, and changed objects fail without publishing partial discovery. The
 /// logical scope is supplied separately because a same-project link may point
 /// to shared content without changing the scope of its directory entry.
+#[cfg(test)]
 pub(crate) fn read_scoped_instruction_file(
     scopes: &PathScopes,
     requested: &str,
     logical_scope: &Path,
+) -> Result<Option<DiscoveredInstructionFile>> {
+    read_scoped_instruction_file_with_authority(scopes, requested, logical_scope, |_| true)
+}
+
+/// Checks independent caller authority against the same physical target that
+/// the descriptor-backed reader uses, before opening or reading that target.
+pub(crate) fn read_scoped_instruction_file_with_authority(
+    scopes: &PathScopes,
+    requested: &str,
+    logical_scope: &Path,
+    authorized: impl FnOnce(&Path) -> bool,
 ) -> Result<Option<DiscoveredInstructionFile>> {
     if scopes.resolution_status == PathResolutionStatus::Unresolved {
         return Err(MezError::forbidden(
@@ -37,6 +49,11 @@ pub(crate) fn read_scoped_instruction_file(
         ));
     }
     let physical = resolve_physical(Path::new(&scopes.current_directory), requested)?;
+    if !authorized(&physical.path) {
+        return Err(MezError::forbidden(
+            "instruction source lacks project trust",
+        ));
+    }
     if !scopes
         .read_scopes
         .iter()

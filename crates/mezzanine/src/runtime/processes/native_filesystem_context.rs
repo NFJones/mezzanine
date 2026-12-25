@@ -15,7 +15,7 @@ use mez_mux::process::{current_working_directory_for_pid, process_start_token_fo
 
 use crate::error::{MezError, Result};
 use crate::runtime::RuntimeSessionService;
-use crate::runtime::config::{ResourceAuthorityConfig, ShellMode};
+use crate::runtime::config::{ResourceAuthorityConfig, SandboxConfig, ShellMode};
 use crate::security::filesystem::capability::NativeFilesystemRoot;
 
 /// Immutable actor source data, deliberately without executable/environment data.
@@ -47,13 +47,21 @@ pub(crate) struct NativeFilesystemContext {
     default_mode: Arc<()>,
     /// Applied configuration identity at source capture.
     config_generation: u64,
+    /// Effective pane backend and approval mode at original selection.
+    sandbox: SandboxConfig,
+    approval_mode: mez_agent::ApprovalPolicy,
     /// Captured configured resource provenance, not a computed grant.
-    resources: ResourceAuthorityConfig,
+    resources: Option<ResourceAuthorityConfig>,
     /// Captured inherited child restriction; replacement cannot widen it.
     child: Option<SubagentScopeDeclaration>,
 }
 
 impl NativeFilesystemContext {
+    /// Returns the operation directory captured from the owned native source.
+    pub(crate) fn operation_directory(&self) -> &std::path::Path {
+        &self.operation_directory
+    }
+
     /// Compares immutable mutation-source metadata for duplicate success guards.
     /// Retaining both contexts pins mode allocations against ABA. Equality grants
     /// no read/write permission and performs no filesystem or shell inference.
@@ -71,6 +79,8 @@ impl NativeFilesystemContext {
             && Arc::ptr_eq(&self.pane_mode, &other.pane_mode)
             && Arc::ptr_eq(&self.default_mode, &other.default_mode)
             && self.config_generation == other.config_generation
+            && self.sandbox == other.sandbox
+            && self.approval_mode == other.approval_mode
             && self.resources == other.resources
             && self.child == other.child
     }
@@ -119,6 +129,9 @@ impl RuntimeSessionService {
                 "native filesystem root changed during source capture",
             ));
         }
+        let sandbox = self.sandbox_config_for_pane(&turn.pane_id);
+        let policy = self.permission_policy_for_turn(turn);
+        let filter = crate::runtime::config::sandbox_applies_to_policy(&sandbox, &policy);
         Ok(NativeFilesystemContext {
             turn: turn.turn_id.clone(),
             agent: turn.agent_id.clone(),
@@ -133,8 +146,10 @@ impl RuntimeSessionService {
             pane_mode,
             default_mode,
             config_generation: self.session.config_generation,
-            resources: self.configured_permissions().resources.clone(),
-            child: self.subagent_scope_declaration_for_turn(turn),
+            sandbox,
+            approval_mode: policy.approval_policy,
+            resources: filter.then(|| self.configured_permissions().resources.clone()),
+            child: self.native_patch_child_source(turn, filter),
         })
     }
 
@@ -146,6 +161,9 @@ impl RuntimeSessionService {
         turn: &AgentTurnRecord,
         source: &NativeFilesystemContext,
     ) -> Result<bool> {
+        if !self.native_patch_sandbox_is_current(turn, source) {
+            return Ok(false);
+        }
         let Some(session) = self.agent_shell_store().get(&source.pane) else {
             return Ok(false);
         };
@@ -164,8 +182,6 @@ impl RuntimeSessionService {
                 &source.default_mode,
             )
             || self.session.config_generation != source.config_generation
-            || self.configured_permissions().resources != source.resources
-            || self.subagent_scope_declaration_for_turn(turn) != source.child
             || self.native_filesystem_root_source(&source.pane)? != source.root
         {
             return Ok(false);
@@ -220,7 +236,7 @@ impl RuntimeSessionService {
                 "native filesystem registered source changed before scope resolution",
             ));
         }
-        let scopes = self.native_filesystem_scopes_for_turn(turn, &source.operation_directory)?;
+        let scopes = self.native_patch_path_boundary(turn, &source.operation_directory)?;
         if !self.native_filesystem_registered_source_is_current(owner)
             || !self.native_filesystem_registered_environment_current(turn, source)?
         {
@@ -240,7 +256,8 @@ impl RuntimeSessionService {
         turn: &AgentTurnRecord,
         source: &NativeFilesystemContext,
     ) -> Result<bool> {
-        if turn.turn_id != source.turn
+        if !self.native_patch_sandbox_is_current(turn, source)
+            || turn.turn_id != source.turn
             || turn.agent_id != source.agent
             || turn.conversation_id != source.conversation
             || turn.pane_id != source.pane
@@ -251,14 +268,44 @@ impl RuntimeSessionService {
                 &source.default_mode,
             )
             || self.session.config_generation != source.config_generation
-            || self.configured_permissions().resources != source.resources
-            || self.subagent_scope_declaration_for_turn(turn) != source.child
             || self.native_filesystem_root_source(&source.pane)? != source.root
         {
             return Ok(false);
         }
         Ok(current_working_directory_for_pid(source.root.0).as_ref()
             == Some(&source.process_directory))
+    }
+
+    /// Refuses reusing a prepared or approved source under a different backend
+    /// or approval mode, including transitions to and from host access.
+    fn native_patch_sandbox_is_current(
+        &self,
+        turn: &AgentTurnRecord,
+        source: &NativeFilesystemContext,
+    ) -> bool {
+        let sandbox = self.sandbox_config_for_pane(&source.pane);
+        let policy = self.permission_policy_for_turn(turn);
+        let filter = crate::runtime::config::sandbox_applies_to_policy(&sandbox, &policy);
+        sandbox == source.sandbox
+            && policy.approval_policy == source.approval_mode
+            && filter.then_some(&self.configured_permissions().resources)
+                == source.resources.as_ref()
+            && self.native_patch_child_source(turn, filter) == source.child
+    }
+
+    /// Captures cooperation and preset separately from the dormant path axes.
+    fn native_patch_child_source(
+        &self,
+        turn: &AgentTurnRecord,
+        filter: bool,
+    ) -> Option<SubagentScopeDeclaration> {
+        let mut child = self.subagent_scope_declaration(&turn.agent_id)?;
+        if !filter {
+            child.current_directory.clear();
+            child.read_scopes.clear();
+            child.write_scopes.clear();
+        }
+        Some(child)
     }
 
     /// Reads the live owned pane root lifetime without executable inference.

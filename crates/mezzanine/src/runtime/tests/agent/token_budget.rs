@@ -160,6 +160,14 @@ async fn runtime_budget_provider_claim_does_not_issue_pane_preparation() {
         (PaneReadinessState::PromptCandidate, true),
     ] {
         let mut scene = Scene::new();
+        let sandbox = crate::runtime::config::runtime_configured_permissions_from_config(
+            &serde_json::json!({"permissions":{"sandbox":"bubblewrap"}}),
+        )
+        .unwrap()
+        .sandbox;
+        scene
+            .service
+            .set_pane_sandbox_override_for_tests("%1", sandbox);
         let mut trust = ProjectTrustStore::default();
         trust
             .decide(scene._root.to_path_buf(), TrustDecision::Trusted, None)

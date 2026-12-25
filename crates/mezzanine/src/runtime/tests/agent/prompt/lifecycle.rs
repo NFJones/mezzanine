@@ -3308,12 +3308,14 @@ fn trusted_project_subagent_scope_service(
     let working_directory = project_root.join("src");
     fs::create_dir_all(project_root.join(".git")).unwrap();
     fs::create_dir_all(&working_directory).unwrap();
+    fs::create_dir(working_directory.join("generated")).unwrap();
     let mut service = test_runtime_service();
     let primary = service
         .attach_primary("primary", true, Size::new(100, 30).unwrap(), 120)
         .unwrap();
-    service.start_initial_pane_process(Some("cat")).unwrap();
-    service.set_pane_current_working_directory("%1".to_string(), working_directory.clone());
+    service
+        .start_initial_pane_process_with_launch_context(Some("cat"), Some(&working_directory), None)
+        .unwrap();
     let configured =
         crate::runtime::config::runtime_configured_permissions_from_config(&serde_json::json!({
             "permissions": {"sandbox": "bubblewrap"}
@@ -3824,7 +3826,7 @@ fn runtime_subagent_explicit_empty_scopes_do_not_inherit_parent_authority() {
         read_scopes: Vec::new(),
         read_scopes_defaulted: false,
         write_scopes: Vec::new(),
-        write_scopes_defaulted: false,
+        write_scopes_defaulted: true,
         session_mode: SubagentSessionMode::New,
         initial_model_size: None,
         initial_reasoning_effort: None,
@@ -3908,8 +3910,10 @@ fn runtime_subagent_requested_scopes_only_narrow_parent_authority() {
 
     let (_, scope) = spawn_idle_subagent_scope(&mut service, &primary, spawn);
 
-    assert_eq!(scope.read_scopes, vec!["generated"]);
-    assert_eq!(scope.write_scopes, vec!["generated"]);
+    let expected = project_root.join("src/generated").canonicalize().unwrap();
+    let expected = expected.to_str().unwrap();
+    assert_eq!(scope.read_scopes, vec![expected]);
+    assert_eq!(scope.write_scopes, vec![expected]);
     assert!(
         !scope
             .read_scopes
@@ -3968,6 +3972,95 @@ fn runtime_nested_subagent_cannot_rediscover_broader_trusted_authority() {
 
     assert_eq!(nested_scope.read_scopes, parent_scope.read_scopes);
     assert_eq!(nested_scope.write_scopes, parent_scope.write_scopes);
+    service.terminate_all_pane_processes().unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// Omitted scopes preserve an exact, not-yet-created write target across
+/// generations without giving either child access to its containing directory.
+#[test]
+fn runtime_nested_subagent_inherits_missing_write_target() {
+    let (mut service, primary, root, project) =
+        trusted_project_subagent_scope_service("runtime-nested-missing-write-target");
+    service.set_auth_store(crate::security::auth::AuthStore::new(
+        crate::security::auth::AuthPaths::under_config_root(&root.join("fixture-config")),
+    ));
+    service.replace_config_layers(vec![ConfigLayer {
+        name: "offline-scope-provider".into(),
+        path: None,
+        format: ConfigFormat::Toml,
+        scope: ConfigScope::Primary,
+        trusted: true,
+        text: "[agents]\ndefault_provider=\"runtime-batch\"\ndefault_model_profile=\"default\"\nshell_mode=\"native\"\n[providers.runtime-batch]\nkind=\"openai-compatible\"\nbase_url=\"http://127.0.0.1:9/v1\"\nmodels=[\"test\"]\ndefault_model=\"test\"\n[model_profiles.default]\nprovider=\"runtime-batch\"\nmodel=\"test\"\ncontext_window_tokens=128000\n".into(),
+    }]).unwrap();
+    let cwd = project.join("src").canonicalize().unwrap();
+    let target = cwd.join("output");
+    let readable = cwd.join("generated");
+    let missing_read = cwd.join("unavailable-read");
+    let retired_read = cwd.join("retired-read");
+    fs::create_dir(&retired_read).unwrap();
+    let configured = crate::runtime::config::runtime_configured_permissions_from_config(
+        &serde_json::json!({"permissions": {"sandbox": "bubblewrap", "read_scopes": [&readable, &missing_read, &retired_read], "write_scopes": [&target]}}),
+    )
+    .unwrap();
+    service
+        .integration
+        .replace_configured_permissions(configured);
+    let mut request = SubagentSpawnRequest {
+        parent_agent_id: "agent-%1".into(),
+        requested_role: "worker".into(),
+        placement: "new-pane".into(),
+        cooperation_mode: CooperationMode::OwnedWrite,
+        cooperation_mode_defaulted: false,
+        read_scopes: Vec::new(),
+        read_scopes_defaulted: true,
+        write_scopes: Vec::new(),
+        write_scopes_defaulted: true,
+        session_mode: SubagentSessionMode::New,
+        initial_model_size: None,
+        initial_reasoning_effort: None,
+        task_prompt: "prepare an exact output file".into(),
+        explicit_user_approval: false,
+        skip_initial_turn: true,
+    };
+    let read = readable.to_str().unwrap().to_string();
+    let write = target.to_str().unwrap().to_string();
+    let retired = retired_read.to_str().unwrap().to_string();
+    let mut narrowed = request.clone();
+    for _ in 0..2 {
+        let (child, scope) = spawn_idle_subagent_scope(&mut service, &primary, request.clone());
+        assert_eq!(
+            scope.read_scopes,
+            [read.clone(), write.clone(), retired.clone()]
+        );
+        assert_eq!(scope.write_scopes, std::slice::from_ref(&write));
+        narrowed.parent_agent_id = request.parent_agent_id;
+        request.parent_agent_id = child;
+    }
+    narrowed.read_scopes = vec![read.clone(), retired.clone()];
+    narrowed.read_scopes_defaulted = false;
+    narrowed.write_scopes_defaulted = false;
+    let (child, scope) = spawn_idle_subagent_scope(&mut service, &primary, narrowed);
+    let resolved = RuntimeSessionService::resolve_inherited_host_path_scopes(&scope, &cwd).unwrap();
+    assert_eq!(resolved.read_scopes, [read.clone(), retired]);
+    assert!(resolved.write_scopes.is_empty());
+    fs::remove_dir(&retired_read).unwrap();
+    let turn = service
+        .start_agent_prompt_turn(
+            child.strip_prefix("agent-").unwrap(),
+            "Read the generated directory",
+        )
+        .unwrap();
+    let agent = mez_core::ids::AgentId::opaque(child).unwrap();
+    let dispatch = service
+        .claim_configured_agent_provider_task(&agent, &turn.turn_id)
+        .unwrap()
+        .expect("an unavailable configured mapping must not block the child provider claim");
+    assert!(dispatch.sandbox_first_local_prompts);
+    let scopes = dispatch.path_scopes.unwrap();
+    assert_eq!(scopes.read_scopes, [read]);
+    assert!(scopes.write_scopes.is_empty());
+    assert!(!target.exists());
     service.terminate_all_pane_processes().unwrap();
     fs::remove_dir_all(root).unwrap();
 }

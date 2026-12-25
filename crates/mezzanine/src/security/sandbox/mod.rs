@@ -1436,6 +1436,18 @@ fn maximum_grants(authority: &PathScopes) -> Vec<SandboxPathGrant> {
             .iter()
             .map(|path| authority_path_grant(authority, path, SandboxPathAccess::ReadWrite)),
     );
+    // A create target may need a parent mount, but the mount itself must be
+    // covered on the same access axis. Omit grants the backend cannot represent
+    // without exposing more than the resolved ceiling.
+    grants.retain(|grant| {
+        let scopes = match grant.access {
+            SandboxPathAccess::ReadOnly => &authority.read_scopes,
+            SandboxPathAccess::ReadWrite => &authority.write_scopes,
+        };
+        scopes
+            .iter()
+            .any(|scope| Path::new(&grant.enforcement_path).starts_with(scope))
+    });
     normalize_grants(grants)
 }
 

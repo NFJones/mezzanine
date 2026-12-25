@@ -56,10 +56,17 @@ fn admit_batch(
     service.set_agent_shell_mode_override("%1", Some(crate::runtime::config::ShellMode::Native));
     service.permission_policy_mut().set_approval_bypass(true);
     if patch.is_some() {
-        let cwd = std::env::current_dir().unwrap();
+        let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+        service
+            .agent_shell_store_mut()
+            .ensure_session("%1")
+            .unwrap()
+            .record_native_working_directory(cwd, 0)
+            .unwrap();
+        // This tests native worker handoff, not platform sandbox capability.
         service.integration.replace_configured_permissions(
             crate::runtime::config::runtime_configured_permissions_from_config(
-                &serde_json::json!({"permissions":{"read_scopes":[cwd],"write_scopes":[cwd]}}),
+                &serde_json::json!({"permissions":{"sandbox":"policy-only"}}),
             )
             .unwrap(),
         );
@@ -754,9 +761,10 @@ async fn runtime_native_siblings_patch_then_shell_and_discovery_advance() {
         })
         .await
         .unwrap();
+        let result = outcome.result.clone();
         let mut batch = crate::runtime::RuntimeEventBatch::new();
         batch.push(crate::runtime::RuntimeEvent::NativeShell(outcome));
-        Some(actor.handle.submit_runtime_events(batch).await)
+        Some((result, actor.handle.submit_runtime_events(batch).await))
     } else {
         None
     };
@@ -791,16 +799,13 @@ async fn runtime_native_siblings_patch_then_shell_and_discovery_advance() {
     fs::remove_dir_all(root).unwrap();
     assert_eq!(patched.unwrap(), "patched-once\n");
     assert!(service.pending_native_filesystem_actions().is_empty());
-    assert_eq!(
-        applied
-            .unwrap_or_else(|| panic!(
-                "final patch completion must automatically dispatch B: {diagnostic}"
-            ))
-            .unwrap()
-            .applied,
-        1
-    );
-    assert_eq!(effects.unwrap(), "b\n");
+    let (output, applied) = applied.unwrap_or_else(|| {
+        panic!("final patch completion must automatically dispatch B: {diagnostic}")
+    });
+    assert_eq!(applied.unwrap().applied, 1);
+    let output = output.expect("native shell B must launch and complete");
+    assert_eq!(output.exit_code, Some(0), "{output:?}");
+    assert_eq!(effects.expect(&output.stderr), "b\n");
     let pending = pending.unwrap();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].turn_id, "turn-1");

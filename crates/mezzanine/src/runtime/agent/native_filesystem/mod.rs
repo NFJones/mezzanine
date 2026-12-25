@@ -68,6 +68,28 @@ impl RuntimeSessionService {
             ));
         };
         let operation = NativePatchOperation::parse(patch, *strip)?;
+        // The unconfined capability is cwd-local, not a sandbox write grant.
+        // Check both endpoints of moves before registering any producer.
+        if !crate::runtime::config::sandbox_applies_to_policy(
+            &self.sandbox_config_for_pane(&turn.pane_id),
+            &self.permission_policy_for_turn(turn),
+        ) && operation.effects.iter().any(|effect| {
+            use mez_agent::native_action::PatchEffect;
+            let absolute = |path: &str| std::path::Path::new(path).is_absolute();
+            match effect {
+                PatchEffect::Create(path)
+                | PatchEffect::Update(path)
+                | PatchEffect::Delete(path) => absolute(path),
+                PatchEffect::Move {
+                    source,
+                    destination,
+                } => absolute(source) || absolute(destination),
+            }
+        }) {
+            return Err(MezError::forbidden(
+                "unconfined native patch requires cwd-relative paths",
+            ));
+        }
         let owner = self.native_filesystem_slot(turn, action, execution)?;
         let source = self.capture_native_filesystem_context(turn)?;
         let deadline = if turn.deadline_at_unix_millis == 0 {
@@ -449,10 +471,14 @@ impl RuntimeSessionService {
         scopes: &PathScopes,
     ) -> Result<()> {
         let policy = self.permission_policy_for_turn(&work.owner.turn);
+        let filter_paths = crate::runtime::config::sandbox_applies_to_policy(
+            &self.sandbox_config_for_pane(&work.owner.turn.pane_id),
+            &policy,
+        );
         let current = policy.evaluate_shell_command_structured_with_approvals_scoped(
             work.identity.operation.policy_descriptor(),
             self.session_approvals(),
-            Some(scopes),
+            filter_paths.then_some(scopes),
         );
         match current.decision {
             RuleDecision::Forbid => Err(MezError::forbidden(

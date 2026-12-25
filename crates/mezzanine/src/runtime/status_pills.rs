@@ -1573,6 +1573,13 @@ impl crate::runtime::RuntimeSessionService {
         if !origin.trusted {
             return Err("provider source layer is not trusted".to_string());
         }
+        let policy = self.permission_policy_for_pane(pane_id);
+        if !crate::runtime::config::sandbox_applies_to_policy(
+            &self.sandbox_config_for_pane(pane_id),
+            &policy,
+        ) {
+            return Err("pane status provider requires an active OS sandbox".to_string());
+        }
         let context = match self.native_shell_context_for_pane(pane_id) {
             Ok(context) => context,
             Err(error) => {
@@ -1582,7 +1589,6 @@ impl crate::runtime::RuntimeSessionService {
         if std::fs::canonicalize(context.working_directory()).is_err() {
             return Err("pane working directory is unavailable".to_string());
         }
-        let policy = self.permission_policy_for_pane(pane_id);
         let path_scopes = match self.native_path_scopes_for_pane_status_provider(pane_id, &context)
         {
             Ok(Some(path_scopes)) => path_scopes,

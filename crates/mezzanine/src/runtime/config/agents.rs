@@ -752,10 +752,8 @@ pub(crate) fn runtime_subagent_profiles_from_config(
             .or_else(|| runtime_json_string(object.get("default_mode")))
             .map(runtime_cooperation_mode)
             .transpose()?;
-        let default_read_scopes =
-            runtime_json_string_array(object.get("default_read_scopes"))?.unwrap_or_default();
-        let default_write_scopes =
-            runtime_json_string_array(object.get("default_write_scopes"))?.unwrap_or_default();
+        let default_read_scopes = runtime_json_string_array(object.get("default_read_scopes"))?;
+        let default_write_scopes = runtime_json_string_array(object.get("default_write_scopes"))?;
         profiles.insert(
             profile_id.clone(),
             SubagentProfile {

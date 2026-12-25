@@ -924,12 +924,7 @@ impl crate::runtime::RuntimeSessionService {
         let Some(scope) = self.subagent_scope_declaration(&agent_id) else {
             return Ok(Some(primary));
         };
-        let child = host_resolved_path_scopes(
-            Path::new(&scope.current_directory),
-            &scope.read_scopes,
-            &scope.write_scopes,
-            &[],
-        )?;
+        let child = Self::resolve_inherited_host_path_scopes(&scope, context.working_directory())?;
         let restricted = primary
             .intersection(&child)
             .map_err(|error| MezError::invalid_state(error.message()))?;
@@ -996,12 +991,19 @@ impl crate::runtime::RuntimeSessionService {
                     .cloned(),
             );
         }
-        host_resolved_path_scopes(
-            Path::new(&maximum.current_directory),
-            &maximum.read_scopes,
-            &maximum.write_scopes,
-            &additional_paths.into_iter().collect::<Vec<_>>(),
-        )
+        // The maximum already holds resolved grants (including implied reads
+        // of create targets). Resolve only the command's additional effects;
+        // feeding the maximum back into the authored resolver would treat
+        // an implied read as a requirement that the output already exist.
+        let mut scopes = maximum;
+        for path in additional_paths {
+            let resolved = crate::security::filesystem::resolve_host_path(
+                Path::new(&scopes.current_directory),
+                &path,
+            )?;
+            scopes.path_evidence.insert(path, resolved);
+        }
+        Ok(scopes)
     }
 
     /// Returns the deepest trusted project containing the root-process cwd.

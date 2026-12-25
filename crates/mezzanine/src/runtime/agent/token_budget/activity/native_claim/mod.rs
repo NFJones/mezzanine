@@ -703,6 +703,7 @@ impl RuntimeSessionService {
         if revocations.contains_key(&turn.pane_id) {
             return Ok(None);
         }
+        self.refresh_project_trust_store_from_disk_if_changed()?;
         let candidate = self.select_budget_pane_workload_plan(&turn)?;
         let action = candidate.action_id().to_owned();
         let marker = crate::runtime::config::runtime_marker_for_action(&turn, &action)?;

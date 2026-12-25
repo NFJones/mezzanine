@@ -431,10 +431,10 @@ impl MessageService {
                 return Err(MessageError::conflict(MMP_DUPLICATE_MESSAGE_ID_MESSAGE));
             }
             if let Some(Some(receipt)) = policy.receipts.get(&key)
-                && !self
+                && self
                     .registration_tokens
                     .get(sender)
-                    .is_some_and(|live| live.native_namespace == receipt.registration)
+                    .is_none_or(|live| live.native_namespace != receipt.registration)
             {
                 return Err(MessageError::conflict(MMP_DUPLICATE_MESSAGE_ID_MESSAGE));
             }

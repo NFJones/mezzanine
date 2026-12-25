@@ -946,6 +946,10 @@ impl RuntimeSessionService {
             )
             || self.pane_has_uncertified_foreign_shell_boundary(pane)
             || self.turn_has_running_readiness_probe(&turn.turn_id)
+            || !crate::runtime::config::sandbox_applies_to_policy(
+                &self.sandbox_config_for_pane(pane),
+                &self.permission_policy_for_turn(turn),
+            )
         {
             return Ok(false);
         }
@@ -1037,11 +1041,19 @@ impl RuntimeSessionService {
             ));
         }
 
-        let primary_path_resolution_request =
-            self.primary_path_resolution_request(&turn.pane_id)?;
+        let permission_policy = self.permission_policy_for_turn(&turn);
+        let sandbox_config = self.sandbox_config_for_pane(&turn.pane_id);
+        let sandbox_first_local_prompts =
+            crate::runtime::config::sandbox_applies_to_policy(&sandbox_config, &permission_policy);
+        let primary_path_resolution_request = if sandbox_first_local_prompts && !native_mode {
+            self.primary_path_resolution_request(&turn.pane_id)?
+        } else {
+            None
+        };
         let subagent_scope = self.subagent_scope_declaration_for_turn(&turn);
         let subagent_path_resolution_request = subagent_scope
             .as_ref()
+            .filter(|_| sandbox_first_local_prompts && !native_mode)
             .map(Self::subagent_path_resolution_request)
             .transpose()?
             .flatten();
@@ -1131,6 +1143,7 @@ impl RuntimeSessionService {
 
         let native_path_scopes = native_context
             .as_ref()
+            .filter(|_| sandbox_first_local_prompts)
             .map(|context| self.native_path_scopes_for_turn(&turn, context))
             .transpose()?
             .flatten();
@@ -1154,21 +1167,27 @@ impl RuntimeSessionService {
             None
         };
 
-        let resolved_subagent_path_scopes = if native_mode {
+        let resolved_subagent_path_scopes = if !sandbox_first_local_prompts {
+            None
+        } else if native_mode {
             subagent_scope
                 .is_some()
                 .then_some(native_path_scopes)
                 .flatten()
         } else if let Some(scope) = subagent_scope.as_ref() {
-            if let Some(request) = subagent_path_resolution_request {
+            if let (Some(request), Some(primary)) = (
+                subagent_path_resolution_request,
+                resolved_primary_path_scopes.as_ref(),
+            ) {
                 match self.path_scopes_for_pane_request(&turn.pane_id, &request)? {
-                    Some(scopes) => Some(if let Some(primary) = &resolved_primary_path_scopes {
-                        primary
-                            .intersection(&scopes)
-                            .map_err(|error| MezError::invalid_state(error.message()))?
-                    } else {
-                        scopes
-                    }),
+                    Some(scopes) => {
+                        Self::validate_inherited_path_resolution(scope, &scopes)?;
+                        Some(
+                            primary
+                                .intersection(&scopes)
+                                .map_err(|error| MezError::invalid_state(error.message()))?,
+                        )
+                    }
                     None => {
                         if pane_preparation_deferred {
                             return Ok(None);
@@ -1419,17 +1438,15 @@ impl RuntimeSessionService {
                 model_profile.model
             ),
         )?;
-        let path_scopes = if subagent_scope.is_some() {
+        let path_scopes = if !sandbox_first_local_prompts {
+            None
+        } else if subagent_scope.is_some() {
             resolved_subagent_path_scopes
         } else if native_mode {
             resolved_primary_path_scopes
         } else {
             resolved_primary_path_scopes.or_else(|| self.path_scopes_for_pane(&turn.pane_id))
         };
-        let permission_policy = self.permission_policy_for_turn(&turn);
-        let sandbox_config = self.sandbox_config_for_pane(&turn.pane_id);
-        let sandbox_first_local_prompts =
-            crate::runtime::config::sandbox_applies_to_policy(&sandbox_config, &permission_policy);
         let shell_classification = native_context
             .as_ref()
             .map(crate::runtime::processes::NativeShellContext::classification)
@@ -2154,6 +2171,14 @@ impl RuntimeSessionService {
         else {
             return false;
         };
+        if !crate::runtime::config::filesystem_scope_mode(
+            &self.sandbox_config_for_pane(&turn.pane_id),
+            &self.permission_policy_for_turn(turn),
+        )
+        .filters_paths()
+        {
+            return false;
+        }
         let primary_path_resolution_required = self
             .primary_path_resolution_request(&turn.pane_id)
             .is_ok_and(|request| request.is_some());

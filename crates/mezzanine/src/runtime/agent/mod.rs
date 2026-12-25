@@ -2394,6 +2394,15 @@ impl RuntimeSessionService {
             .contains(&(turn_id.to_string(), action_id.to_string()))
     }
 
+    /// Checks the exact approved fallback without moving its dispatch ownership.
+    fn sandbox_bypass_approved_for_action(&self, turn_id: &str, action_id: &str) -> bool {
+        self.sandbox_bypass_active_for_action(turn_id, action_id)
+            || self
+                .agent
+                .sandbox_bypass_after_approval
+                .contains(&(turn_id.to_string(), action_id.to_string()))
+    }
+
     /// Clears any pending or active bypass for one settled action.
     pub(crate) fn clear_sandbox_bypass_for_action(&mut self, turn_id: &str, action_id: &str) {
         let identity = (turn_id.to_string(), action_id.to_string());

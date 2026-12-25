@@ -16,6 +16,7 @@ fn routed_worker_first_request_preserves_typed_head_and_frozen_raw_source() {
             mez_agent::ProviderApiCompatibility::OpenAiResponses,
         );
         service.set_agent_default_shell_mode(crate::runtime::config::ShellMode::Native);
+        service.start_initial_pane_process(Some("cat")).unwrap();
         service
             .execute_agent_shell_loop_command("%1", "/loop --limit 1 inspect frozen epoch")
             .unwrap();

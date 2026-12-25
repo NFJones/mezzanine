@@ -73,6 +73,9 @@ pub(super) fn refusal_result(
     result.status = if refusal.cancelled() {
         ActionStatus::Cancelled
     } else if refusal.cause().kind() == crate::error::MezErrorKind::Forbidden {
+        if let Some(error) = result.error.as_mut() {
+            error.code = "forbidden".into();
+        }
         ActionStatus::Denied
     } else {
         ActionStatus::Failed

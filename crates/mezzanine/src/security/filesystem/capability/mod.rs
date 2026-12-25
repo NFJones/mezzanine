@@ -270,6 +270,7 @@ impl NativeFileCapability {
     /// Captures only a scoped regular file or missing create target. Existing
     /// files require read authority even for mutation; special nodes fail before
     /// bounded reading so a FIFO/device cannot block the daemon worker.
+    #[cfg(test)]
     pub(crate) fn capture(
         root: &NativeFilesystemRoot,
         scopes: &PathScopes,
@@ -295,9 +296,40 @@ impl NativeFileCapability {
         writable: bool,
         control: NativeIoControl,
     ) -> Result<Self> {
+        Self::capture_authorized(root, scopes, requested, writable, control, |_| Ok(()))
+    }
+
+    /// Captures a read snapshot only after the caller authorizes the same
+    /// physical path that will be opened through its held parent descriptor.
+    pub(crate) fn capture_authorized_read(
+        root: &NativeFilesystemRoot,
+        scopes: &PathScopes,
+        requested: &str,
+        authorize_source: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<Self> {
+        Self::capture_authorized(
+            root,
+            scopes,
+            requested,
+            false,
+            NativeIoControl::bounded_only(),
+            authorize_source,
+        )
+    }
+
+    /// Applies independent source authorization before opening the preimage.
+    fn capture_authorized(
+        root: &NativeFilesystemRoot,
+        scopes: &PathScopes,
+        requested: &str,
+        writable: bool,
+        control: NativeIoControl,
+        authorize_source: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<Self> {
         control.check()?;
         root.revalidate()?;
         let physical = resolve_physical(root.cwd(), requested)?;
+        authorize_source(&physical.path)?;
         authorize(scopes, root.cwd(), &physical.path, writable)?;
         if physical.path.file_name().is_none() {
             return Err(MezError::forbidden(

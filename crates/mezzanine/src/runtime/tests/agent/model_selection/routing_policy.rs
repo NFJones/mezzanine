@@ -880,6 +880,7 @@ reasoning_profile = "high"
         .enter_or_resume("%1")
         .unwrap();
 
+    service.set_pane_sandbox_override_for_tests("%1", crate::runtime::SandboxConfig::PolicyOnly);
     let prompt = service.dispatch_runtime_control_body(
         r#"{"jsonrpc":"2.0","id":"auto-sized-prompt","method":"agent/shell/command","params":{"idempotency_key":"auto-sized-prompt","input":"implement this"}}"#,
         &primary,

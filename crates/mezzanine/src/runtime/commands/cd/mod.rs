@@ -42,8 +42,11 @@ pub(crate) struct NativeDirectoryWork {
     source_generation: u64,
     /// Applied runtime policy generation captured at acceptance.
     config_generation: u64,
+    /// Effective backend and scope-filter selection at acceptance.
+    sandbox: crate::runtime::SandboxConfig,
+    scope_mode: mez_agent::subagent::FilesystemScopeMode,
     /// Applied grants retain their real provenance for source invalidation.
-    source_resources: ResourceAuthorityConfig,
+    source_resources: Option<ResourceAuthorityConfig>,
     /// Current controller catalog root, distinct from target project overlays.
     config_root: Option<PathBuf>,
     /// Pane-local mode lifetime, preventing Native/Pane/Native ABA.
@@ -204,6 +207,11 @@ impl RuntimeSessionService {
         let source_generation = session.native_working_directory_generation();
         let conversation = session.session_id.clone();
         let (pane_mode, default_mode) = self.agent.native_directory_mode_epoch(pane_id);
+        let sandbox = self.sandbox_config_for_pane(pane_id);
+        let scope_mode = crate::runtime::config::filesystem_scope_mode(
+            &sandbox,
+            &self.permission_policy_for_pane(pane_id),
+        );
         Ok(NativeDirectoryWork {
             pane: pane_id.to_string(),
             conversation,
@@ -214,13 +222,20 @@ impl RuntimeSessionService {
             home,
             source_generation,
             config_generation: self.session.config_generation,
-            source_resources: self.configured_permissions().resources.clone(),
+            sandbox,
+            scope_mode,
+            source_resources: scope_mode
+                .filters_paths()
+                .then(|| self.configured_permissions().resources.clone()),
             config_root: self.integration.config_root().map(PathBuf::from),
             pane_mode,
             default_mode,
             layers: self.integration.config_layers().to_vec(),
             trust: self.project_trust_store().cloned(),
-            child: self.subagent_scope_declaration(&format!("agent-{pane_id}")),
+            child: scope_mode
+                .filters_paths()
+                .then(|| self.subagent_scope_declaration(&format!("agent-{pane_id}")))
+                .flatten(),
             mode_override: self.agent_shell_mode_override(pane_id),
         })
     }
@@ -261,11 +276,22 @@ impl RuntimeSessionService {
             && session.native_working_directory_generation() == source.source_generation
             && self.effective_agent_shell_mode_for_pane(&source.pane) == ShellMode::Native
             && self.session.config_generation == source.config_generation
-            && self.configured_permissions().resources == source.source_resources
+            && self.sandbox_config_for_pane(&source.pane) == source.sandbox
+            && crate::runtime::config::filesystem_scope_mode(
+                &source.sandbox,
+                &self.permission_policy_for_pane(&source.pane),
+            ) == source.scope_mode
+            && source
+                .scope_mode
+                .filters_paths()
+                .then_some(&self.configured_permissions().resources)
+                == source.source_resources.as_ref()
             && self.integration.config_root() == source.config_root.as_deref()
             && self.integration.config_layers() == source.layers
             && self.project_trust_store() == source.trust.as_ref()
-            && self.subagent_scope_declaration(&format!("agent-{}", source.pane)) == source.child
+            && (!source.scope_mode.filters_paths()
+                || self.subagent_scope_declaration(&format!("agent-{}", source.pane))
+                    == source.child)
             && self.agent.native_directory_mode_is_current(
                 &source.pane,
                 &source.pane_mode,

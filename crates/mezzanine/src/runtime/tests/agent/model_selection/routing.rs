@@ -2044,6 +2044,12 @@ fn runtime_routed_parent_continuation_reacquires_trusted_project_authority() {
     let (mut service, parent_turn_id, worker_turn) =
         selected_routed_loop("/loop --limit 3 recover routed parent authority");
     service.set_agent_shell_mode_override("%1", Some(crate::runtime::config::ShellMode::Pane));
+    let sandbox = crate::runtime::config::runtime_configured_permissions_from_config(
+        &serde_json::json!({"permissions":{"sandbox":"bubblewrap"}}),
+    )
+    .unwrap()
+    .sandbox;
+    service.set_pane_sandbox_override_for_tests("%1", sandbox);
     service
         .start_initial_pane_process(Some("cat >/dev/null"))
         .unwrap();
@@ -3383,6 +3389,8 @@ reasoning_profile = "high"
             .agent_shell_store_mut()
             .enter_or_resume("%1")
             .unwrap();
+        service
+            .set_pane_sandbox_override_for_tests("%1", crate::runtime::SandboxConfig::PolicyOnly);
         let prompt = service.dispatch_runtime_control_body(
             r#"{"jsonrpc":"2.0","id":"routed-cancel","method":"agent/shell/command","params":{"idempotency_key":"routed-cancel","input":"implement this"}}"#,
             &primary,

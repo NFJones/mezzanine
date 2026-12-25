@@ -137,7 +137,6 @@ pub(crate) fn shell_transaction_output_max_raw_bytes(command: &str) -> usize {
 /// Builds the exact resolver request needed for complete per-action filesystem
 /// effects.
 fn bubblewrap_action_path_resolution_request(
-    maximum: &PathScopes,
     evaluation: &PermissionEvaluation,
 ) -> Result<Option<mez_agent::shell::PanePathResolutionRequest>> {
     let mut additional_paths = std::collections::BTreeSet::new();
@@ -157,8 +156,8 @@ fn bubblewrap_action_path_resolution_request(
         return Ok(None);
     }
     mez_agent::shell::PanePathResolutionRequest::new(
-        maximum.read_scopes.clone(),
-        maximum.write_scopes.clone(),
+        Vec::new(),
+        Vec::new(),
         additional_paths.into_iter().collect(),
     )
     .map(Some)
@@ -495,20 +494,27 @@ impl RuntimeSessionService {
             .then(|| self.native_agent_shell_context_for_pane(&turn.pane_id))
             .transpose()?;
         let subagent_scope = self.subagent_scope_declaration_for_turn(turn);
-        let path_scopes = if subagent_scope.is_some() {
+        let sandbox_applies = crate::runtime::config::sandbox_applies_to_policy(
+            &self.sandbox_config_for_pane(&turn.pane_id),
+            &permission_policy,
+        );
+        let bypass_approved =
+            sandbox_applies && self.sandbox_bypass_approved_for_action(&turn.turn_id, &action.id);
+        if let Some(context) = &native_context {
+            self.refresh_project_trust_store_from_disk_if_changed()?;
+            if let Some(denial) = self.implicit_project_authority_denial_at(
+                turn,
+                context.working_directory(),
+                bypass_approved,
+            ) {
+                return Err(denial);
+            }
+        }
+        let filter_paths = sandbox_applies && !bypass_approved;
+        let path_scopes = if !filter_paths || subagent_scope.is_some() {
             None
         } else if let Some(context) = native_context.as_ref() {
-            let sandbox_config = self.sandbox_config_for_pane(&turn.pane_id);
-            let bubblewrap_applies = crate::runtime::config::sandbox_applies_to_policy(
-                &sandbox_config,
-                &permission_policy,
-            ) && !self
-                .sandbox_bypass_active_for_action(&turn.turn_id, &action.id);
-            if bubblewrap_applies {
-                Some(self.native_bubblewrap_maximum_path_scopes_for_turn(turn, context)?)
-            } else {
-                None
-            }
+            Some(self.native_bubblewrap_maximum_path_scopes_for_turn(turn, context)?)
         } else {
             self.path_scopes_for_pane(&turn.pane_id)
         };
@@ -526,6 +532,18 @@ impl RuntimeSessionService {
                     .map(|identity| identity.classification())
             })
             .ok_or_else(|| MezError::invalid_state("shell classification is unavailable"))?;
+        if let Some(scope) = &subagent_scope
+            && let Some(violation) = mez_agent::subagent_action_scope_violation(
+                mez_agent::subagent_scope_enforcement(filter_paths),
+                scope,
+                action,
+                &policy_command,
+                classification.as_str(),
+            )
+            .map_err(MezError::invalid_args)?
+        {
+            return Err(MezError::forbidden(violation));
+        }
         let current_permission_evaluation = permission_policy
             .evaluate_shell_command_structured_with_approvals_scoped_for_shell_classification(
                 &policy_command,
@@ -1052,6 +1070,15 @@ impl RuntimeSessionService {
         let (execution, action, slot) = self
             .budget_pane_shell_slot(turn)
             .ok_or_else(|| MezError::conflict("staged pane workload slot is no longer eligible"))?;
+        if let Some(cwd) = self.agent_effective_working_directory(&turn.pane_id)
+            && let Some(denial) = self.implicit_project_authority_denial_at(
+                turn,
+                &cwd,
+                self.sandbox_bypass_approved_for_action(&turn.turn_id, &action.id),
+            )
+        {
+            return Err(denial);
+        }
         if matches!(action.payload, AgentActionPayload::ApplyPatch { .. }) {
             return self.select_budget_pane_patch_plan(turn, execution, action, slot);
         }
@@ -1061,23 +1088,17 @@ impl RuntimeSessionService {
             SandboxConfig::PolicyOnly => {
                 let pane = &turn.pane_id;
                 // The effective enum can also be an unauthored platform default.
-                // Only a pane-owned override qualifies here. Implicit project
-                // trust needs separate, fresh qualification outside selection.
-                if !self.pane_has_sandbox_override(pane)
-                    || !self.configured_permissions().resources.has_user_path_scope_declarations()
-                {
+                // Only a pane-owned override qualifies for this staged lane.
+                if !self.pane_has_sandbox_override(pane) {
                     return Err(MezError::forbidden(
-                        "staged PolicyOnly workload requires a pane override and explicit user scopes",
+                        "staged PolicyOnly workload requires a pane override",
                     ));
                 }
-                let scopes = self.primary_path_resolution_request(pane)?
-                    .map(|request| self.complete_path_scopes_for_pane_request(pane, &request))
-                    .transpose()?
-                    .flatten()
-                    .ok_or_else(|| MezError::conflict(
-                        "staged PolicyOnly workload requires complete path resolution",
-                    ))?;
-                let evaluation = self.budget_pane_workload_shell_evaluation(turn, action, slot, Some(&scopes));
+                let scopes = self.budget_policy_only_cwd_evidence(pane).ok_or_else(|| {
+                    MezError::conflict("staged PolicyOnly workload requires cwd evidence")
+                })?;
+                let evaluation =
+                    self.budget_pane_workload_shell_evaluation(turn, action, slot, Some(&scopes));
                 policy_only_scopes = Some(scopes);
                 evaluation
             }
@@ -1187,17 +1208,13 @@ impl RuntimeSessionService {
                 )
         ) || target == Path::new(&scopes.current_directory)
             || !target.starts_with(&scopes.current_directory)
-            || !scopes
-                .write_scopes
-                .iter()
-                .any(|root| target.starts_with(root))
         {
             return Err(MezError::forbidden(
-                "staged pane patch target is outside current explicit write authority",
+                "staged pane patch target is outside the current working directory or is not a file",
             ));
         }
         let evaluation = self
-            .budget_pane_patch_evaluation(turn, slot, Some(&scopes))
+            .budget_pane_patch_evaluation(turn, slot, None)
             .ok_or_else(|| MezError::forbidden("staged pane patch requires current permission"))?;
         let endpoint = self
             .adapter_owned_pane_process_instance(pane)
@@ -1397,6 +1414,7 @@ impl RuntimeSessionService {
                 "fixture pane workload preparation refused",
             ));
         }
+        self.refresh_project_trust_store_from_disk_if_changed()?;
         let Some((candidate, marker)) = self.budget_pane_workload_render_source(&permit) else {
             return Ok(BudgetPaneWorkloadTransfer::Deferred);
         };
@@ -2058,7 +2076,7 @@ impl RuntimeSessionService {
         if !crate::runtime::config::sandbox_applies_to_policy(&sandbox_config, &permission_policy) {
             return Ok(true);
         }
-        self.ensure_implicit_project_authority_for_action(turn)?;
+        self.ensure_implicit_project_authority_for_action(turn, false)?;
         let evaluation = evaluation.ok_or_else(|| {
             MezError::invalid_state(
                 "Bubblewrap path resolution requires the retained permission evaluation",
@@ -2106,7 +2124,7 @@ impl RuntimeSessionService {
                 )
             })?,
         };
-        let maximum = match self.subagent_scope_declaration_for_turn(turn) {
+        match self.subagent_scope_declaration_for_turn(turn) {
             None => primary,
             Some(scope) => match Self::subagent_path_resolution_request(&scope)? {
                 None => PathScopes::try_shell_resolved(
@@ -2121,13 +2139,14 @@ impl RuntimeSessionService {
                         Some(scopes) => scopes,
                         None => return Ok(Some(request)),
                     };
+                    Self::validate_inherited_path_resolution(&scope, &child)?;
                     primary
                         .intersection(&child)
                         .map_err(|error| MezError::invalid_state(error.message()))?
                 }
             },
         };
-        let Some(request) = bubblewrap_action_path_resolution_request(&maximum, evaluation)? else {
+        let Some(request) = bubblewrap_action_path_resolution_request(evaluation)? else {
             return Ok(None);
         };
         Ok(self
@@ -2171,16 +2190,34 @@ impl RuntimeSessionService {
         evaluation: &PermissionEvaluation,
         require_complete: bool,
     ) -> Result<PathScopes> {
-        let maximum = self.bubblewrap_maximum_path_scopes_with_evidence(turn, require_complete)?;
-        let Some(request) = bubblewrap_action_path_resolution_request(&maximum, evaluation)? else {
+        let mut maximum =
+            self.bubblewrap_maximum_path_scopes_with_evidence(turn, require_complete)?;
+        let Some(request) = bubblewrap_action_path_resolution_request(evaluation)? else {
             return Ok(maximum);
         };
-        self.bubblewrap_cached_path_scopes(&turn.pane_id, &request, require_complete)?
+        let effects = self
+            .bubblewrap_cached_path_scopes(&turn.pane_id, &request, require_complete)?
             .ok_or_else(|| {
                 MezError::invalid_state(
                     "Bubblewrap dispatch requires resolved action filesystem effects",
                 )
-            })
+            })?;
+        if effects.current_directory != maximum.current_directory {
+            return Err(MezError::conflict(
+                "Bubblewrap action effects were resolved in a different working directory",
+            ));
+        }
+        // A degraded lookup cannot recover authority from the maximum when
+        // it did not independently resolve every concrete effect.
+        if request
+            .additional_paths
+            .iter()
+            .any(|path| !effects.path_evidence.contains_key(path))
+        {
+            return Ok(effects);
+        }
+        maximum.path_evidence.extend(effects.path_evidence);
+        Ok(maximum)
     }
 
     /// Returns the exact pane-resolved maximum authority for one turn.
@@ -2245,6 +2282,7 @@ impl RuntimeSessionService {
                     "Sandbox dispatch requires resolved subagent path authority",
                 )
             })?;
+        Self::validate_inherited_path_resolution(&scope, &child)?;
         primary
             .intersection(&child)
             .map_err(|error| MezError::invalid_state(error.message()))
@@ -2328,7 +2366,7 @@ impl RuntimeSessionService {
             return Ok(None);
         }
         mez_agent::shell::PanePathResolutionRequest::new(
-            scope.read_scopes.clone(),
+            Self::independent_inherited_reads(scope),
             scope.write_scopes.clone(),
             Vec::new(),
         )
@@ -2447,31 +2485,38 @@ impl RuntimeSessionService {
     pub(crate) fn ensure_implicit_project_authority_for_action(
         &mut self,
         turn: &AgentTurnRecord,
+        sandbox_bypassed: bool,
     ) -> Result<()> {
         self.refresh_project_trust_store_from_disk_if_changed()?;
-        match self.implicit_project_authority_denial_for_pane(&turn.pane_id) {
+        let Some(cwd) = self.agent_effective_working_directory(&turn.pane_id) else {
+            return Ok(());
+        };
+        match self.implicit_project_authority_denial_at(turn, &cwd, sandbox_bypassed) {
             Some(denial) => Err(denial),
             None => Ok(()),
         }
     }
 
-    /// Returns the policy denial for a withheld implicit project authority.
-    ///
-    /// Explicit configured scopes are a separate grant, so a withheld overlay
-    /// decision never subtracts them. When neither configured scope list exists
-    /// and the deepest stored decision for the pane directory is negative,
-    /// admission fails as a policy denial instead of a correctable argument
-    /// error. A pending decision is also blocking and non-correctable, but it is
-    /// reported with its own pending wording so an undecided nested project
-    /// stays distinguishable from a rejected or revoked one. Only the complete
-    /// absence of a stored decision keeps the existing authority-resolution
-    /// failure path.
-    fn implicit_project_authority_denial_for_pane(&self, pane_id: &str) -> Option<MezError> {
+    /// Checks the deepest decision for the operation directory, not a later pane projection.
+    /// An explicit scope is an independent grant only when filtering actually applies.
+    pub(crate) fn implicit_project_authority_denial_at(
+        &self,
+        turn: &AgentTurnRecord,
+        cwd: &Path,
+        sandbox_bypassed: bool,
+    ) -> Option<MezError> {
         let resources = &self.configured_permissions().resources;
-        if resources.has_user_path_scope_declarations() {
+        if !sandbox_bypassed
+            && resources.has_user_path_scope_declarations()
+            && crate::runtime::config::filesystem_scope_mode(
+                &self.sandbox_config_for_pane(&turn.pane_id),
+                &self.permission_policy_for_turn(turn),
+            )
+            .filters_paths()
+        {
             return None;
         }
-        let provenance = self.agent_project_trust_provenance_for_pane(pane_id)?;
+        let provenance = resolve_project_trust_provenance(self.project_trust_store()?, cwd);
         if let Some((root, state)) = provenance.negative_decision() {
             let state = match state {
                 TrustDecision::Revoked => "revoked",
@@ -2498,10 +2543,33 @@ impl RuntimeSessionService {
     /// resolved in the pane environment. When no configured authority exists,
     /// a trusted project root is used as the bounded primary authority.
     pub(crate) fn path_scopes_for_pane(&self, pane_id: &str) -> Option<PathScopes> {
+        if !crate::runtime::config::sandbox_applies_to_policy(
+            &self.sandbox_config_for_pane(pane_id),
+            &self.permission_policy_for_pane(pane_id),
+        ) {
+            return None;
+        }
         let request = self.primary_path_resolution_request(pane_id).ok()??;
         self.path_scopes_for_pane_request(pane_id, &request)
             .ok()
             .flatten()
+    }
+
+    /// Captures the certified pane cwd as identity, without any sandbox grants.
+    pub(super) fn budget_policy_only_cwd_evidence(&self, pane_id: &str) -> Option<PathScopes> {
+        let signature = self.pane_environment_signature(pane_id)?;
+        if self.pane_current_working_directory(pane_id)?.as_path()
+            != Path::new(&signature.working_directory)
+        {
+            return None;
+        }
+        PathScopes::try_shell_resolved(
+            signature.working_directory.clone(),
+            Vec::new(),
+            Vec::new(),
+            Default::default(),
+        )
+        .ok()
     }
 
     /// Reports whether a running shell transaction should display a transient
@@ -2528,7 +2596,9 @@ impl RuntimeSessionService {
         turn: &AgentTurnRecord,
     ) -> Option<SubagentScopeDeclaration> {
         let mut declaration = self.subagent_scope_declaration(&turn.agent_id)?;
-        if let Some(signature) = self.pane_environment_signature(&turn.pane_id) {
+        if let Some(directory) = self.native_agent_working_directory(&turn.pane_id) {
+            declaration.current_directory = directory.to_str()?.to_owned();
+        } else if let Some(signature) = self.pane_environment_signature(&turn.pane_id) {
             declaration.current_directory = signature.working_directory.clone();
         }
         Some(declaration)

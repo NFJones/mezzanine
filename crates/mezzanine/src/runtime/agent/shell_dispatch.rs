@@ -1335,14 +1335,7 @@ impl RuntimeSessionService {
         if paths.len() != 1 || std::path::Path::new(&paths[0]).is_absolute() {
             return None;
         }
-        let write = self
-            .configured_permissions()
-            .resources
-            .authored_write_scopes();
-        if write.is_empty() {
-            return None;
-        }
-        mez_agent::shell::PanePathResolutionRequest::new(Vec::new(), write, paths).ok()
+        mez_agent::shell::PanePathResolutionRequest::new(Vec::new(), Vec::new(), paths).ok()
     }
 
     /// A staged patch must be allowed without either prompt promotion or a
@@ -1457,9 +1450,13 @@ impl RuntimeSessionService {
         let identity = self.shell_execution_identity_for_pane(pane).ok()?;
         let classification = identity.classification().as_str();
         let scope = self.subagent_scope_declaration_for_turn(turn);
+        let filter_paths = crate::runtime::config::sandbox_applies_to_policy(
+            &self.sandbox_config_for_pane(pane),
+            &policy,
+        );
         if let Some(scope) = &scope
             && !matches!(mez_agent::SubagentScopeEnforcement::shell_command_violation_for_shell_classification(
-                &mez_agent::DEFAULT_SUBAGENT_SCOPE_ENFORCEMENT,
+                mez_agent::subagent_scope_enforcement(filter_paths),
                 scope,
                 command,
                 classification,
@@ -1467,13 +1464,8 @@ impl RuntimeSessionService {
         {
             return None;
         }
-        let scopes = scope
-            .is_none()
-            .then(|| {
-                policy_only_scopes
-                    .cloned()
-                    .or_else(|| self.path_scopes_for_pane(pane))
-            })
+        let scopes = (filter_paths && scope.is_none())
+            .then(|| self.path_scopes_for_pane(pane))
             .flatten();
         if policy_only_scopes.is_some()
             && (scope.is_some()
@@ -2237,7 +2229,11 @@ impl RuntimeSessionService {
                             turn,
                             action,
                             ActionStatus::Failed,
-                            "native_patch_selection",
+                            if error.kind() == crate::error::MezErrorKind::Forbidden {
+                                "forbidden"
+                            } else {
+                                "native_patch_selection"
+                            },
                             error.message(),
                         )?;
                         result.permission_evaluation = execution.action_results[index]
@@ -2327,12 +2323,19 @@ impl RuntimeSessionService {
                     }
                 }
             }
-            if is_apply_patch || matches!(action.payload, AgentActionPayload::ShellCommand { .. }) {
+            if !native_mode
+                && (is_apply_patch
+                    || matches!(action.payload, AgentActionPayload::ShellCommand { .. }))
+            {
                 let admission_command = match &action.payload {
                     AgentActionPayload::ShellCommand { command, .. } => command.as_str(),
                     _ => "apply_patch",
                 };
-                if let Err(error) = self.ensure_implicit_project_authority_for_action(turn) {
+                let approved_fallback = bubblewrap_applies
+                    && self.sandbox_bypass_approved_for_action(&turn.turn_id, &action.id);
+                if let Err(error) =
+                    self.ensure_implicit_project_authority_for_action(turn, approved_fallback)
+                {
                     execution.action_results[index] = self.shell_action_runtime_error_result(
                         turn,
                         action,

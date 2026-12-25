@@ -632,7 +632,9 @@ impl RuntimeSessionService {
                     self.macro_bridge_message_recipient_ids(&turn.turn_id),
                 ),
                 subagent_scope: subagent_scope.as_ref(),
-                subagent_scope_enforcement: &mez_agent::DEFAULT_SUBAGENT_SCOPE_ENFORCEMENT,
+                subagent_scope_enforcement: mez_agent::subagent_scope_enforcement(
+                    sandbox_first_local_prompts,
+                ),
                 available_mcp_servers: available_mcp_servers.clone(),
                 available_mcp_tools: &available_mcp_tools,
                 memory_actions_enabled: self.runtime_persistent_memory_enabled(),
@@ -984,7 +986,9 @@ impl RuntimeSessionService {
                     self.macro_bridge_message_recipient_ids(&turn.turn_id),
                 ),
                 subagent_scope: subagent_scope.as_ref(),
-                subagent_scope_enforcement: &mez_agent::DEFAULT_SUBAGENT_SCOPE_ENFORCEMENT,
+                subagent_scope_enforcement: mez_agent::subagent_scope_enforcement(
+                    sandbox_first_local_prompts,
+                ),
                 available_mcp_servers: available_mcp_servers.clone(),
                 available_mcp_tools: &available_mcp_tools,
                 memory_actions_enabled: self.runtime_persistent_memory_enabled(),

@@ -9331,9 +9331,10 @@ namespace or an isolated network.
 A withheld project-trust decision MUST deny `shell_command` and `apply_patch`
 admission regardless of the applied sandbox backend, including `policy-only`, a
 native shell mode, and an approved sandbox bypass, and MUST NOT dispatch a
-payload or open a shell transaction. Explicitly configured
-`permissions.read_scopes` and `permissions.write_scopes` MUST short-circuit that
-denial as an independent grant. A rejected or revoked decision and a pending
+payload or open a shell transaction. When sandbox filesystem filtering applies,
+explicitly configured `permissions.read_scopes` and `permissions.write_scopes`
+MUST short-circuit that denial as an independent grant. When filtering is
+disabled, dormant scopes MUST NOT short-circuit it. A rejected or revoked decision and a pending
 decision MUST both surface as `forbidden` policy denials that are not
 model-correctable, while staying distinguishable by message and provenance, and
 a pending decision MUST NOT be reported as a correctable invalid state.
@@ -15653,14 +15654,18 @@ project instruction context unless the user or configuration specifies a
 different context.
 
 Spawned agents MUST inherit the effective authorization scope of their parent
-agent. Under Bubblewrap, omitted child `read_scopes` or `write_scopes` MUST
-inherit the corresponding effective parent authority. Explicit child scopes,
-including profile defaults, MAY narrow that authority but MUST NOT broaden it.
-An explicitly supplied empty scope array MUST remain empty rather than being
-treated as omitted. A nested child MUST inherit or narrow its scoped parent's
-effective authority and MUST NOT independently infer a broader trusted-project
-default. The child MUST inherit the parent's cooperation mode unless the primary
-user explicitly approves a scope change.
+agent. When sandbox filesystem filtering applies, omitted child `read_scopes`
+or `write_scopes` MUST inherit the corresponding physically resolved effective
+parent authority. Explicit child scopes, including profile defaults, MAY narrow
+that authority but MUST NOT broaden it. An explicitly supplied empty scope array
+MUST remain empty rather than being treated as omitted. Because writable access
+also permits reads, child writes MUST be clipped to the effective read ceiling.
+A nested child MUST NOT independently infer broader authority from its cwd or
+project trust. When filtering is disabled, scope lists MUST NOT authorize, deny,
+or delay work; role, cooperation, trust, approval, and action safety remain
+independent. An exact approved action bypass MUST NOT affect delegation. The
+child MUST inherit the parent's cooperation mode unless the primary user
+explicitly approves a scope change.
 
 Root-parent authority materialization MUST supply filesystem bounds only: the
 current directory, the effective read and write scopes, and any profile

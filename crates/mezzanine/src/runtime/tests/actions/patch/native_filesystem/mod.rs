@@ -800,6 +800,36 @@ fn native_filesystem_actor_commit_lease_rejects_fresh_authority_contraction() {
     assert!(!fixture.root.join("file").exists());
 }
 
+/// Switching a pane to policy-only does not authorize an already claimed
+/// confined patch to reuse its original physical commit proposal.
+#[cfg(target_os = "linux")]
+#[test]
+fn native_filesystem_actor_commit_rejects_filter_mode_change() {
+    let mut fixture = Fixture::new();
+    fixture.service.set_pane_sandbox_override_for_tests(
+        "%1",
+        crate::runtime::SandboxConfig::default_bubblewrap(),
+    );
+    let attempt = fixture.queue();
+    let dispatch = fixture
+        .service
+        .claim_native_filesystem_action(&attempt)
+        .unwrap()
+        .unwrap();
+    let (_capability, proposal) = commit_proposal(&dispatch, &fixture.root, 0);
+    fixture
+        .service
+        .set_pane_sandbox_override_for_tests("%1", crate::runtime::SandboxConfig::PolicyOnly);
+    assert!(
+        fixture
+            .service
+            .authorize_native_filesystem_commit(&attempt, &dispatch.work.identity, &proposal)
+            .is_err()
+    );
+    assert!(dispatch.fence.check().is_err());
+    assert!(!fixture.root.join("file").exists());
+}
+
 mod async_producer;
 
 #[cfg(target_os = "linux")]

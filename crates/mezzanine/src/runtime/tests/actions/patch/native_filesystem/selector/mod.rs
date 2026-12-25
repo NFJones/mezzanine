@@ -101,10 +101,8 @@ fn selected_with_setup(
     let action = mez_agent::AgentAction {
         id: "selected-native-patch".into(),
         payload: mez_agent::AgentActionPayload::ApplyPatch {
-            patch: format!(
-                "*** Begin Patch\n*** Add File: {}\n+selected native data\n*** End Patch",
-                root.join("file").display()
-            ),
+            patch: "*** Begin Patch\n*** Add File: file\n+selected native data\n*** End Patch"
+                .into(),
             strip: None,
         },
     };
@@ -393,6 +391,68 @@ fn native_filesystem_selector_human_approval_rejects_mode_aba() {
         fixture
             .service
             .resume_approved_blocked_agent_action(&approval.id, &decided, &primary)
+            .is_err()
+    );
+    assert!(
+        fixture
+            .service
+            .pending_native_filesystem_actions()
+            .is_empty()
+    );
+    assert!(!fixture.root.join("file").exists());
+}
+
+/// An approval belongs to the original filesystem boundary, even if the pane
+/// stays in native mode and the human explicitly approves the same patch.
+#[test]
+fn native_filesystem_selector_rejects_approval_after_filtering_changes() {
+    let mut fixture = selected_with_setup(mez_agent::ApprovalPolicy::Ask, |service, _| {
+        service.set_pane_sandbox_override_for_tests(
+            "%1",
+            crate::runtime::SandboxConfig::default_bubblewrap(),
+        );
+    });
+    assert_eq!(
+        fixture.execution.action_results[0].status,
+        ActionStatus::Blocked
+    );
+    let primary = fixture
+        .service
+        .attach_primary("approval-controller", true, Size::new(80, 24).unwrap(), 120)
+        .unwrap();
+    let id = fixture
+        .service
+        .blocked_approvals()
+        .requests()
+        .find(|request| request.action_kind == "apply_patch")
+        .unwrap()
+        .id
+        .clone();
+    fixture
+        .service
+        .set_pane_approval_policy_override("%1", Some(mez_agent::ApprovalPolicy::HostAccess));
+    fixture
+        .service
+        .integration
+        .blocked_approvals_mut()
+        .decide_with_client_at(
+            &id,
+            mez_agent::permissions::ApprovalDecision::Approve,
+            None,
+            Some(primary.as_str().to_string()),
+            crate::runtime::current_unix_seconds(),
+        )
+        .unwrap();
+    let decided = fixture
+        .service
+        .blocked_approvals()
+        .get(&id)
+        .unwrap()
+        .clone();
+    assert!(
+        fixture
+            .service
+            .resume_approved_blocked_agent_action(&id, &decided, &primary)
             .is_err()
     );
     assert!(

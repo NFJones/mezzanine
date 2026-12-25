@@ -81,7 +81,14 @@ async fn fixture_with_setup<T>(
     Vec<RuntimeNativeFilesystemOffer>,
     T,
 ) {
-    let prepared = Box::pin(prepared_fixture("qualify filesystem root ownership")).await;
+    let (mut service, primary) = offline_service_fixture();
+    prepare_filesystem_fixture_directory(&mut service);
+    let prepared = Box::pin(prepare_fixture_turn(
+        service,
+        &primary,
+        "qualify filesystem root ownership",
+    ))
+    .await;
     Box::pin(filesystem_fixture_from_turn(
         prepared,
         count,
@@ -90,6 +97,24 @@ async fn fixture_with_setup<T>(
         partial_move,
     ))
     .await
+}
+
+/// Records the native operation base while the conversation is still idle.
+fn prepare_filesystem_fixture_directory(service: &mut RuntimeSessionService) {
+    let root = service
+        .agent_transcript_store()
+        .unwrap()
+        .root()
+        .parent()
+        .unwrap()
+        .canonicalize()
+        .unwrap();
+    service
+        .agent_shell_store_mut()
+        .ensure_session("%1")
+        .unwrap()
+        .record_native_working_directory(root, 0)
+        .unwrap();
 }
 
 async fn filesystem_fixture_from_turn<T>(
@@ -159,14 +184,11 @@ async fn filesystem_fixture_from_turn<T>(
             payload: mez_agent::AgentActionPayload::ApplyPatch {
                 patch: if partial_move {
                     format!(
-                        "*** Begin Patch\n*** Update File: {}\n*** Move to: {}\n@@\n-old\n+new\n*** End Patch",
-                        directory.join("source").display(),
-                        directory.join(format!("f{index}")).display(),
+                        "*** Begin Patch\n*** Update File: native-files/source\n*** Move to: native-files/f{index}\n@@\n-old\n+new\n*** End Patch"
                     )
                 } else {
                     format!(
-                        "*** Begin Patch\n*** Add File: {}\n+root-{index}\n*** End Patch",
-                        directory.join(format!("f{index}")).display()
+                        "*** Begin Patch\n*** Add File: native-files/f{index}\n+root-{index}\n*** End Patch"
                     )
                 },
                 strip: None,

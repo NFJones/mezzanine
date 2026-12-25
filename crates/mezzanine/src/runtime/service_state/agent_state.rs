@@ -509,8 +509,7 @@ pub(crate) struct RuntimeBudgetPanePatchOrigin {
 pub(crate) struct RuntimeBudgetPaneApprovalContext {
     pub(crate) origin: RuntimeBudgetPanePatchOrigin,
     pub(crate) policy: mez_agent::permissions::PermissionPolicy,
-    pub(crate) path_request: mez_agent::shell::PanePathResolutionRequest,
-    pub(crate) scopes: mez_agent::permissions::PathScopes,
+    pub(crate) working_directory: String,
 }
 
 /// Original typed slot retained by an issued budget capability probe.

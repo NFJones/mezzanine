@@ -13,13 +13,49 @@ use crate::semantic_patch_planning::apply_patch_touched_paths;
 
 use super::{CooperationMode, SubagentScopeDeclaration, SubagentScopeEnforcement};
 
+/// Whether configured and delegated filesystem paths constrain an operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilesystemScopeMode {
+    /// No path-list checks; independent cooperation and action checks remain.
+    Disabled,
+    /// Path lists constrain access, even when the effective grants are empty.
+    Enabled,
+}
+
+impl FilesystemScopeMode {
+    /// Returns whether an operation must apply the current path grants.
+    pub const fn filters_paths(self) -> bool {
+        matches!(self, Self::Enabled)
+    }
+}
+
 /// Canonical stateless enforcer for declared subagent scope.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct DefaultSubagentScopeEnforcement;
+#[derive(Debug, Clone, Copy)]
+pub struct DefaultSubagentScopeEnforcement {
+    filter_paths: bool,
+}
 
 /// Shared stateless scope enforcer used by agent turn runners.
 pub static DEFAULT_SUBAGENT_SCOPE_ENFORCEMENT: DefaultSubagentScopeEnforcement =
-    DefaultSubagentScopeEnforcement;
+    DefaultSubagentScopeEnforcement { filter_paths: true };
+
+impl Default for DefaultSubagentScopeEnforcement {
+    fn default() -> Self {
+        DEFAULT_SUBAGENT_SCOPE_ENFORCEMENT
+    }
+}
+
+/// Selects delegated path enforcement separately from cooperation restrictions.
+pub fn subagent_scope_enforcement(filter_paths: bool) -> &'static dyn SubagentScopeEnforcement {
+    static ROLE_ONLY: DefaultSubagentScopeEnforcement = DefaultSubagentScopeEnforcement {
+        filter_paths: false,
+    };
+    if filter_paths {
+        &DEFAULT_SUBAGENT_SCOPE_ENFORCEMENT
+    } else {
+        &ROLE_ONLY
+    }
+}
 
 impl SubagentScopeEnforcement for DefaultSubagentScopeEnforcement {
     fn shell_command_violation(
@@ -33,7 +69,7 @@ impl SubagentScopeEnforcement for DefaultSubagentScopeEnforcement {
         let effects = classify_shell_command(command, None).map_err(|error| error.to_string())?;
         Ok(effects
             .iter()
-            .find_map(|effects| effect_violation(scope, effects)))
+            .find_map(|effects| effect_violation(scope, effects, self.filter_paths)))
     }
 
     fn shell_command_violation_for_shell_classification(
@@ -50,7 +86,7 @@ impl SubagentScopeEnforcement for DefaultSubagentScopeEnforcement {
                 .map_err(|error| error.to_string())?;
         Ok(effects
             .iter()
-            .find_map(|effects| effect_violation(scope, effects)))
+            .find_map(|effects| effect_violation(scope, effects, self.filter_paths)))
     }
 
     fn apply_patch_violation(
@@ -67,7 +103,9 @@ impl SubagentScopeEnforcement for DefaultSubagentScopeEnforcement {
                     "explore-only subagent cannot write path `{path}`"
                 )));
             }
-            if !path_in_declared_scopes(&scope.current_directory, &path, &scope.write_scopes) {
+            if self.filter_paths
+                && !path_in_declared_scopes(&scope.current_directory, &path, &scope.write_scopes)
+            {
                 return Ok(Some(format!(
                     "subagent write path `{path}` is outside declared write scopes"
                 )));
@@ -81,6 +119,7 @@ impl SubagentScopeEnforcement for DefaultSubagentScopeEnforcement {
 fn effect_violation(
     scope: &SubagentScopeDeclaration,
     effects: &EffectiveCommandEffects,
+    filter_paths: bool,
 ) -> Option<String> {
     if effects.network || effects.credentials || effects.process_control || effects.privilege_change
     {
@@ -88,11 +127,13 @@ fn effect_violation(
                 "subagent command effects are outside declared scope or cannot be classified; request scope expansion or parent execution".to_string(),
             );
     }
-    for path in &effects.reads {
-        if !path_in_declared_scopes(&scope.current_directory, path, &scope.read_scopes) {
-            return Some(format!(
-                "subagent read path `{path}` is outside declared read scopes"
-            ));
+    if filter_paths {
+        for path in &effects.reads {
+            if !path_in_declared_scopes(&scope.current_directory, path, &scope.read_scopes) {
+                return Some(format!(
+                    "subagent read path `{path}` is outside declared read scopes"
+                ));
+            }
         }
     }
     let write_paths = effects
@@ -105,7 +146,9 @@ fn effect_violation(
         if scope.cooperation_mode == CooperationMode::ExploreOnly {
             return Some(format!("explore-only subagent cannot write path `{path}`"));
         }
-        if !path_in_declared_scopes(&scope.current_directory, path, &scope.write_scopes) {
+        if filter_paths
+            && !path_in_declared_scopes(&scope.current_directory, path, &scope.write_scopes)
+        {
             return Some(format!(
                 "subagent write path `{path}` is outside declared write scopes"
             ));

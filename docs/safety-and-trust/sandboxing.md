@@ -46,9 +46,12 @@ filesystem worker, reported as `native_runtime`, `sent_to_pane=false`.
 It requires no shell, utility, sandbox probe, command sidecar or helper process.
 
 Native patch results distinguish configured sandbox intent from actual
-`runtime_filesystem_capabilities` enforcement. Those capabilities enforce the
-current trust, read/write scopes, planning restrictions and child intersections;
-they do not confine the daemon in an OS sandbox or isolate its network. Required
+`runtime_filesystem_capabilities` enforcement. With filesystem filtering active,
+the worker enforces effective read/write grants and child intersections without
+probing the OS backend. With filtering disabled, patch paths must be relative to
+the captured working directory and resolve inside it. Planning, cooperation,
+approval, and descriptor and preimage checks still apply. These capabilities
+do not confine the daemon in an OS sandbox or isolate its network. Required
 incompatible executable hooks block before mutation. Actual human approval binds
 the original patch and captured context; a Prompt evaluation alone is insufficient.
 
@@ -96,8 +99,17 @@ scopes are a separate grant and are not removed by rejecting an overlay. See
 Unavailable configured paths are excluded with a warning, not replaced by a
 broader scope. The multi-user `/home` root cannot be an authority scope. Avoid
 granting a whole home directory or credential-bearing paths merely to make a
-tool work. Under `policy-only`, scopes and trust checks are not OS confinement:
-an admitted shell process is not physically restricted to those paths.
+tool work. Under `policy-only` or host access, configured and delegated path
+lists do not authorize, block, or delay actions. Project trust still governs
+configuration and instruction loading. An admitted shell process is not
+physically restricted to those paths.
+
+With filtering active, a child starts from its parent's physically resolved
+grants, including when the parent is itself a child. Omitted lists inherit;
+explicit lists and profile defaults only narrow. An explicit empty list is not
+inheritance. Since a writable projection also grants reads, a narrowed read
+list limits writes as well. Changing directories or discovering a trusted
+project cannot widen a child's grants.
 
 Trusted-project sandbox runs use private managed homes when a private
 configuration root is available. Neither backend copies the real home,

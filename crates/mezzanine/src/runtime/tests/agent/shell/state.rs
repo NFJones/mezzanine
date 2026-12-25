@@ -4105,12 +4105,24 @@ fn register_dispatch_fixture_chronology(service: &mut RuntimeSessionService, tur
 fn runtime_dispatch_failure_reports_armed_sandbox_bypass_effective_state() {
     let (mut service, turn_id, action_id) = sandbox_fallback_execution_service();
     configure_available_bubblewrap(&mut service);
-    arm_sandbox_bypass_for_action(
-        &mut service,
-        &turn_id,
-        &action_id,
-        "sandbox-bypass-dispatch-failure-marker",
+    assert!(
+        service
+            .offer_sandbox_fallback_approval(
+                "sandbox-bypass-dispatch-failure-marker",
+                &turn_id,
+                &action_id,
+                crate::runtime::RuntimeSandboxFallbackAudit {
+                    backend: crate::runtime::SandboxBackend::Bubblewrap,
+                    reason: "pre_payload_failure".into(),
+                    proof: "fixture pre-payload refusal".into(),
+                    partial_effect_warning: false,
+                    approving_client_id: None,
+                },
+            )
+            .unwrap()
     );
+    service.grant_sandbox_bypass_after_approval(&turn_id, &action_id);
+    assert!(!service.sandbox_bypass_active_for_action(&turn_id, &action_id));
     // The fallback offer blocked the action and replaced its result, so restore
     // the running result the approved resume dispatches from.
     {
@@ -5685,7 +5697,7 @@ async fn exercise_budget_pane_patch_handoff(case: PanePatchHandoff) {
             }]);
         } else {
             let request = mez_agent::shell::PanePathResolutionRequest::new(
-                Vec::new(), vec![".".into()], vec!["note.txt".into()],
+                Vec::new(), Vec::new(), vec!["note.txt".into()],
             ).unwrap();
             cache_path_resolution_request(&mut service, &directory, &request);
         }
@@ -5952,7 +5964,7 @@ async fn exercise_policy_only_pane_workload(case: &str) {
     mark_test_pane_ready(&mut service, "%1");
     let turn = service.agent_turn_ledger().turn(&turn_id).unwrap().clone();
     let expected = match case {
-        "explicit" => JoinedPaneWorkloadOutcome::Issued,
+        "explicit" | "unresolved" => JoinedPaneWorkloadOutcome::Issued,
         "revoked" => JoinedPaneWorkloadOutcome::ImplicitTrustRevoked,
         _ => JoinedPaneWorkloadOutcome::Unqualified,
     };
@@ -7496,7 +7508,15 @@ fn runtime_staged_bubblewrap_requires_complete_path_resolution() {
     let root = temp_root("runtime-staged-path-evidence");
     fs::create_dir_all(root.join("src")).unwrap();
     let mut service = test_runtime_service();
-    configure_path_resolution_bubblewrap(&mut service);
+    let permissions = crate::runtime::config::runtime_configured_permissions_from_config(
+        &serde_json::json!({"permissions": {
+            "sandbox": "bubblewrap", "read_scopes": ["src"], "write_scopes": ["output"]
+        }}),
+    )
+    .unwrap();
+    service
+        .integration
+        .replace_configured_permissions(permissions);
     service.set_pane_environment_signature_for_tests("%1", path_resolution_environment(&root));
     let turn = path_resolution_turn();
     let mut effects = path_resolution_effects();
@@ -7517,6 +7537,8 @@ fn runtime_staged_bubblewrap_requires_complete_path_resolution() {
         .unwrap()
         .unwrap();
     assert_eq!(request.additional_paths, ["src"]);
+    assert!(request.read_scopes.is_empty());
+    assert!(request.write_scopes.is_empty());
     assert!(
         service
             .complete_bubblewrap_path_scopes_for_turn(&turn, &evaluation)
@@ -7557,6 +7579,15 @@ fn runtime_staged_bubblewrap_requires_complete_path_resolution() {
             .unwrap()
     );
     assert!(strict.path_evidence.contains_key("src"));
+    assert_eq!(
+        strict.write_scopes,
+        [root
+            .canonicalize()
+            .unwrap()
+            .join("output")
+            .to_str()
+            .unwrap()]
+    );
     service.session.advance_config_generation();
     assert!(
         service
@@ -8347,8 +8378,8 @@ fn runtime_complete_effects_request_action_specific_path_resolution() {
             "target",
         ]
     );
-    assert_eq!(cache_key.request.read_scopes, vec![root.to_string_lossy()]);
-    assert_eq!(cache_key.request.write_scopes, vec![root.to_string_lossy()]);
+    assert!(cache_key.request.read_scopes.is_empty());
+    assert!(cache_key.request.write_scopes.is_empty());
 
     fs::remove_dir_all(root).unwrap();
 }
@@ -9365,12 +9396,25 @@ fn admission_action_execution_service(
     action_id: &str,
     payload: mez_agent::AgentActionPayload,
 ) -> (RuntimeSessionService, String, String) {
+    admission_action_execution_service_at(action_id, payload, None, None)
+}
+
+/// Builds a retained action with a real pane process started in the given cwd.
+fn admission_action_execution_service_at(
+    action_id: &str,
+    payload: mez_agent::AgentActionPayload,
+    directory: Option<&Path>,
+    store: Option<AgentTranscriptStore>,
+) -> (RuntimeSessionService, String, String) {
     let mut service = test_runtime_service();
+    if let Some(store) = store {
+        service.set_agent_transcript_store(store);
+    }
     let _primary = service
         .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
         .unwrap();
     service
-        .start_initial_pane_process(Some("cat >/dev/null"))
+        .start_initial_pane_process_with_launch_context(Some("cat >/dev/null"), directory, None)
         .unwrap();
     service
         .agent_shell_store_mut()
@@ -9583,18 +9627,18 @@ fn native_shell_mode_dispatch_denies_withheld_implicit_authority() {
     fs::create_dir_all(project_root.join(".git")).unwrap();
     fs::create_dir_all(rejected_root.join(".git")).unwrap();
     fs::create_dir_all(&working_directory).unwrap();
-    let (mut service, turn_id, _) = admission_action_execution_service(
+    let (mut service, turn_id, _) = admission_action_execution_service_at(
         "implicit-authority-native-shell",
         admission_shell_payload("env"),
+        Some(&working_directory),
+        None,
     );
     configure_trusted_project_bubblewrap(&mut service);
     service.set_agent_native_shell_mode_for_tests("%1");
     install_nested_rejection(&mut service, &project_root, &rejected_root);
-    service.set_pane_environment_signature_for_tests(
-        "%1",
-        path_resolution_environment(&working_directory),
-    );
-    service.set_pane_current_working_directory("%1".to_string(), working_directory);
+    service
+        .set_pane_environment_signature_for_tests("%1", path_resolution_environment(&project_root));
+    service.set_pane_current_working_directory("%1".to_string(), project_root);
 
     dispatch_retained_action_and_assert_trust_denial(
         &mut service,
@@ -9603,6 +9647,102 @@ fn native_shell_mode_dispatch_denies_withheld_implicit_authority() {
         "implicit project authority",
     );
 
+    service.terminate_all_pane_processes().unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// A required but missing Bubblewrap executable cannot turn an otherwise
+/// allowed native command into a host execution or produce its payload file.
+#[cfg(target_os = "linux")]
+#[test]
+fn native_shell_required_missing_backend_fails_closed() {
+    let generated = std::env::current_dir().unwrap().join("target");
+    fs::create_dir_all(&generated).unwrap();
+    let root = generated.join(format!(
+        "native-required-missing-backend-{}",
+        crate::storage::token_usage::new_token_usage_event_id()
+    ));
+    fs::create_dir(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    let mut service = test_runtime_service();
+    service
+        .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
+        .unwrap();
+    service
+        .start_initial_pane_process_with_launch_context(Some("cat"), Some(&root), None)
+        .unwrap();
+    service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap();
+    service.set_agent_native_shell_mode_for_tests("%1");
+    let permissions = crate::runtime::config::runtime_configured_permissions_from_config(
+        &serde_json::json!({"permissions": {
+            "sandbox": "bubblewrap", "read_scopes": [&root], "write_scopes": [&root],
+            "bubblewrap": {"executable": root.join("no-bwrap"), "unavailable": "fail"}
+        }}),
+    )
+    .unwrap();
+    service
+        .integration
+        .replace_configured_permissions(permissions);
+    service.permission_policy_mut().set_approval_bypass(true);
+    let turn_id = service
+        .start_agent_prompt_turn("%1", "test required sandbox unavailable")
+        .unwrap()
+        .turn_id;
+    service.remove_pending_agent_provider_task(&turn_id);
+    let action_id = "required-missing-backend";
+    let provider = RuntimeBatchProvider {
+        response: mez_agent::ModelResponse {
+            provider: "runtime-batch".into(),
+            model: "test".into(),
+            raw_text: "native shell".into(),
+            usage: Default::default(),
+            latest_request_usage: None,
+            quota_usage: Default::default(),
+            action_batch: Some(mez_agent::MaapBatch {
+                rationale: "verify required sandbox admission".into(),
+                actions: vec![mez_agent::AgentAction {
+                    id: action_id.into(),
+                    payload: admission_shell_payload("printf payload > must-not-exist"),
+                }],
+            }),
+            provider_transcript_events: Vec::new(),
+        },
+    };
+    let execution = service
+        .execute_agent_turn_with_provider(
+            &turn_id,
+            &provider,
+            runtime_model_profile("runtime-batch", "test"),
+        )
+        .unwrap();
+    let refused = if let Some(dispatch) = service
+        .claim_native_shell_action(&turn_id, action_id)
+        .unwrap()
+    {
+        let outcome = crate::runtime::execute_native_shell_dispatch(dispatch);
+        let failure = outcome
+            .result
+            .as_ref()
+            .expect_err("required sandbox may not run on host");
+        let message = failure.message.clone();
+        assert!(service.complete_native_shell_action(outcome).unwrap());
+        message
+    } else {
+        let result = &execution.action_results[0];
+        assert_eq!(result.status, ActionStatus::Failed, "{result:?}");
+        result.error.as_ref().unwrap().message.clone()
+    };
+    assert!(
+        refused.contains("native Bubblewrap capability probe could not start"),
+        "{refused}"
+    );
+    assert!(refused.contains("No such file or directory"), "{refused}");
+    assert!(service.pending_native_shell_actions().is_empty());
+    assert!(service.running_shell_transactions_for_tests().is_empty());
+    assert!(!root.join("must-not-exist").exists());
     service.terminate_all_pane_processes().unwrap();
     fs::remove_dir_all(root).unwrap();
 }
@@ -9644,6 +9784,132 @@ fn sandbox_bypass_dispatch_denies_withheld_implicit_authority_for_apply_patch() 
 
     service.terminate_all_pane_processes().unwrap();
     fs::remove_dir_all(root).unwrap();
+}
+
+/// Exact fallback approval cannot turn dormant configured scopes into a trust
+/// grant. Both shell and pane patch must fail without a payload and settle the
+/// original fallback audit exactly once.
+#[test]
+fn exact_approved_fallback_denies_withheld_project_trust() {
+    for patch in [false, true] {
+        let root = temp_root("runtime-exact-fallback-trust");
+        let project = root.join("project");
+        let rejected = project.join("nested");
+        fs::create_dir_all(rejected.join(".git")).unwrap();
+        fs::create_dir(project.join(".git")).unwrap();
+        let (payload, kind) = if patch {
+            (
+                admission_apply_patch_payload("must-not-exist"),
+                "apply_patch",
+            )
+        } else {
+            (admission_shell_payload("pwd"), "shell_command")
+        };
+        let store = AgentTranscriptStore::new(root.join("transcripts"));
+        let (mut service, turn, action) = admission_action_execution_service_at(
+            "exact-fallback-trust",
+            payload,
+            Some(&rejected),
+            Some(store.clone()),
+        );
+        service.set_agent_shell_mode_override("%1", Some(crate::runtime::config::ShellMode::Pane));
+        configure_path_resolution_bubblewrap(&mut service);
+        install_nested_rejection(&mut service, &project, &rejected);
+        service.set_pane_current_working_directory("%1", rejected.clone());
+        service
+            .set_pane_environment_signature_for_tests("%1", path_resolution_environment(&rejected));
+        let conversation = service
+            .agent_turn_ledger()
+            .turn(&turn)
+            .unwrap()
+            .conversation_id
+            .clone();
+        let audit = root.join("audit.jsonl");
+        service.set_audit_log(AuditLog::new(crate::security::audit::AuditConfig {
+            enabled: true,
+            path: audit.clone(),
+            hash_chain: false,
+            required: true,
+        }));
+        let primary = service
+            .session()
+            .clients()
+            .iter()
+            .find(|client| service.session().is_attached_primary(&client.id))
+            .unwrap()
+            .id
+            .clone();
+        assert!(
+            service
+                .offer_sandbox_fallback_approval(
+                    "original-fallback",
+                    &turn,
+                    &action,
+                    crate::runtime::RuntimeSandboxFallbackAudit {
+                        backend: crate::runtime::SandboxBackend::Bubblewrap,
+                        reason: "pre_payload_failure".into(),
+                        proof: "fixture pre-payload refusal".into(),
+                        partial_effect_warning: false,
+                        approving_client_id: None,
+                    },
+                )
+                .unwrap()
+        );
+        let id = service
+            .blocked_approvals()
+            .requests()
+            .find(|request| request.action_kind == kind)
+            .unwrap()
+            .id
+            .clone();
+        let now = crate::runtime::current_unix_seconds();
+        service
+            .integration
+            .blocked_approvals_mut()
+            .decide_with_client_at(
+                &id,
+                mez_agent::permissions::ApprovalDecision::Approve,
+                None,
+                Some(primary.to_string()),
+                now,
+            )
+            .unwrap();
+        let approved = service.blocked_approvals().get(&id).unwrap().clone();
+        service
+            .resume_approved_blocked_agent_action(&id, &approved, &primary)
+            .unwrap();
+        assert_eq!(
+            service.agent_turn_ledger().turn(&turn).unwrap().state,
+            AgentTurnState::Failed
+        );
+        let rows = store.inspect(&conversation).unwrap();
+        assert!(
+            rows.iter().any(
+                |row| row.role == mez_agent::transcript::TranscriptRole::Tool
+                    && row.content.contains("forbidden")
+                    && row.content.contains("is withheld")
+            ),
+            "{rows:?}"
+        );
+        assert!(service.running_shell_transactions_for_tests().is_empty());
+        assert!(service.pending_native_shell_actions().is_empty());
+        assert!(!service.sandbox_bypass_active_for_action(&turn, &action));
+        assert!(!rejected.join("must-not-exist").exists());
+        let records = fs::read_to_string(audit).unwrap();
+        let fallback = records
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|record| record["action"] == "sandbox_fallback_result")
+            .collect::<Vec<_>>();
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(
+            fallback[0]["approval_state"],
+            "approved_exact_sandbox_bypass"
+        );
+        assert_eq!(fallback[0]["outcome"], "failed");
+        service.terminate_all_pane_processes().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
 }
 
 /// Verifies a pending nested decision blocks shell dispatch as a denial.

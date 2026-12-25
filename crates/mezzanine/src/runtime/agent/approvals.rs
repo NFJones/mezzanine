@@ -318,8 +318,7 @@ impl RuntimeSessionService {
             return false;
         };
         current.origin == context.origin
-            && current.path_request == context.path_request
-            && current.scopes == context.scopes
+            && current.working_directory == context.working_directory
             && Self::same_budget_pane_approval_policy(&current.policy, &context.policy)
     }
 
@@ -362,10 +361,6 @@ impl RuntimeSessionService {
                 crate::runtime::SandboxConfig::PolicyOnly
             )
             || !self.pane_has_sandbox_override(pane)
-            || !self
-                .configured_permissions()
-                .resources
-                .has_user_path_scope_declarations()
             || self.subagent_scope_declaration_for_turn(turn).is_some()
             || self.subagent_lineage(&turn.agent_id).is_some()
         {
@@ -393,10 +388,7 @@ impl RuntimeSessionService {
         if !self.pane_process_instance_is_current(&endpoint) {
             return None;
         }
-        let paths = self.primary_path_resolution_request(pane).ok()??;
-        let scopes = self
-            .complete_path_scopes_for_pane_request(pane, &paths)
-            .ok()??;
+        let scopes = self.budget_policy_only_cwd_evidence(pane)?;
         if self.pane_current_working_directory(pane)?.as_path()
             != std::path::Path::new(&scopes.current_directory)
         {
@@ -418,8 +410,7 @@ impl RuntimeSessionService {
                 config_generation: self.session.config_generation,
             },
             policy: self.permission_policy_for_turn(turn),
-            path_request: paths,
-            scopes,
+            working_directory: scopes.current_directory,
         })
     }
 
@@ -459,13 +450,16 @@ impl RuntimeSessionService {
                 .stable_hash()
                 == origin.environment_hash
             && self.session.config_generation == origin.config_generation
-            && self.primary_path_resolution_request(&turn.pane_id).ok()??
-                == approval.context.path_request
+            && self.pane_has_sandbox_override(&turn.pane_id)
+            && matches!(
+                self.sandbox_config_for_pane(&turn.pane_id),
+                crate::runtime::SandboxConfig::PolicyOnly
+            )
             && self
                 .pane_current_working_directory(&turn.pane_id)?
                 .as_path()
                 == std::path::Path::new(&scopes.current_directory)
-            && scopes == &approval.context.scopes
+            && scopes.current_directory == approval.context.working_directory
             && Self::same_budget_pane_approval_policy(&policy, &approval.context.policy))
         .then_some(&approval.occurrence)
     }
@@ -1245,19 +1239,24 @@ impl RuntimeSessionService {
                 };
                 let subagent_scope = self.subagent_scope_declaration_for_turn(turn);
                 let shell_classification = self.shell_classification_for_pane(&turn.pane_id);
+                let filter_paths = crate::runtime::config::sandbox_applies_to_policy(
+                    &self.sandbox_config_for_pane(&turn.pane_id),
+                    &permission_policy,
+                ) && !self
+                    .sandbox_bypass_active_for_action(&turn.turn_id, &action.id);
                 if let Some(scope) = subagent_scope.as_ref()
-                    && let Some(_message) =
-                        mez_agent::SubagentScopeEnforcement::shell_command_violation_for_shell_classification(
-                            &mez_agent::DEFAULT_SUBAGENT_SCOPE_ENFORCEMENT,
-                            scope,
-                            &plan.policy_command,
-                            shell_classification.as_str(),
-                        )
-                        .map_err(MezError::invalid_args)?
+                    && let Some(_message) = mez_agent::subagent_action_scope_violation(
+                        mez_agent::subagent_scope_enforcement(filter_paths),
+                        scope,
+                        action,
+                        &plan.policy_command,
+                        shell_classification.as_str(),
+                    )
+                    .map_err(MezError::invalid_args)?
                 {
                     return Ok(false);
                 }
-                let path_scopes = if subagent_scope.is_some() {
+                let path_scopes = if !filter_paths || subagent_scope.is_some() {
                     None
                 } else {
                     self.path_scopes_for_pane(&turn.pane_id)
@@ -1679,7 +1678,11 @@ impl RuntimeSessionService {
                 let subagent_scope = self.subagent_scope_declaration_for_turn(&turn);
                 let permission_policy = self.permission_policy_for_turn(&turn);
                 let shell_classification = self.shell_classification_for_pane(&turn.pane_id);
-                let path_scopes = if subagent_scope.is_some() {
+                let filter_paths = crate::runtime::config::sandbox_applies_to_policy(
+                    &self.sandbox_config_for_pane(&turn.pane_id),
+                    &permission_policy,
+                ) && !approval_ref.sandbox_bypass_after_approval;
+                let path_scopes = if !filter_paths || subagent_scope.is_some() {
                     None
                 } else {
                     self.path_scopes_for_pane(&turn.pane_id)

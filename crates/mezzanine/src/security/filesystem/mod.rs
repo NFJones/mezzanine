@@ -10,7 +10,9 @@ mod identity;
 mod instructions;
 mod native_context;
 pub(crate) mod native_io;
+#[cfg(test)]
 pub(crate) use instructions::read_scoped_instruction_file;
+pub(crate) use instructions::read_scoped_instruction_file_with_authority;
 mod resolution;
 
 pub(crate) use identity::stat_device;

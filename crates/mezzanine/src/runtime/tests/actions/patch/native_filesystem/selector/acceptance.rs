@@ -166,11 +166,7 @@ async fn native_filesystem_ambiguous_source_excerpt_recovers_partial_patch() {
     let partial = mez_agent::AgentAction {
         id: "partial-with-source-excerpt".into(),
         payload: mez_agent::AgentActionPayload::ApplyPatch {
-            patch: format!(
-                "*** Begin Patch\n*** Update File: {}\n@@\n-selected native data\n+earlier committed edit\n*** Update File: {}\n@@\n-    error(\"pane process not found\");\n+    error(\"replacement\");\n*** End Patch",
-                fixture.root.join("file").display(),
-                fixture.root.join("input_delivery.rs").display(),
-            ),
+            patch: "*** Begin Patch\n*** Update File: file\n@@\n-selected native data\n+earlier committed edit\n*** Update File: input_delivery.rs\n@@\n-    error(\"pane process not found\");\n+    error(\"replacement\");\n*** End Patch".into(),
             strip: None,
         },
     };
@@ -221,10 +217,7 @@ async fn native_filesystem_ambiguous_source_excerpt_recovers_partial_patch() {
     let corrected = mez_agent::AgentAction {
         id: "fresh-anchored-patch".into(),
         payload: mez_agent::AgentActionPayload::ApplyPatch {
-            patch: format!(
-                "*** Begin Patch\n*** Update File: {}\n@@ fn second() {{\n-    error(\"pane process not found\");\n+    error(\"replacement\");\n*** End Patch",
-                fixture.root.join("input_delivery.rs").display(),
-            ),
+            patch: "*** Begin Patch\n*** Update File: input_delivery.rs\n@@ fn second() {\n-    error(\"pane process not found\");\n+    error(\"replacement\");\n*** End Patch".into(),
             strip: None,
         },
     };
@@ -263,9 +256,15 @@ async fn native_filesystem_acceptance_policy_intents_and_host_access_do_not_laun
     ] {
         for intent in ["policy-only", "bubblewrap", "seatbelt"] {
             let mut fixture = selected_with_setup(policy, |service, root| {
+                let configured =
+                    if intent == "policy-only" || policy == mez_agent::ApprovalPolicy::HostAccess {
+                        root.join("missing-dormant-scope")
+                    } else {
+                        root.to_path_buf()
+                    };
                 let permissions = crate::runtime::config::runtime_configured_permissions_from_config(
                     &serde_json::json!({"permissions":{
-                        "sandbox":intent,"read_scopes":[root],"write_scopes":[root],
+                        "sandbox":intent,"read_scopes":[configured],"write_scopes":[configured],
                         "bubblewrap":{"executable":"/nonexistent/mez-native-must-not-probe","unavailable":"fail"}
                     }}),
                 ).unwrap();
@@ -319,10 +318,7 @@ async fn native_filesystem_acceptance_distinct_mutation_is_not_suppressed() {
     let action = mez_agent::AgentAction {
         id: "distinct-update".into(),
         payload: mez_agent::AgentActionPayload::ApplyPatch {
-            patch: format!(
-                "*** Begin Patch\n*** Update File: {}\n@@\n-selected native data\n+distinct update\n*** End Patch",
-                fixture.root.join("file").display()
-            ),
+            patch: "*** Begin Patch\n*** Update File: file\n@@\n-selected native data\n+distinct update\n*** End Patch".into(),
             strip: None,
         },
     };
@@ -424,10 +420,7 @@ async fn native_filesystem_acceptance_joined_parent_waits_for_both_real_siblings
         let patch = mez_agent::AgentAction {
             id: "joined-filesystem-sibling".into(),
             payload: mez_agent::AgentActionPayload::ApplyPatch {
-                patch: format!(
-                    "*** Begin Patch\n*** Add File: {}\n+joined actual file\n*** End Patch",
-                    fixture.root.join("joined/parents/file").display()
-                ),
+                patch: "*** Begin Patch\n*** Add File: joined/parents/file\n+joined actual file\n*** End Patch".into(),
                 strip: None,
             },
         };

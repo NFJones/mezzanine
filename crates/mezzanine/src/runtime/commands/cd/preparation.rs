@@ -17,7 +17,7 @@ use crate::runtime::config::{
 };
 use crate::security::filesystem::capability::{NativeFileCapability, NativeFilesystemRoot};
 use crate::security::filesystem::{
-    host_resolved_path_scopes, read_scoped_instruction_file, resolve_host_path,
+    host_resolved_path_scopes, read_scoped_instruction_file_with_authority, resolve_host_path,
 };
 use crate::security::project::{
     ProjectTrustProvenance, discover_existing_overlays, discover_project_root,
@@ -65,6 +65,12 @@ fn target_scopes(
     target: &Path,
     structured: &serde_json::Value,
 ) -> Result<PathScopes> {
+    if !work.scope_mode.filters_paths() {
+        // This is the discovery boundary, not a sandbox grant. Overlay trust
+        // and exact descriptor checks still apply to each candidate read.
+        let root = discover_project_root(target);
+        return host_resolved_path_scopes(target, &[representable(&root)?.to_string()], &[], &[]);
+    }
     let mut resources = runtime_configured_permissions_from_config(structured)?.resources;
     if let Some(root) = &work.config_root {
         representable(root)?;
@@ -85,12 +91,8 @@ fn target_scopes(
     let Some(child) = &work.child else {
         return Ok(primary);
     };
-    let inherited = host_resolved_path_scopes(
-        Path::new(&child.current_directory),
-        &child.read_scopes,
-        &child.write_scopes,
-        &[],
-    )?;
+    let inherited =
+        crate::runtime::RuntimeSessionService::resolve_inherited_host_path_scopes(child, target)?;
     // The target remains the resolution cwd, while authority can only narrow.
     inherited
         .intersection(&primary)
@@ -123,7 +125,15 @@ fn target_layers(
     let root = discover_project_root(target);
     let paths = discover_existing_overlays(&root, target)?;
     let reader = NativeFilesystemRoot::capture(std::process::id())?;
-    let reader_scopes = host_resolved_path_scopes(reader.cwd(), &scopes.read_scopes, &[], &[])?;
+    // Rebase the descriptor reader, not the already resolved grant names.
+    // An implied read of a missing write target is not an authored read request.
+    let reader_scopes = PathScopes::try_host_resolved_with_evidence(
+        representable(reader.cwd())?,
+        scopes.read_scopes.clone(),
+        Vec::new(),
+        scopes.path_evidence.clone(),
+    )
+    .map_err(|error| MezError::invalid_state(error.message()))?;
     let mut total = 0usize;
     let count = paths.len();
     for (index, path) in paths.into_iter().enumerate() {
@@ -139,8 +149,29 @@ fn target_layers(
         if !trusted {
             continue;
         }
-        let file =
-            NativeFileCapability::capture(&reader, &reader_scopes, representable(&path)?, false)?;
+        let file = NativeFileCapability::capture_authorized_read(
+            &reader,
+            &reader_scopes,
+            representable(&path)?,
+            |physical| {
+                if physical.starts_with(&root)
+                    && physical.parent().is_some_and(|directory| {
+                        work.trust.as_ref().is_some_and(|store| {
+                            matches!(
+                                resolve_project_trust_provenance(store, directory),
+                                ProjectTrustProvenance::TrustedRoot(_)
+                            )
+                        })
+                    })
+                {
+                    Ok(())
+                } else {
+                    Err(MezError::forbidden(
+                        "project overlay physical source lacks project trust or containment",
+                    ))
+                }
+            },
+        )?;
         let bytes = file
             .preimage()
             .ok_or_else(|| MezError::conflict("project overlay disappeared during navigation"))?;
@@ -179,6 +210,19 @@ fn discover_instructions(
 ) -> Result<Vec<DiscoveredInstructionFile>> {
     let root = discover_project_root(target);
     let scopes = target_scopes(work, target, structured)?;
+    let trusted = |directory: &Path| {
+        work.trust.as_ref().is_some_and(|store| {
+            matches!(
+                resolve_project_trust_provenance(store, directory),
+                ProjectTrustProvenance::TrustedRoot(_)
+            )
+        })
+    };
+    if !trusted(target) {
+        return Err(MezError::forbidden(
+            "native navigation instruction discovery requires trusted project authority",
+        ));
+    }
     let project =
         host_resolved_path_scopes(target, &[representable(&root)?.to_string()], &[], &[])?;
     let scopes = scopes
@@ -221,12 +265,15 @@ fn discover_instructions(
             || relative
                 .components()
                 .all(|part| !part.as_os_str().as_encoded_bytes().starts_with(b"."));
-        if eligible {
+        if eligible && trusted(&directory) {
             for name in &names {
                 let path = directory.join(name);
-                if let Some(file) =
-                    read_scoped_instruction_file(&scopes, representable(&path)?, &directory)?
-                {
+                if let Some(file) = read_scoped_instruction_file_with_authority(
+                    &scopes,
+                    representable(&path)?,
+                    &directory,
+                    |physical| physical.parent().is_some_and(trusted),
+                )? {
                     files.push(file);
                     if files.len() > MAX_INSTRUCTION_FILES {
                         return Err(MezError::invalid_args(

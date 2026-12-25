@@ -608,6 +608,7 @@ pub use subagent::{
     SubagentParentAuthority, SubagentParentFilesystemBounds, SubagentProfile,
     SubagentScopeDeclaration, SubagentScopeEnforcement, SubagentSessionMode, SubagentSpawnRequest,
     builtin_role_name, builtin_subagent_profiles, subagent_action_scope_violation,
+    subagent_scope_enforcement,
 };
 pub use subagent_output::subagent_task_output_for_execution;
 pub use surface::{

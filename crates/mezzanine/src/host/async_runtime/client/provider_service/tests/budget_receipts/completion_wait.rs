@@ -718,7 +718,7 @@ async fn runtime_budget_provider_readiness_writer_orders_exact_probe() {
             .replace("shell_mode=\"native\"", "shell_mode=\"pane\"")
             .replace(
                 "sandbox=\"policy-only\"",
-                "sandbox=\"policy-only\"\nread_scopes=[\".\"]",
+                "sandbox=\"bubblewrap\"\nread_scopes=[\".\"]",
             );
         service.replace_config_layers_async(layers).await.unwrap();
         service.clear_agent_shell_mode_override("%1");

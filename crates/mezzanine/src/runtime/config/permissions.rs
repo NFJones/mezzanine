@@ -134,15 +134,6 @@ impl ResourceAuthorityConfig {
         }
     }
 
-    /// Returns only authored write grants for staged pane patches.
-    pub(crate) fn authored_write_scopes(&self) -> Vec<String> {
-        self.write_scopes
-            .iter()
-            .filter(|scope| !self.managed_catalog_write_scopes.contains(*scope))
-            .cloned()
-            .collect()
-    }
-
     /// Reports whether the user supplied any scope, excluding only paths whose
     /// sole provenance is this runtime's managed catalog contribution.
     pub(crate) fn has_user_path_scope_declarations(&self) -> bool {
@@ -260,7 +251,21 @@ pub(crate) fn sandbox_applies_to_policy(
     sandbox: &SandboxConfig,
     policy: &PermissionPolicy,
 ) -> bool {
-    sandbox.backend().is_some() && !policy.approval_policy.bypasses_sandbox()
+    filesystem_scope_mode(sandbox, policy).filters_paths()
+}
+
+/// Selects scope filtering without testing whether the configured backend works.
+/// Exact, action-specific bypass approvals are not inherited through this mode.
+pub(crate) fn filesystem_scope_mode(
+    sandbox: &SandboxConfig,
+    policy: &PermissionPolicy,
+) -> mez_agent::subagent::FilesystemScopeMode {
+    use mez_agent::subagent::FilesystemScopeMode;
+    if sandbox.backend().is_some() && !policy.approval_policy.bypasses_sandbox() {
+        FilesystemScopeMode::Enabled
+    } else {
+        FilesystemScopeMode::Disabled
+    }
 }
 
 /// Typed fail-closed Bubblewrap configuration.

@@ -34,7 +34,7 @@ pub(crate) struct RuntimeSandboxEvidence {
     plan: Option<SandboxAuditSummary>,
     /// Whether the retained structured effects were complete.
     effects_complete: bool,
-    /// Whether an approved one-shot unsandboxed retry is active.
+    /// Whether the exact one-shot unsandboxed retry has been approved.
     sandbox_bypass_approved: bool,
 }
 
@@ -121,7 +121,7 @@ impl RuntimeSessionService {
             .agent
             .sandbox_fallback_audits
             .contains_key(&fallback_identity)
-            && self.sandbox_bypass_active_for_action(&turn.turn_id, action_id);
+            && self.sandbox_bypass_approved_for_action(&turn.turn_id, action_id);
         let capability = sandbox
             .backend()
             .and_then(|backend| self.sandbox_capability_proof_for_pane(&turn.pane_id, backend));

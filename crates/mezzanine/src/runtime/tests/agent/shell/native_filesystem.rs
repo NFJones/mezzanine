@@ -228,6 +228,12 @@ fn native_filesystem_authority_preserves_deepest_trust_and_planning() {
     let root = fs::canonicalize(root).unwrap();
     let nested = root.join("nested");
     let mut service = test_runtime_service();
+    assert!(
+        service
+            .native_filesystem_scopes_for_turn(&turn(), &nested)
+            .unwrap()
+            .is_none()
+    );
     for decision in [
         TrustDecision::Rejected,
         TrustDecision::Revoked,
@@ -272,7 +278,9 @@ fn native_filesystem_authority_preserves_deepest_trust_and_planning() {
             assert_eq!(planning.read_scopes, vec![nested.to_str().unwrap()]);
             service.set_agent_planning_enabled("%1", false);
         } else {
-            assert!(scopes.is_none());
+            let scopes = scopes.expect("withheld trust is a zero-grant boundary");
+            assert!(scopes.read_scopes.is_empty());
+            assert!(scopes.write_scopes.is_empty());
         }
     }
     fs::remove_dir_all(root).unwrap();
@@ -507,7 +515,7 @@ fn managed_catalog_scopes_do_not_mask_implicit_project_trust() {
                 .any(|scope| Path::new(scope).starts_with(&project))
         );
         let error = service
-            .ensure_implicit_project_authority_for_action(&turn())
+            .ensure_implicit_project_authority_for_action(&turn(), false)
             .unwrap_err();
         assert_eq!(error.kind(), MezErrorKind::Forbidden);
         assert!(

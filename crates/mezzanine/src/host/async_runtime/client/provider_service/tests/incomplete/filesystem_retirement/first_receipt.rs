@@ -70,7 +70,7 @@ async fn qualify_first_archive_receipt_refusal(count: usize, late: bool) {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let (service, primary) = offline_service_fixture_with_config(|_, _, text| {
+    let (mut service, primary) = offline_service_fixture_with_config(|_, _, text| {
         assert!(text.contains("http://127.0.0.1:1/v1"));
         *text = text
             .replace("http://127.0.0.1:1/v1", &format!("http://{address}/v1"))
@@ -79,6 +79,7 @@ async fn qualify_first_archive_receipt_refusal(count: usize, late: bool) {
                 "[agents]\nsession_title_policy=\"first_prompt\"\n",
             );
     });
+    prepare_filesystem_fixture_directory(&mut service);
     let prepared = Box::pin(prepare_fixture_turn(
         service,
         &primary,

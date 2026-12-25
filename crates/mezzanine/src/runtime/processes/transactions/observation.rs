@@ -609,6 +609,13 @@ impl RuntimeSessionService {
             .is_some_and(|boundary| boundary.phase != RuntimeForeignShellBootstrapPhase::Certified)
     }
 
+    /// Whether the pane owns a foreign boundary, including a certified one.
+    pub(crate) fn pane_has_foreign_shell_boundary(&self, pane_id: &str) -> bool {
+        self.process
+            .pane_foreign_shell_boundaries
+            .contains_key(pane_id)
+    }
+
     /// Returns the exact cached capability identity for one pane's live
     /// environment, configured executable, and fixed runtime profile.
     ///

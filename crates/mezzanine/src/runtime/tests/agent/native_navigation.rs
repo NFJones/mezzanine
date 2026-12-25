@@ -587,6 +587,10 @@ fn native_navigation_preserves_explicit_and_inherited_read_limits() {
             "denied-navigation-guidance",
         )
         .unwrap();
+        fixture.service.integration.set_pane_sandbox_override(
+            "%1",
+            Some(crate::runtime::SandboxConfig::default_bubblewrap()),
+        );
         if child {
             fixture.service.set_subagent_scope_declaration(
                 "agent-%1",
@@ -623,6 +627,130 @@ fn native_navigation_preserves_explicit_and_inherited_read_limits() {
         );
         fixture.finish();
     }
+}
+
+/// Policy-only navigation ignores delegated path lists but must not read
+/// instructions under a withheld project decision or publish a new cwd.
+#[test]
+fn native_navigation_ignores_dormant_scopes_but_requires_instruction_trust() {
+    for rejected in [false, true] {
+        let mut fixture = NavigationFixture::new("native-navigation-dormant-scopes");
+        fs::write(fixture.target.join("AGENTS.md"), "target guidance").unwrap();
+        fixture.service.set_subagent_scope_declaration(
+            "agent-%1",
+            mez_agent::SubagentScopeDeclaration {
+                cooperation_mode: mez_agent::CooperationMode::ExploreOnly,
+                approval_provenance: mez_agent::SubagentApprovalProvenance::Requested,
+                current_directory: fixture.source.to_str().unwrap().into(),
+                read_scopes: vec!["missing-dormant-directory".into()],
+                write_scopes: Vec::new(),
+                permission_preset: None,
+            },
+        );
+        if rejected {
+            let mut trust = fixture.service.project_trust_store().unwrap().clone();
+            trust
+                .decide_at(fixture.target.clone(), TrustDecision::Rejected, None, 2)
+                .unwrap();
+            fixture.service.set_project_trust_store(trust, None);
+        }
+        let response = fixture.navigate("/cd '../target $literal;[x]'");
+        if rejected {
+            assert!(
+                response.contains("requires trusted project authority"),
+                "{response}"
+            );
+            assert!(!response.contains("target guidance"));
+            assert_eq!(
+                fixture.service.agent_effective_working_directory("%1"),
+                Some(fixture.source.clone())
+            );
+        } else {
+            assert!(response.contains("agent working directory"), "{response}");
+            let snapshot = fixture
+                .service
+                .agent_shell_store()
+                .get("%1")
+                .unwrap()
+                .native_directory_snapshot()
+                .unwrap();
+            assert_eq!(
+                snapshot.instruction_files().unwrap()[0].content,
+                "target guidance"
+            );
+        }
+        fixture.finish();
+    }
+}
+
+/// A discovered overlay must be trusted at its physical source, not just at
+/// the name encountered during the navigation walk. No layer or cwd is adopted
+/// when the descriptor-backed read is refused.
+#[test]
+fn native_navigation_withholds_untrusted_physical_overlay() {
+    let mut fixture = NavigationFixture::new("native-navigation-overlay-source");
+    let withheld = fixture.root.join("withheld");
+    fs::create_dir_all(withheld.join(".git")).unwrap();
+    let overlay = withheld.join("config.toml");
+    fs::write(&overlay, "[history]\nlines = 17\n").unwrap();
+    fs::create_dir_all(fixture.target.join(".mezzanine")).unwrap();
+    std::os::unix::fs::symlink(&overlay, fixture.target.join(".mezzanine/config.toml")).unwrap();
+    let mut trust = fixture.service.project_trust_store().unwrap().clone();
+    trust
+        .decide_at(withheld, TrustDecision::Rejected, None, 2)
+        .unwrap();
+    fixture.service.set_project_trust_store(trust, None);
+    let response = fixture.navigate("/cd '../target $literal;[x]'");
+    assert!(
+        response.contains("physical source lacks project trust"),
+        "{response}"
+    );
+    assert_eq!(
+        fixture.service.agent_effective_working_directory("%1"),
+        Some(fixture.source.clone())
+    );
+    assert!(
+        fixture
+            .service
+            .config_layers()
+            .iter()
+            .all(|layer| layer.scope != ConfigScope::ProjectOverlay)
+    );
+    fixture.finish();
+}
+
+/// A prepared policy-only navigation cannot publish after the pane starts
+/// requiring filesystem grants; the original working directory remains owned.
+#[test]
+fn native_navigation_rejects_result_after_filesystem_filtering_changes() {
+    let mut fixture = NavigationFixture::new("native-navigation-filter-change");
+    let work = fixture.claim();
+    let outcome = RuntimeSessionService::execute_deferred_agent_command(&work);
+    assert!(matches!(
+        outcome,
+        RuntimeAgentCommandAsyncOutcome::NativeDirectory(_)
+    ));
+    fixture.service.set_pane_sandbox_override_for_tests(
+        "%1",
+        crate::runtime::SandboxConfig::default_bubblewrap(),
+    );
+    assert!(
+        fixture
+            .service
+            .complete_agent_command_work(&work, outcome)
+            .unwrap()
+    );
+    assert_eq!(
+        fixture.service.agent_effective_working_directory("%1"),
+        Some(fixture.source.clone())
+    );
+    assert!(
+        fixture
+            .service
+            .native_agent_working_directory("%1")
+            .is_none()
+    );
+    fixture.finish();
 }
 
 /// Explicit-pane interrupt delivery must cancel that pane's navigation even

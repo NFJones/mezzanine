@@ -1057,10 +1057,10 @@ fn create_targets_mount_nearest_existing_parent() {
     );
 }
 
-/// Unknown effects retain maximum write authority while enforcing a
-/// configured create target through its trusted nearest existing parent.
+/// Unknown effects must not promote an exact create target into authority over
+/// its parent. Unlike a writable tree, a lone missing file cannot be mounted.
 #[test]
-fn maximum_authority_create_target_uses_nearest_existing_parent() {
+fn maximum_authority_create_target_does_not_promote_its_parent() {
     let config = config();
     let mut authority = authority();
     authority.write_scopes = vec!["/workspace/target/new/output.txt".to_string()];
@@ -1080,7 +1080,8 @@ fn maximum_authority_create_target_uses_nearest_existing_parent() {
     let plan = compile_bubblewrap_launch_plan(request(&config, &authority, &evaluation)).unwrap();
 
     assert!(
-        plan.arguments
+        !plan
+            .arguments
             .windows(3)
             .any(|args| args == ["--bind", "/workspace/target", "/workspace/target"])
     );

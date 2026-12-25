@@ -1896,10 +1896,10 @@ impl RuntimeSessionService {
             terminal_observations.observe(&execution);
             self.observe_retained_config_suffix(&turn.turn_id, &execution, &terminal_observations);
         }
-        if execution.terminal_state == AgentTurnState::Failed {
-            if self.execution_has_running_external_sibling(&turn.turn_id, &execution) {
-                execution.terminal_state = AgentTurnState::Running;
-            }
+        if execution.terminal_state == AgentTurnState::Failed
+            && self.execution_has_running_external_sibling(&turn.turn_id, &execution)
+        {
+            execution.terminal_state = AgentTurnState::Running;
         }
         if execution.terminal_state == AgentTurnState::Failed {
             let error = runtime_agent_execution_failure_error(&execution);
