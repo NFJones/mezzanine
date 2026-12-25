@@ -283,6 +283,14 @@ pub(crate) struct BlockedAgentApprovalRef {
     pub(crate) action_id: String,
     /// Allocation identity of this live approval continuation (not its audit ID).
     pub(crate) occurrence: std::sync::Arc<()>,
+    /// Plan captured at the original search prompt, not at decision time.
+    pub(crate) search_plan: Option<Box<mez_agent::search::SearchExecutionPlan>>,
+    /// Authenticated approval of this occurrence, not an enduring network rule.
+    pub(crate) manual_network_approval: bool,
+    /// Authenticated human approval, not a policy-driven resumption.
+    pub(crate) manual_mcp_approval: bool,
+    /// Policy reconciliation delayed by a sibling decision, not an accepted grant.
+    pub(crate) deferred_policy_reconciliation: Option<Box<DeferredApprovalPolicy>>,
     /// Original config proposal, captured before any approval or reacquisition.
     pub(crate) config_action: Option<mez_agent::AgentAction>,
     /// Original staged pane shell proposal, not the result of later resumption.
@@ -305,6 +313,14 @@ pub(crate) struct BlockedAgentApprovalRef {
     pub(crate) native_filesystem_domain: bool,
     /// Whether approval grants one exact unsandboxed retry for this action.
     pub(crate) sandbox_bypass_after_approval: bool,
+}
+
+/// Original authority and reporting scope for one deferred policy recheck.
+#[derive(Debug, Clone)]
+pub(crate) struct DeferredApprovalPolicy {
+    pub(crate) controller: mez_core::ids::ClientId,
+    pub(crate) source: String,
+    pub(crate) pane_root: Option<String>,
 }
 
 /// Carries Running Shell Transaction Ref state for this subsystem.

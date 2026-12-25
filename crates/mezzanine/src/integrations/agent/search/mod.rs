@@ -54,14 +54,15 @@ pub(super) enum SearchExchangeError {
 pub(super) async fn execute_legacy_ddg<T: AsyncProviderHttpTransport + ?Sized>(
     transport: &T,
     request: &SearchRequest,
+    url: &str,
+    limits: SearchLimits,
     on_progress: &mut (impl FnMut(String) + Send),
 ) -> Result<SearchExchange, SearchExchangeError> {
-    let limits = SearchLimits::legacy_ddg(request.max_results);
     let mut headers = BTreeMap::new();
     headers.insert("user-agent".to_string(), "mez".to_string());
     let wire = ProviderHttpRequest {
         method: "GET".to_string(),
-        url: request.legacy_ddg_url(),
+        url: url.to_string(),
         headers,
         body: String::new(),
         timeouts: ProviderHttpTimeouts::from_total(limits.deadline_ms()),
@@ -80,7 +81,7 @@ pub(super) async fn execute_legacy_ddg<T: AsyncProviderHttpTransport + ?Sized>(
         Box::pin(async {}) as Pin<Box<dyn Future<Output = ()> + Send>>
     };
     let exchange = transport
-        .send_async_with_body_chunks(&wire, &mut on_chunk)
+        .send_search_async_with_body_chunks(&wire, &mut on_chunk)
         .await
         .map_err(SearchExchangeError::Transport)?;
     let transport_truncated = exchange.completion == HttpCompletion::Truncated;

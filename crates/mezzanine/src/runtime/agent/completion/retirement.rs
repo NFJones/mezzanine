@@ -1405,6 +1405,9 @@ impl RuntimeSessionService {
     /// Shared fallible boundary for callback, resume and scheduler continuation.
     /// Held paint leaves its existing receipt actionable without requeue replay.
     pub(crate) fn admit_completion_provider_continuation(&mut self, turn_id: &str) -> Result<bool> {
+        if self.search_pane_denial_pending(turn_id) {
+            return Ok(false);
+        }
         if self.parent_has_pending_joined_tasks(turn_id) {
             if self.joined_coordination_retains_current_group(turn_id) {
                 self.ensure_completion_required_gates_ready(turn_id)?;

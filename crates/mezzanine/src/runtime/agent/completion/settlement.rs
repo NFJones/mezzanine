@@ -27,6 +27,9 @@ pub(in crate::runtime::agent) enum CompletionSettlementIntent {
     Ordinary,
     /// Failure policy has not yet queued correction or declined terminalization.
     Failure,
+    /// A human denied a dependent search-batch pane action. Only publication
+    /// and terminal settlement remain; neither needs a provider slot.
+    SearchPaneDenial,
 }
 
 /// Required audit phases distinguish absence of policy from successful append.
@@ -204,19 +207,33 @@ impl RuntimeSessionService {
         if !self.completion_owns_transcript_policy(&turn.turn_id) {
             return Ok(());
         }
+        self.retain_completion_canonical_transition(
+            turn,
+            expected,
+            proposed,
+            CompletionSettlementIntent::Failure,
+        )?;
+        self.stage_completion_group_transcript(&turn.turn_id)
+            .map_err(|error| {
+                self.retain_completion_settlement_error(&turn.turn_id, "canonical_stage", error)
+            })
+    }
+
+    /// Installs the canonical execution and its intent together, without
+    /// staging or committing context. Callers retain the exact same owner.
+    pub(in crate::runtime::agent) fn retain_completion_canonical_transition(
+        &mut self,
+        turn: &AgentTurnRecord,
+        expected: &AgentTurnExecution,
+        proposed: &AgentTurnExecution,
+        intent: CompletionSettlementIntent,
+    ) -> Result<()> {
         if self
             .ensure_completion_settlement_source_current(turn, proposed)
             .is_ok()
         {
-            self.retain_completion_settlement_intent(
-                &turn.turn_id,
-                CompletionSettlementIntent::Failure,
-            );
-            return self
-                .stage_completion_group_transcript(&turn.turn_id)
-                .map_err(|error| {
-                    self.retain_completion_settlement_error(&turn.turn_id, "canonical_stage", error)
-                });
+            self.retain_completion_settlement_intent(&turn.turn_id, intent);
+            return Ok(());
         }
         self.ensure_completion_settlement_source_current(turn, expected)?;
         if expected.request != proposed.request
@@ -239,14 +256,8 @@ impl RuntimeSessionService {
         }
         self.agent_turn_executions_mut()
             .insert(turn.turn_id.clone(), proposed.clone());
-        self.retain_completion_settlement_intent(
-            &turn.turn_id,
-            CompletionSettlementIntent::Failure,
-        );
-        self.stage_completion_group_transcript(&turn.turn_id)
-            .map_err(|error| {
-                self.retain_completion_settlement_error(&turn.turn_id, "canonical_stage", error)
-            })
+        self.retain_completion_settlement_intent(&turn.turn_id, intent);
+        Ok(())
     }
 
     /// New model work/paint requires the current binding; original archival and
@@ -323,9 +334,22 @@ impl RuntimeSessionService {
         turn_id: &str,
         intent: CompletionSettlementIntent,
     ) {
-        if let Some(group) = self.agent.completion_settlements.groups.get_mut(turn_id) {
+        if let Some(group) = self.agent.completion_settlements.groups.get_mut(turn_id)
+            && group.pending_settlement != Some(CompletionSettlementIntent::SearchPaneDenial)
+        {
             group.pending_settlement = Some(intent);
         }
+    }
+
+    /// An accepted human denial owns terminal settlement, never a provider handoff.
+    pub(in crate::runtime::agent) fn search_pane_denial_pending(&self, turn_id: &str) -> bool {
+        self.agent
+            .completion_settlements
+            .groups
+            .get(turn_id)
+            .is_some_and(|group| {
+                group.pending_settlement == Some(CompletionSettlementIntent::SearchPaneDenial)
+            })
     }
 
     /// Only actual queue acceptance or terminal group retirement discharges it.
@@ -531,7 +555,12 @@ impl RuntimeSessionService {
                     && self
                         .agent_turn_ledger()
                         .turn(turn_id)
-                        .is_some_and(|turn| turn.state == AgentTurnState::Running)
+                        .is_some_and(|turn| {
+                            turn.state == AgentTurnState::Running
+                                || (turn.state == AgentTurnState::Blocked
+                                    && group.pending_settlement
+                                        == Some(CompletionSettlementIntent::SearchPaneDenial))
+                        })
                     && self
                         .agent_turn_executions()
                         .get(turn_id)
@@ -614,6 +643,41 @@ impl RuntimeSessionService {
                 true
             }
         };
+        if self.search_pane_denial_pending(turn_id) {
+            if execution.terminal_state != AgentTurnState::Failed
+                || !execution
+                    .action_results
+                    .iter()
+                    .all(mez_agent::ActionResult::is_terminal)
+            {
+                return Err(MezError::invalid_state(
+                    "retained pane denial has unfinished action results",
+                ));
+            }
+            if publication_pending {
+                return Ok(false);
+            }
+            // An earlier receipt can already be PublicationAccepted when a
+            // later sibling releases the group barrier. Transfer those exact
+            // receipts too, rather than discarding them at group retirement.
+            let remaining_external = self
+                .agent
+                .completion_settlements
+                .external
+                .keys()
+                .filter(|key| key.0 == turn_id)
+                .cloned()
+                .collect::<Vec<_>>();
+            for key in remaining_external {
+                self.transfer_external_completion(&key)?;
+            }
+            self.complete_running_agent_turn_and_start_ready(
+                &turn,
+                AgentTurnState::Failed,
+                "search_pane_approval_disapproved",
+            )?;
+            return Ok(true);
+        }
         if execution.terminal_state == AgentTurnState::Failed {
             self.append_runtime_agent_execution_failure_audit(&turn, &execution)?;
             if publication_pending {

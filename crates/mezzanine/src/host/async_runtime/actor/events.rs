@@ -2902,6 +2902,15 @@ impl AsyncRuntimeSessionActor {
         Ok(transition)
     }
 
+    /// Advance original action custody before exposing any resulting work.
+    pub(super) async fn resume_actor_search_suffix(&mut self) -> Result<()> {
+        if self.service.retained_search_suffix_recovery_needed() {
+            let transition = Box::pin(self.resume_actor_config_continuations()).await?;
+            self.queue_runtime_side_effects(transition.side_effects)?;
+        }
+        Ok(())
+    }
+
     /// A new generation or delayed timer-worker offer cannot renew this allowance.
     /// Failed admission retires only that undispatched generation, including
     /// a second memory/issue phase created after a fork-history continuation.

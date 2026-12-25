@@ -88,11 +88,19 @@ pub(super) async fn assert_browser_status(
         "agent browser was not mounted: {text}"
     );
     let cell = |column| -> String {
-        view.lines
+        let mut row = view
+            .lines
             .iter()
             .skip_while(|line| !line.contains('├'))
-            .skip(1)
-            .take_while(|line| line.contains('│'))
+            .skip(1);
+        row.by_ref()
+            .find(|line| line.starts_with('>'))
+            .into_iter()
+            .chain(row.take_while(|line| {
+                line.split('│')
+                    .nth(8)
+                    .is_some_and(|pane| pane.trim().is_empty())
+            }))
             .filter_map(|line| line.split('│').nth(column))
             .map(str::trim)
             .collect()

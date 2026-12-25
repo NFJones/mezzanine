@@ -128,6 +128,7 @@ fn path_resolution_evaluation(
         .then_some(effects.clone());
     mez_agent::permissions::PermissionEvaluation {
         decision: RuleDecision::Allow,
+        search_plan: None,
         candidates: vec![mez_agent::permissions::CandidateEvaluation {
             command: "test command".to_string(),
             decision: RuleDecision::Allow,
@@ -2817,6 +2818,7 @@ fn sandbox_fallback_allowed_evaluation() -> mez_agent::permissions::PermissionEv
     let confinement_effects = Some(effects.clone());
     mez_agent::permissions::PermissionEvaluation {
         decision: RuleDecision::Allow,
+        search_plan: None,
         candidates: vec![mez_agent::permissions::CandidateEvaluation {
             command: "env".to_string(),
             decision: RuleDecision::Allow,

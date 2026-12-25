@@ -15,8 +15,8 @@ use super::{
     McpToolCallRequest, MezError, ReqwestProviderHttpTransport, Result,
     RuntimeApprovedExternalActionDispatch, RuntimeApprovedExternalActionOutcome,
     RuntimeApprovedMcpActionDispatch, RuntimeMcpActionExecutor, RuntimeSessionService,
-    execute_mcp_action_through_runtime_async, execute_network_action_with_transport_async,
-    json_escape, network_action_plan, runtime_action_status_name, runtime_agent_action_summary,
+    execute_mcp_action_through_runtime_async, json_escape, network_action_plan,
+    runtime_action_status_name, runtime_agent_action_summary,
     runtime_agent_turn_state_from_action_results,
     runtime_execution_ready_for_provider_continuation, runtime_mcp_error_code,
     runtime_mezzanine_error_code, runtime_post_mcp_hook_payload, runtime_pre_mcp_hook_payload,
@@ -164,7 +164,12 @@ impl RuntimeSessionService {
         turn: &AgentTurnRecord,
         execution: &mut AgentTurnExecution,
     ) -> Result<usize> {
-        if execution.terminal_state != AgentTurnState::Running {
+        // Plan the original slots in the provider suffix, before a search
+        // approval can release them. Retaining an offer is not a worker claim.
+        if !(execution.terminal_state == AgentTurnState::Running
+            || (execution.terminal_state == AgentTurnState::Blocked
+                && Self::network_batch_has_search(execution)))
+        {
             return Ok(0);
         }
         let Some(batch) = execution.response.action_batch.clone() else {
@@ -175,6 +180,21 @@ impl RuntimeSessionService {
         for index in 0..execution.action_results.len() {
             if execution.action_results[index].status != ActionStatus::Running
                 || execution.action_results[index].action_type != "mcp_call"
+            {
+                continue;
+            }
+            let identity = (
+                turn.turn_id.clone(),
+                execution.action_results[index].action_id.clone(),
+            );
+            if self
+                .agent
+                .pending_approved_external_actions
+                .contains_key(&identity)
+                || self
+                    .agent
+                    .claimed_approved_external_actions
+                    .contains_key(&identity)
             {
                 continue;
             }
@@ -245,12 +265,13 @@ impl RuntimeSessionService {
                 );
                 continue;
             }
-            self.agent.pending_approved_external_actions.insert(
-                (turn.turn_id.clone(), action.id.clone()),
-                crate::runtime::agent_state::RuntimeApprovedExternalOffer::new(Some(
-                    plan.schema_generation.clone(),
-                )),
-            );
+            let mut offer = crate::runtime::agent_state::RuntimeApprovedExternalOffer::new(Some(
+                plan.schema_generation,
+            ));
+            offer.original_search_mcp_sibling = Self::network_batch_has_search(execution);
+            self.agent
+                .pending_approved_external_actions
+                .insert(identity, offer);
             queued = queued.saturating_add(1);
         }
         execution.terminal_state = runtime_agent_turn_state_from_action_results(
@@ -290,10 +311,13 @@ impl RuntimeSessionService {
                 })?;
             match result.status {
                 ActionStatus::Running if can_queue_running_actions => {
-                    self.agent.pending_approved_external_actions.insert(
-                        (turn.turn_id.clone(), action.id.clone()),
-                        crate::runtime::agent_state::RuntimeApprovedExternalOffer::new(None),
-                    );
+                    let mut offer =
+                        crate::runtime::agent_state::RuntimeApprovedExternalOffer::new(None);
+                    offer.search_authorization = Self::retained_search_plan(Some(result))
+                        .map(|plan| (Box::new(plan.clone()), false));
+                    self.agent
+                        .pending_approved_external_actions
+                        .insert((turn.turn_id.clone(), action.id.clone()), offer);
                     queued = queued.saturating_add(1);
                 }
                 ActionStatus::Succeeded | ActionStatus::Failed => {
@@ -309,6 +333,167 @@ impl RuntimeSessionService {
         Ok(queued.saturating_add(preexecuted))
     }
 
+    pub(super) fn network_batch_has_search(execution: &AgentTurnExecution) -> bool {
+        execution
+            .response
+            .action_batch
+            .as_ref()
+            .is_some_and(|batch| {
+                batch
+                    .actions
+                    .iter()
+                    .any(|action| matches!(&action.payload, AgentActionPayload::WebSearch { .. }))
+            })
+    }
+
+    /// Releases originally runnable network siblings in a search batch after approval. Existing
+    /// offers retain their occurrence and exact manual authorization, if any.
+    pub(super) fn offer_unissued_network_siblings(
+        &mut self,
+        turn: &AgentTurnRecord,
+        execution: &AgentTurnExecution,
+    ) {
+        if !Self::network_batch_has_search(execution)
+            || !matches!(
+                execution.terminal_state,
+                AgentTurnState::Running | AgentTurnState::Blocked | AgentTurnState::Failed
+            )
+            || self.search_batch_has_independent_prompt(&turn.turn_id, execution)
+        {
+            return;
+        }
+        for result in execution.action_results.iter().filter(|result| {
+            result.status == ActionStatus::Running
+                && matches!(result.action_type, "web_search" | "fetch_url")
+        }) {
+            let identity = (turn.turn_id.clone(), result.action_id.clone());
+            if self
+                .agent
+                .claimed_approved_external_actions
+                .contains_key(&identity)
+            {
+                continue;
+            }
+            self.agent
+                .pending_approved_external_actions
+                .entry(identity)
+                .or_insert_with(|| {
+                    let mut offer =
+                        crate::runtime::agent_state::RuntimeApprovedExternalOffer::new(None);
+                    offer.search_authorization = Self::retained_search_plan(Some(result))
+                        .map(|plan| (Box::new(plan.clone()), false));
+                    offer
+                });
+        }
+    }
+
+    /// These pane approvals require their siblings to settle first. They are
+    /// not independent prompts that can precede the network prerequisite.
+    pub(super) fn search_batch_has_independent_prompt(
+        &self,
+        turn_id: &str,
+        execution: &AgentTurnExecution,
+    ) -> bool {
+        execution.action_results.iter().any(|result| {
+            result.status == ActionStatus::Blocked
+                && !self
+                    .agent
+                    .blocked_agent_approval_refs
+                    .values()
+                    .any(|reference| {
+                        reference.turn_id == turn_id
+                            && reference.action_id == result.action_id
+                            && reference.budget_pane_context.is_some()
+                    })
+        })
+    }
+
+    /// An unresolved independent prompt delays new claims, not custody or settlement.
+    fn search_batch_claim_waits_for_approval(&self, turn_id: &str) -> bool {
+        self.agent_turn_executions()
+            .get(turn_id)
+            .is_some_and(|execution| {
+                Self::network_batch_has_search(execution)
+                    && self.search_batch_has_independent_prompt(turn_id, execution)
+            })
+    }
+
+    /// Qualifies only the original network slot while an exact dependent pane
+    /// prompt owns the blocked turn. No pane work or inference is admitted here.
+    pub(super) fn search_network_prerequisite_on_blocked_turn(
+        &self,
+        turn_id: &str,
+        action_id: &str,
+    ) -> bool {
+        self.search_network_slot_on_blocked_turn(turn_id, action_id, false)
+    }
+
+    /// Used only to revalidate paint for an exact retained completion receipt.
+    pub(super) fn search_network_publication_on_blocked_turn(
+        &self,
+        turn_id: &str,
+        action_id: &str,
+    ) -> bool {
+        self.search_network_slot_on_blocked_turn(turn_id, action_id, true)
+    }
+
+    /// A blocked search batch may retain its original automatic MCP sibling
+    /// while a dependent pane prompt is pending. This is not a writer grant.
+    pub(super) fn search_mcp_slot_on_blocked_turn(
+        &self,
+        turn_id: &str,
+        action_id: &str,
+        terminal: bool,
+    ) -> bool {
+        self.search_prerequisite_slot_on_blocked_turn(turn_id, action_id, terminal, |kind| {
+            kind == "mcp_call"
+        })
+    }
+
+    fn search_network_slot_on_blocked_turn(
+        &self,
+        turn_id: &str,
+        action_id: &str,
+        terminal: bool,
+    ) -> bool {
+        self.search_prerequisite_slot_on_blocked_turn(turn_id, action_id, terminal, |kind| {
+            matches!(kind, "web_search" | "fetch_url")
+        })
+    }
+
+    fn search_prerequisite_slot_on_blocked_turn(
+        &self,
+        turn_id: &str,
+        action_id: &str,
+        terminal: bool,
+        accepts_kind: impl Fn(&str) -> bool,
+    ) -> bool {
+        self.agent
+            .agent_scheduler
+            .blocked_turns()
+            .any(|work| work.turn_id == turn_id)
+            && self
+                .agent_turn_executions()
+                .get(turn_id)
+                .is_some_and(|execution| {
+                    Self::network_batch_has_search(execution)
+                        && execution
+                            .action_results
+                            .iter()
+                            .any(|slot| slot.status == ActionStatus::Blocked)
+                        && !self.search_batch_has_independent_prompt(turn_id, execution)
+                        && execution.action_results.iter().any(|slot| {
+                            slot.action_id == action_id
+                                && accepts_kind(slot.action_type)
+                                && if terminal {
+                                    slot.is_terminal()
+                                } else {
+                                    slot.status == ActionStatus::Running
+                                }
+                        })
+                })
+    }
+
     /// Returns approved external actions that are ready for worker dispatch.
     pub(crate) fn pending_approved_external_actions(&self) -> Vec<(String, String)> {
         self.agent
@@ -317,6 +502,7 @@ impl RuntimeSessionService {
             .filter(|identity| {
                 self.ensure_completion_required_gates_ready(&identity.0)
                     .is_ok()
+                    && !self.search_batch_claim_waits_for_approval(&identity.0)
                     && !self
                         .agent
                         .pending_agent_provider_persistence
@@ -399,6 +585,23 @@ impl RuntimeSessionService {
                         result.action_id == action_id && result.status == ActionStatus::Running
                     })
                 })
+    }
+
+    /// Applies a safe provisional projection from a currently claimed network attempt.
+    #[cfg(test)]
+    pub(crate) fn queued_mcp_offer_witness_for_tests(
+        &self,
+        turn_id: &str,
+        action_id: &str,
+    ) -> Option<(String, std::sync::Weak<()>)> {
+        let offer = self
+            .agent
+            .pending_approved_external_actions
+            .get(&(turn_id.to_string(), action_id.to_string()))?;
+        Some((
+            offer.schema_generation.clone()?,
+            std::sync::Arc::downgrade(&offer.identity),
+        ))
     }
 
     /// Applies a safe provisional projection from a currently claimed network attempt.
@@ -495,11 +698,22 @@ impl RuntimeSessionService {
             turn.turn_id == turn_id
                 && (turn.state == AgentTurnState::Running
                     || (turn.state == AgentTurnState::Blocked
-                        && self
+                        && (self
                             .agent
                             .agent_scheduler
                             .waiting_turns()
-                            .any(|work| work.turn_id == turn_id)))
+                            .any(|work| work.turn_id == turn_id)
+                            || self
+                                .search_network_prerequisite_on_blocked_turn(turn_id, action_id)
+                            || (self.search_mcp_slot_on_blocked_turn(turn_id, action_id, false)
+                                && self
+                                    .agent
+                                    .pending_approved_external_actions
+                                    .get(&(turn_id.into(), action_id.into()))
+                                    .is_some_and(|offer| {
+                                        offer.original_search_mcp_sibling
+                                            && offer.schema_generation.is_some()
+                                    })))))
         });
         turn_is_live
             && self
@@ -545,6 +759,7 @@ impl RuntimeSessionService {
         action: &str,
     ) -> Result<bool> {
         Ok(self.external_claim_admission_open(turn)?
+            && !self.search_batch_claim_waits_for_approval(turn)
             && !self.agent_turn_is_human_paused(turn)
             && !self.agent.pending_agent_provider_persistence.contains(turn)
             && !self
@@ -600,7 +815,8 @@ impl RuntimeSessionService {
         if !self.external_claim_admission_open(turn_id)? {
             return Ok(None);
         }
-        if self.agent_turn_is_human_paused(turn_id)
+        if self.search_batch_claim_waits_for_approval(turn_id)
+            || self.agent_turn_is_human_paused(turn_id)
             || (!budget_claimed && self.budget_activity_inhibits_turn(turn_id))
             || budget_root
                 .as_ref()
@@ -628,6 +844,15 @@ impl RuntimeSessionService {
             .agent
             .pending_approved_external_actions
             .contains_key(&identity)
+        {
+            return Ok(None);
+        }
+        if self.search_mcp_slot_on_blocked_turn(turn_id, action_id, false)
+            && (!budget_claimed
+                || !self.agent.pending_approved_external_actions[&identity]
+                    .budget_claim
+                    .as_ref()
+                    .is_some_and(|claim| claim.transferred()))
         {
             return Ok(None);
         }
@@ -759,28 +984,26 @@ impl RuntimeSessionService {
                 ),
             )?;
         }
-        self.append_agent_trace_turn_event(
-            &turn.pane_id,
-            &turn.turn_id,
-            &format!(
-                "action {} type={} external_worker=started",
-                action.id,
-                action.action_type()
-            ),
-        )?;
-
+        let mut search_plan = None;
         let mcp = match &action.payload {
             AgentActionPayload::McpCall {
                 server,
                 tool,
                 arguments_json,
             } => {
+                let policy = self.permission_policy_for_turn(&turn);
+                let manual = self
+                    .agent
+                    .pending_approved_external_actions
+                    .get(&(turn_id.to_string(), action_id.to_string()))
+                    .is_some_and(|offer| offer.manual_mcp_approval);
                 let request = McpToolCallRequest {
                     server_id: server.clone(),
                     tool_name: tool.clone(),
                     arguments_json: arguments_json.clone(),
                     timeout_ms: None,
-                    approval_bypass: true,
+                    // A manual decision resolves a prompt, not a live denial.
+                    approval_bypass: policy.approval_bypass(),
                 };
                 let plan = match self.mcp_registry_mut().plan_tool_call(&request) {
                     Ok(plan) => plan,
@@ -793,6 +1016,11 @@ impl RuntimeSessionService {
                             runtime_mcp_error_code(&error),
                             error.message().to_string(),
                         )?;
+                        self.mark_external_local_mcp_refusal(&(
+                            turn_id.into(),
+                            action_id.into(),
+                            attempt.into(),
+                        ))?;
                         self.complete_approved_external_action(
                             RuntimeApprovedExternalActionOutcome {
                                 turn_id: turn_id.to_string(),
@@ -823,6 +1051,42 @@ impl RuntimeSessionService {
                         error_code,
                         message,
                     )?;
+                    self.mark_external_local_mcp_refusal(&(
+                        turn_id.into(),
+                        action_id.into(),
+                        attempt.into(),
+                    ))?;
+                    self.complete_approved_external_action(RuntimeApprovedExternalActionOutcome {
+                        turn_id: turn_id.to_string(),
+                        action_id: action_id.to_string(),
+                        attempt: attempt.to_string(),
+                        result: Ok(result),
+                        mcp_transport: None,
+                    })?;
+                    return Ok(None);
+                }
+                let auto_allowed = policy.approval_policy == mez_agent::ApprovalPolicy::AutoAllow
+                    && mez_agent::action_supports_auto_allow(
+                        &action,
+                        mez_agent::ActionPlanningInput::default(),
+                    );
+                if plan.approval_required
+                    && !manual
+                    && !auto_allowed
+                    && !policy.approval_policy.bypasses_prompts()
+                {
+                    let result = ActionResult::failed(
+                        &turn,
+                        &action,
+                        ActionStatus::Denied,
+                        "mcp_approval_required",
+                        "current MCP policy requires approval for this action",
+                    )?;
+                    self.mark_external_local_mcp_refusal(&(
+                        turn_id.into(),
+                        action_id.into(),
+                        attempt.into(),
+                    ))?;
                     self.complete_approved_external_action(RuntimeApprovedExternalActionOutcome {
                         turn_id: turn_id.to_string(),
                         action_id: action_id.to_string(),
@@ -873,8 +1137,36 @@ impl RuntimeSessionService {
                     auth_store,
                 })
             }
-            _ if network_action_plan(&action).is_some() => {
-                if let Some(result) = self.unavailable_search_profile(&turn, &action)? {
+            AgentActionPayload::WebSearch { .. } | AgentActionPayload::FetchUrl { .. } => {
+                let slot = execution
+                    .action_results
+                    .iter()
+                    .find(|result| result.action_id == action_id);
+                let offer = self
+                    .agent
+                    .pending_approved_external_actions
+                    .get(&(turn_id.to_string(), action_id.to_string()));
+                let search_authorization =
+                    offer.and_then(|offer| offer.search_authorization.as_ref());
+                let retained = search_authorization.map(|(plan, _)| plan.as_ref());
+                let retained =
+                    retained.filter(|plan| Some(*plan) == Self::retained_search_plan(slot));
+                search_plan = retained.cloned();
+                let manual = search_authorization.is_some_and(|(_, manual)| *manual);
+                let refusal = if matches!(&action.payload, AgentActionPayload::FetchUrl { .. }) {
+                    if Self::network_batch_has_search(&execution) {
+                        self.fetch_claim_policy_refusal(
+                            &turn,
+                            &action,
+                            offer.is_some_and(|offer| offer.manual_fetch_approval),
+                        )?
+                    } else {
+                        None
+                    }
+                } else {
+                    self.search_dispatch_refusal(&turn, &action, retained, manual)?
+                };
+                if let Some(result) = refusal {
                     // The actor settles this local result before dispatch or
                     // budget custody is transferred, so no worker join is due.
                     self.complete_approved_external_action(RuntimeApprovedExternalActionOutcome {
@@ -886,11 +1178,12 @@ impl RuntimeSessionService {
                     })?;
                     return Ok(None);
                 }
-                let plan = network_action_plan(&action).ok_or_else(|| {
-                    MezError::invalid_state("approved network action has no network plan")
-                })?;
+                let request_key =
+                    Self::network_request_key(&action, retained)?.ok_or_else(|| {
+                        MezError::invalid_state("approved network action has no network plan")
+                    })?;
                 if let Some(result) =
-                    self.network_action_loop_guard_failure(&turn, &action, &plan.policy_command)?
+                    self.network_action_loop_guard_failure(&turn, &action, &request_key)?
                 {
                     self.complete_approved_external_action(RuntimeApprovedExternalActionOutcome {
                         turn_id: turn_id.to_string(),
@@ -901,7 +1194,7 @@ impl RuntimeSessionService {
                     })?;
                     return Ok(None);
                 }
-                self.record_network_action_history(&turn.turn_id, &action, &plan.policy_command);
+                self.record_network_action_history(&turn.turn_id, &action, &request_key);
                 None
             }
             _ => {
@@ -910,6 +1203,16 @@ impl RuntimeSessionService {
                 ));
             }
         };
+        let trace = self.append_agent_trace_turn_event(
+            &turn.pane_id,
+            &turn.turn_id,
+            &format!(
+                "action {} type={} external_worker=prepared",
+                action.id,
+                action.action_type()
+            ),
+        );
+        self.note_completion_optional_error(&turn.turn_id, trace);
         let cancellation =
             crate::runtime::processes::native_cancellation::NativeActionCancellation::new();
         self.agent.approved_external_cancellations.insert(
@@ -929,11 +1232,19 @@ impl RuntimeSessionService {
                 .insert((turn_id.to_string(), action_id.to_string()), configured);
         }
         Ok(Some(RuntimeApprovedExternalActionDispatch {
+            search_exchange: self
+                .external_search_exchange(&(
+                    turn_id.to_string(),
+                    action_id.to_string(),
+                    attempt.to_string(),
+                ))
+                .cloned(),
             turn,
             action,
             attempt: attempt.to_string(),
             cancellation,
             mcp,
+            search_plan,
             budget_custody: None,
             unenrolled_http: None,
             #[cfg(test)]
@@ -1122,6 +1433,12 @@ impl RuntimeSessionService {
                 "retained completion lost its result slot",
             ));
         };
+        let admitted_search_plan =
+            Self::retained_search_plan(Some(&execution.action_results[result_index])).cloned();
+        let search_exchange = self
+            .external_search_exchange(key)
+            .and_then(|metrics| metrics.get())
+            .copied();
         let mut result = match self.retained_external_result(key)? {
             Ok(result) => result.clone(),
             Err(error) => {
@@ -1174,6 +1491,13 @@ impl RuntimeSessionService {
         self.external_completion_phase(key, ExternalCompletionPhase::CanonicalRetained)?;
         self.external_completion_phase(key, ExternalCompletionPhase::ContextEntered)?;
         self.append_settled_external_action_context(&turn.turn_id, &result)?;
+        if !self
+            .settle_failed_search_skipped_slots(&turn, &mut execution)?
+            .is_empty()
+        {
+            self.agent_turn_executions_mut()
+                .insert(turn.turn_id.clone(), execution.clone());
+        }
         self.external_completion_phase(key, ExternalCompletionPhase::ContextCommitted)?;
         // Both completion audit paths use the current writer in this actor
         // transition. A failure after entering either append is not this refusal.
@@ -1198,7 +1522,9 @@ impl RuntimeSessionService {
             )?;
             self.external_completion_phase(key, ExternalCompletionPhase::AuditAccepted)?;
             let hook_payload = runtime_post_mcp_hook_payload(&turn, &action, &result);
-            if self.external_completion_has_staged_budget_claim(key)? {
+            if self.external_completion_is_local_mcp_refusal(key) {
+                // No tool ran; keep canonical result and audit without post-hook effects.
+            } else if self.external_completion_has_staged_budget_claim(key)? {
                 // An issued transport can settle, but its admission cannot
                 // authorize an independent executable post-hook.
                 let diagnostic = self.diagnose_unclaimed_staged_completed_hooks(
@@ -1220,6 +1546,8 @@ impl RuntimeSessionService {
                 } else {
                     "succeeded"
                 },
+                admitted_search_plan.as_ref(),
+                search_exchange,
             )?;
             self.external_completion_phase(key, ExternalCompletionPhase::AuditAccepted)?;
         }
@@ -1260,6 +1588,15 @@ impl RuntimeSessionService {
             .ok_or_else(|| {
                 MezError::invalid_state("external continuation result is unavailable")
             })?;
+        if self.search_pane_denial_pending(&turn.turn_id) {
+            if let Some(error) = self.external_group_required_failure(key) {
+                return Err(error);
+            }
+            // Publication has accepted the original result. Release just
+            // this receipt; the denial owns terminalization, not correction.
+            self.transfer_external_completion(key)?;
+            return Ok(true);
+        }
         if self.agent_turn_is_human_paused(&turn.turn_id) {
             let observed_result = execution.action_results[result_index].clone();
             self.retain_human_paused_execution(&turn, execution, &[observed_result])?;
@@ -1268,6 +1605,12 @@ impl RuntimeSessionService {
         }
         if let Some(error) = self.external_group_required_failure(key) {
             return Err(error);
+        }
+        if Self::network_batch_has_search(&execution)
+            && self.settle_unstarted_discovery_siblings(&turn, &mut execution)? > 0
+        {
+            self.agent_turn_executions_mut()
+                .insert(turn.turn_id.clone(), execution.clone());
         }
         let siblings_pending = execution.action_results.iter().any(|result| {
             matches!(result.status, ActionStatus::Running | ActionStatus::Blocked)
@@ -1631,16 +1974,20 @@ impl RuntimeSessionService {
                 .ok_or_else(|| {
                     MezError::invalid_state("running network result does not match an action")
                 })?;
-            if let Some(result) = self.unavailable_search_profile(turn, &action)? {
+            let search_plan =
+                Self::retained_search_plan(Some(&execution.action_results[index])).cloned();
+            if let Some(result) =
+                self.search_dispatch_refusal(turn, &action, search_plan.as_ref(), false)?
+            {
                 execution.action_results[index] = result;
                 self.flush_ordered_provider_headers(&turn.pane_id, execution)?;
                 executed = executed.saturating_add(1);
                 continue;
             }
-            let Some(plan) = network_action_plan(&action) else {
+            let Some(request_key) = Self::network_request_key(&action, search_plan.as_ref())?
+            else {
                 continue;
             };
-            let request_key = plan.policy_command.clone();
             if let Some(result) =
                 self.network_action_loop_guard_failure(turn, &action, &request_key)?
             {
@@ -1678,8 +2025,16 @@ impl RuntimeSessionService {
             )?;
             let transport = ReqwestProviderHttpTransport;
             self.record_network_action_history(&turn.turn_id, &action, &request_key);
-            let mut result =
-                execute_network_action_with_transport_async(turn, &action, &transport).await?;
+            let search_exchange = std::sync::OnceLock::new();
+            let mut result = crate::integrations::agent::network::execute_planned_network_action(
+                turn,
+                &action,
+                search_plan.as_ref(),
+                &transport,
+                &mut |_| {},
+                Some(&search_exchange),
+            )
+            .await?;
             self.append_network_action_progress_guidance(&turn.turn_id, &action, &mut result);
             if !result.is_error && self.agent_verbose_enabled(&turn.pane_id) {
                 self.queue_ordered_provider_result(&turn.pane_id, execution, &action, &result)?;
@@ -1689,7 +2044,13 @@ impl RuntimeSessionService {
             } else {
                 "succeeded"
             };
-            self.append_agent_network_action_audit(turn, &action, outcome)?;
+            self.append_agent_network_action_audit(
+                turn,
+                &action,
+                outcome,
+                search_plan.as_ref(),
+                search_exchange.get().copied(),
+            )?;
             self.append_agent_trace_turn_event(
                 &turn.pane_id,
                 &turn.turn_id,
@@ -1741,23 +2102,286 @@ impl RuntimeSessionService {
         self.append_action_result_context_if_absent(turn_id, result)
     }
 
-    /// Settles a selected profile without a binding locally, before any HTTP.
-    fn unavailable_search_profile(
+    fn retained_search_plan(
+        slot: Option<&ActionResult>,
+    ) -> Option<&mez_agent::search::SearchExecutionPlan> {
+        slot?
+            .permission_evaluation
+            .as_deref()?
+            .search_plan
+            .as_deref()
+    }
+
+    /// Search history is keyed by the admitted effect, never the wire query.
+    /// Legacy preexecuted results without an admitted search plan cannot
+    /// establish request history. Fetch keeps its existing URL identity.
+    fn network_request_key(
+        action: &AgentAction,
+        plan: Option<&mez_agent::search::SearchExecutionPlan>,
+    ) -> Result<Option<String>> {
+        if matches!(action.payload, AgentActionPayload::WebSearch { .. }) {
+            return plan
+                .map(|plan| {
+                    plan.digest()
+                        .map(|digest| digest.as_str().to_string())
+                        .map_err(|error| MezError::invalid_state(error.to_string()))
+                })
+                .transpose();
+        }
+        Ok(network_action_plan(action).map(|plan| plan.policy_command))
+    }
+
+    /// A fetch queued alongside search must satisfy live scoped policy. Only
+    /// its own grant can waive a prompt, not a sibling grant or an old allow.
+    pub(super) fn fetch_claim_policy_refusal(
         &self,
         turn: &AgentTurnRecord,
         action: &AgentAction,
+        manual: bool,
     ) -> Result<Option<ActionResult>> {
-        if !matches!(action.payload, AgentActionPayload::WebSearch { .. })
-            || self.integration.legacy_search_available()
+        use mez_agent::{ActionPlanningInput, ApprovalPolicy, PermissionPlanning, RuleDecision};
+        let plan = network_action_plan(action)
+            .ok_or_else(|| MezError::invalid_state("queued fetch has no network plan"))?;
+        let policy = self.permission_policy_for_turn(turn);
+        let scopes = if self.subagent_scope_declaration_for_turn(turn).is_some() {
+            None
+        } else {
+            self.path_scopes_for_pane(&turn.pane_id)
+        };
+        let classification = self.shell_classification_for_pane(&turn.pane_id);
+        let planning = crate::security::permissions::ProductPermissionPlanning::new(
+            &policy,
+            self.session_approvals(),
+            scopes.as_ref(),
+        )
+        .with_shell_classification(classification.as_str());
+        let (status, code, message) = match planning
+            .evaluate_search_command(&plan.policy_command)
+            .decision
         {
+            RuleDecision::Allow => return Ok(None),
+            RuleDecision::Prompt
+                if manual
+                    || (policy.approval_policy == ApprovalPolicy::AutoAllow
+                        && mez_agent::action_supports_auto_allow(
+                            action,
+                            ActionPlanningInput {
+                                network_plan: Some(&plan),
+                                ..Default::default()
+                            },
+                        )) =>
+            {
+                return Ok(None);
+            }
+            RuleDecision::Prompt => (
+                ActionStatus::Failed,
+                "fetch_approval_required",
+                "Fetch now requires independent approval. No request was sent.",
+            ),
+            RuleDecision::Forbid => (
+                ActionStatus::Denied,
+                "policy_forbidden",
+                "Fetch is forbidden by current permission policy. No request was sent.",
+            ),
+        };
+        Ok(Some(ActionResult::failed(
+            turn, action, status, code, message,
+        )?))
+    }
+
+    /// Checks current scoped policy against the classifier representation of the
+    /// same effect the transport would execute. A manual grant waives only Prompt.
+    pub(super) fn search_dispatch_refusal(
+        &self,
+        turn: &AgentTurnRecord,
+        action: &AgentAction,
+        plan: Option<&mez_agent::search::SearchExecutionPlan>,
+        manual: bool,
+    ) -> Result<Option<ActionResult>> {
+        use mez_agent::{ApprovalPolicy, PermissionPlanning, RuleDecision};
+        let Some(request) = mez_agent::search::SearchRequest::from_action(action) else {
             return Ok(None);
+        };
+        if let Some(refusal) = self.search_plan_refusal(turn, action, plan)? {
+            return Ok(Some(refusal));
         }
+        let url = plan
+            .and_then(|plan| plan.ddg_url(&request).ok())
+            .ok_or_else(|| MezError::conflict("search request differs from the retained plan"))?;
+        let policy = self.permission_policy_for_turn(turn);
+        let scopes = if self.subagent_scope_declaration_for_turn(turn).is_some() {
+            None
+        } else {
+            self.path_scopes_for_pane(&turn.pane_id)
+        };
+        let classification = self.shell_classification_for_pane(&turn.pane_id);
+        let planning = crate::security::permissions::ProductPermissionPlanning::new(
+            &policy,
+            self.session_approvals(),
+            scopes.as_ref(),
+        )
+        .with_shell_classification(classification.as_str());
+        let decision = planning
+            .evaluate_search_command(&format!("curl {}", mez_agent::shell_quote(&url)))
+            .decision;
+        let (status, code, message) = match decision {
+            RuleDecision::Allow => return Ok(None),
+            RuleDecision::Prompt
+                if manual || policy.approval_policy == ApprovalPolicy::AutoAllow =>
+            {
+                return Ok(None);
+            }
+            RuleDecision::Prompt => (
+                ActionStatus::Failed,
+                "search_approval_required",
+                "Search now requires approval. No request was sent.",
+            ),
+            RuleDecision::Forbid => (
+                ActionStatus::Denied,
+                "policy_forbidden",
+                "Search is forbidden by current permission policy. No request was sent.",
+            ),
+        };
+        Ok(Some(ActionResult::failed(
+            turn, action, status, code, message,
+        )?))
+    }
+
+    /// Checks an original network prompt in a search batch before consumption.
+    pub(crate) fn check_search_approval_context(&self, approval_id: &str) -> Result<()> {
+        let Some(approval) = self.blocked_approvals().get(approval_id) else {
+            return Ok(());
+        };
+        let fetch = approval.action_kind == "fetch_url";
+        if fetch {
+            let mixed = self
+                .agent
+                .blocked_agent_approval_refs
+                .get(approval_id)
+                .and_then(|reference| self.agent_turn_executions().get(&reference.turn_id))
+                .is_some_and(Self::network_batch_has_search);
+            if !mixed {
+                return Ok(());
+            }
+        } else if approval.action_kind != "web_search" {
+            return Ok(());
+        }
+        let stale = || {
+            MezError::conflict(if fetch {
+                "fetch approval no longer matches its original action"
+            } else {
+                "search approval no longer matches its original provider plan; submit a new search"
+            })
+        };
+        let reference = self
+            .agent
+            .blocked_agent_approval_refs
+            .get(approval_id)
+            .ok_or_else(stale)?;
+        let turn = self
+            .agent_turn_ledger()
+            .turn(&reference.turn_id)
+            .ok_or_else(stale)?;
+        let execution = self
+            .agent_turn_executions()
+            .get(&reference.turn_id)
+            .ok_or_else(stale)?;
+        let batch = execution.response.action_batch.as_ref().ok_or_else(stale)?;
+        let mut actions = batch
+            .actions
+            .iter()
+            .filter(|action| action.id == reference.action_id);
+        let action = actions.next().ok_or_else(stale)?;
+        let mut slots = execution
+            .action_results
+            .iter()
+            .filter(|result| result.action_id == reference.action_id);
+        let slot = slots.next().ok_or_else(stale)?;
+        if actions.next().is_some()
+            || slots.next().is_some()
+            || action.action_type() != approval.action_kind
+            || slot.action_type != approval.action_kind
+            || slot.status != ActionStatus::Blocked
+            || slot.turn_id != turn.turn_id
+            || slot.agent_id != turn.agent_id
+            || approval.requesting_agent_id != turn.agent_id
+            || approval.pane_id != turn.pane_id
+            || (!fetch
+                && reference.search_plan.as_deref() != Self::retained_search_plan(Some(slot)))
+        {
+            return Err(stale());
+        }
+        if fetch {
+            if self
+                .fetch_claim_policy_refusal(turn, action, true)?
+                .is_some()
+            {
+                return Err(MezError::forbidden(
+                    "fetch is forbidden by current permission policy",
+                ));
+            }
+            return Ok(());
+        }
+        if let Some(refusal) =
+            self.search_dispatch_refusal(turn, action, reference.search_plan.as_deref(), true)?
+        {
+            if refusal.status == ActionStatus::Denied {
+                return Err(MezError::forbidden(
+                    "search is forbidden by current permission policy",
+                ));
+            }
+            return Err(stale());
+        }
+        Ok(())
+    }
+
+    /// Marks only this retained approval occurrence as manually authorized.
+    pub(crate) fn capture_manual_network_approval(&mut self, approval_id: &str) {
+        if let Some(reference) = self.agent.blocked_agent_approval_refs.get_mut(approval_id) {
+            reference.manual_network_approval = true;
+        }
+    }
+
+    /// Records a human MCP decision on the retained approval occurrence.
+    pub(crate) fn capture_manual_mcp_approval(&mut self, approval_id: &str) {
+        if let Some(reference) = self.agent.blocked_agent_approval_refs.get_mut(approval_id) {
+            reference.manual_mcp_approval = true;
+        }
+    }
+
+    /// Compares actor-owned evaluation evidence with the current selection.
+    /// An equal current plan validates the original; it never replaces it.
+    fn search_plan_refusal(
+        &self,
+        turn: &AgentTurnRecord,
+        action: &AgentAction,
+        retained: Option<&mez_agent::search::SearchExecutionPlan>,
+    ) -> Result<Option<ActionResult>> {
+        let Some(request) = mez_agent::search::SearchRequest::from_action(action) else {
+            return Ok(None);
+        };
+        let (code, message) = if let Some(revision) = self.integration.builtin_search_revision() {
+            let current = mez_agent::search::SearchExecutionPlan::installed_ddg(&request, revision)
+                .map_err(|error| MezError::invalid_args(error.to_string()))?;
+            if retained == Some(&current) {
+                return Ok(None);
+            }
+            (
+                "search_plan_stale",
+                "The search has no matching current provider plan. Submit a new search for approval; no request was sent.",
+            )
+        } else {
+            (
+                "search_profile_unavailable",
+                "The selected search profile is not executable in this build. No search was sent and no fallback was attempted.",
+            )
+        };
         Ok(Some(ActionResult::failed(
             turn,
             action,
             ActionStatus::Failed,
-            "search_profile_unavailable",
-            "The selected search profile is not executable in this build. No search was sent and no fallback was attempted.",
+            code,
+            message,
         )?))
     }
 
@@ -1770,9 +2394,13 @@ impl RuntimeSessionService {
         action: &AgentAction,
         result: &ActionResult,
     ) -> Result<()> {
-        let Some(plan) = network_action_plan(action) else {
+        let search_plan = Self::retained_search_plan(Some(result));
+        if !matches!(
+            action.payload,
+            AgentActionPayload::WebSearch { .. } | AgentActionPayload::FetchUrl { .. }
+        ) {
             return Ok(());
-        };
+        }
         if !self.queue_ordered_provider_header(&turn.pane_id, execution, action)? {
             self.append_agent_status_text_to_terminal_buffer(
                 &turn.pane_id,
@@ -1783,7 +2411,9 @@ impl RuntimeSessionService {
                 ),
             )?;
         }
-        self.record_network_action_history(&turn.turn_id, action, &plan.policy_command);
+        if let Some(request_key) = Self::network_request_key(action, search_plan)? {
+            self.record_network_action_history(&turn.turn_id, action, &request_key);
+        }
         if !result.is_error && self.agent_verbose_enabled(&turn.pane_id) {
             self.queue_ordered_provider_result(&turn.pane_id, execution, action, result)?;
         }
@@ -1792,7 +2422,7 @@ impl RuntimeSessionService {
         } else {
             "succeeded"
         };
-        self.append_agent_network_action_audit(turn, action, outcome)?;
+        self.append_agent_network_action_audit(turn, action, outcome, search_plan, None)?;
         self.append_agent_trace_turn_event(
             &turn.pane_id,
             &turn.turn_id,

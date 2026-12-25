@@ -75,12 +75,12 @@ async fn network_search_legacy_wire_and_count_characterization() {
         let structured: serde_json::Value =
             serde_json::from_str(result.structured_content_json.as_deref().unwrap()).unwrap();
         assert_eq!(structured["response"]["max_results"], count);
-        assert!(
-            structured["policy_command"]
-                .as_str()
-                .unwrap()
-                .contains(&requests[0].url)
+        assert_eq!(
+            structured["search_plan"]["endpoint"],
+            "https://duckduckgo.com/html/"
         );
+        assert_eq!(structured["search_plan"]["backend"], "duck_duck_go");
+        assert!(!structured.to_string().contains(&requests[0].url));
     }
 }
 

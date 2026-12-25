@@ -436,6 +436,7 @@ impl PermissionPolicy {
         matched_rule_ids.dedup();
         PermissionEvaluation {
             decision,
+            search_plan: None,
             candidates,
             matched_rule_ids,
             effects,
@@ -522,6 +523,28 @@ impl PermissionPolicy {
             .iter()
             .filter(|rule| rule.exact_sha256_matches(&digest_hex, shell_classification))
             .collect()
+    }
+
+    /// Finds explicit denials for a non-executed network policy command,
+    /// independently of the general shell evaluator's exact-allow precedence.
+    pub fn network_command_explicit_denials(
+        &self,
+        command: &str,
+        scopes: Option<&PathScopes>,
+        shell_classification: &str,
+    ) -> Option<Vec<String>> {
+        let dialect = CommandShellDialect::from_shell_classification(shell_classification);
+        let mut matched = Vec::new();
+        for candidate in analyze_shell_for_dialect(command, dialect).candidates {
+            matched.extend(self.matching_exact_sha256_rules(&candidate, shell_classification));
+            if let Some(tokens) = tokenize_shell_words(&candidate) {
+                matched.extend(self.matching_exact_token_rules(&tokens));
+                matched.extend(self.matching_token_rules(&tokens, scopes));
+            }
+        }
+        matched.retain(|rule| rule.decision == RuleDecision::Forbid);
+        // Live rules need not have a display ID. They still deny dispatch.
+        (!matched.is_empty()).then(|| stable_rule_ids(&matched))
     }
 
     fn matching_exact_token_rules(&self, tokens: &[String]) -> Vec<&CommandRule> {

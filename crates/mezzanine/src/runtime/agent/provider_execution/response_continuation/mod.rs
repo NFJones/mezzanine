@@ -39,18 +39,37 @@ pub(in crate::runtime::agent) struct ResponseContinuation {
     pub(super) execution: AgentTurnExecution,
     pub(super) observations: RuntimeTerminalActionObservations,
     pub(super) defer_external_actions: bool,
+    /// Original destination check carried through deeper asynchronous phases.
+    pub(super) search_workspace: Option<Box<SearchSuffixWorkspace>>,
 }
 
 /// Position after the early local/external families. A checked fork result is
 /// carried with its original read, never borrowed from mutable current history.
 /// Consuming this value cannot repeat skills, messages, discovery or network.
-pub(super) struct SpawnContinuation {
+#[derive(Debug)]
+pub(in crate::runtime::agent) struct SpawnContinuation {
     pub(super) response: ResponseContinuation,
     pub(super) actions_before_spawn: usize,
     pub(super) prepared_fork: Option<(
         crate::runtime::control::RuntimeSubagentForkReadWork,
         Result<crate::runtime::control::RuntimeSubagentForkSnapshot>,
     )>,
+}
+
+/// Workspace and store destinations at the point the original local phase parks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::runtime) struct SearchSuffixWorkspace {
+    pub(super) directory: Option<std::path::PathBuf>,
+    pub(super) config_root: Option<std::path::PathBuf>,
+    pub(super) issue_database: Option<crate::storage::issues::IssueDatabasePath>,
+    pub(super) issue_project: Option<String>,
+    pub(super) memory_scopes: Vec<mez_agent::memory::MemoryScope>,
+}
+
+#[derive(Debug)]
+pub(in crate::runtime::agent) struct RetainedSearchSuffix {
+    pub(super) source: SpawnContinuation,
+    pub(super) workspace: SearchSuffixWorkspace,
 }
 
 /// Exact remaining families after spawn/close. A detached primary may suspend

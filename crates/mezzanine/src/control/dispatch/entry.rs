@@ -685,7 +685,9 @@ pub fn dispatch_control_request_with_approvals_and_audit(
     primary_client_id: &ClientId,
     approval_queue: &mut BlockedApprovalQueue,
     audit_log: &mut AuditLog,
+    committed_audit_failure: &mut Option<MezError>,
 ) -> String {
+    *committed_audit_failure = None;
     let request = match parse_json_rpc_request(body) {
         Ok(request) => request,
         Err(error) => {
@@ -749,12 +751,17 @@ pub fn dispatch_control_request_with_approvals_and_audit(
                     Some(primary_client_id.to_string()),
                     control_current_unix_seconds(),
                 )?;
-                audit_log.append(approval_audit_record(
+                if let Err(error) = audit_log.append(approval_audit_record(
                     session,
                     primary_client_id,
                     approval,
                     "applied",
-                ))?;
+                )) {
+                    // The exactly matched decision has already advanced. A
+                    // caller must not infer a pending queue from the RPC error.
+                    *committed_audit_failure = Some(error.clone());
+                    return Err(error);
+                }
                 Ok(format!(r#"{{"approval":{}}}"#, approval_json(approval)))
             })
         }

@@ -260,4 +260,6 @@ pub struct AuditLog {
     /// The field is part of structured state exchanged across this module
     /// boundary and should remain aligned with the owning type invariant.
     pub(super) deferred_writes: Vec<AuditDeferredWrite>,
+    #[cfg(test)]
+    pub(super) reject_next_applied_disapproval_for_tests: bool,
 }

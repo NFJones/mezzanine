@@ -84,6 +84,7 @@ impl RuntimeSessionService {
                 execution: canonical,
                 observations,
                 defer_external_actions: true,
+                search_workspace: None,
             },
             actions_before_metadata: 0,
             family: RuntimeMetadataEffectFamily::InlineMessages,
@@ -200,6 +201,7 @@ impl RuntimeSessionService {
                 execution,
                 observations,
                 defer_external_actions: true,
+                search_workspace: None,
             },
             actions_before_metadata: 0,
             family: RuntimeMetadataEffectFamily::InlineMessages,
@@ -875,6 +877,7 @@ impl RuntimeSessionService {
             execution: source.response.execution.clone(),
             observations,
             defer_external_actions: source.response.defer_external_actions,
+            search_workspace: source.response.search_workspace.clone(),
         };
         let response = std::mem::replace(&mut source.response, snapshot);
         let count = source.actions_before_metadata;
@@ -971,6 +974,18 @@ impl RuntimeSessionService {
             &source.response.turn,
             &source.response.execution,
         )?;
+        if source
+            .response
+            .search_workspace
+            .as_deref()
+            .is_some_and(|original| {
+                original != &self.search_suffix_workspace(&source.response.turn)
+            })
+        {
+            return Err(MezError::conflict(
+                "retained search suffix workspace or store destination changed before metadata effect",
+            ));
+        }
         if let Some(judge) = &source.metadata.macro_judge {
             self.validate_retained_macro_judge(&source.response.turn, judge)?;
         }

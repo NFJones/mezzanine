@@ -118,6 +118,14 @@ impl RuntimeSessionService {
                 .cloned()
                 .ok_or_else(|| MezError::conflict("retained pause task unavailable"))?;
             self.ensure_completion_required_gates_ready(turn_id)?;
+            if self.search_pane_denial_pending(turn_id) {
+                // Release only the human gate. The accepted denial still owns
+                // the canonical execution and needs no provider capacity.
+                self.agent.agent_scheduler.set_human_paused(turn_id, false);
+                self.agent.human_pauses.remove(&target.pane_id);
+                self.recover_retained_completion_settlement(turn_id)?;
+                return Ok(true);
+            }
             let persistence_capacity_wait = self
                 .agent
                 .agent_provider_persistence_generations
@@ -230,6 +238,7 @@ impl RuntimeSessionService {
                 }
                 self.agent.retained_config_continuations.remove(turn_id);
                 self.agent.retained_metadata_continuations.remove(turn_id);
+                self.agent.retained_search_suffixes.remove(turn_id);
             }
             let pending = self
                 .agent

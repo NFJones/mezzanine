@@ -1472,6 +1472,7 @@ impl RuntimeSessionService {
             auto_sizing_provider,
             provider,
             permission_policy,
+            builtin_search_revision: self.integration.builtin_search_revision(),
             sandbox_first_local_prompts,
             shell_classification,
             session_approvals: self.session_approvals().clone(),

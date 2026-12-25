@@ -62,7 +62,6 @@ use crate::integrations::agent::actions::{
     execute_mcp_action_through_runtime_async, next_transcript_sequence,
 };
 use crate::integrations::agent::context::assemble_model_request;
-use crate::integrations::agent::network::execute_network_action_with_transport_async;
 use crate::integrations::agent::provider::{
     AsyncModelProvider, DeepSeekChatCompletionsProvider, OpenAiCompatibleChatCompletionsProvider,
     OpenAiResponsesProvider,

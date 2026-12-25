@@ -283,6 +283,9 @@ pub struct CandidateEvaluation {
 pub struct PermissionEvaluation {
     /// Effective command-wide authorization decision.
     pub decision: RuleDecision,
+    /// Runtime search effect evaluated by this policy command, when present.
+    /// The plan describes the effect; it does not by itself grant approval.
+    pub search_plan: Option<Box<crate::search::SearchExecutionPlan>>,
     /// Ordered shell candidates extracted from the original policy command.
     pub candidates: Vec<CandidateEvaluation>,
     /// Sorted, deduplicated stable rule identities across all candidates.

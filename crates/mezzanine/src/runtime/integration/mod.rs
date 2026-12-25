@@ -55,6 +55,7 @@ pub(crate) struct RuntimeIntegrationComponent {
     config_layers: Arc<Vec<ConfigLayer>>,
     config_root: Option<PathBuf>,
     search_registry: Option<mez_config::search::SearchRegistry>,
+    search_registry_revision: u64,
     remote_endpoint_identity: Option<RemoteEndpointIdentity>,
     remote_trust_store: Option<RemoteTrustStore>,
     remote_endpoint_addr: tokio::sync::watch::Sender<Option<iroh::EndpointAddr>>,
@@ -114,8 +115,26 @@ impl RuntimeIntegrationComponent {
         registry: mez_config::search::SearchRegistry,
     ) {
         if self.search_registry.as_ref() != Some(&registry) {
+            // Equality against the previous registry does not revive an
+            // approval after an intervening adoption.
+            self.search_registry_revision = self
+                .search_registry_revision
+                .checked_add(1)
+                .expect("search registry revision cannot exhaust within one runtime session");
             self.search_registry = Some(registry);
         }
+    }
+
+    /// Returns the installed search revision, not the general config generation.
+    #[cfg(test)]
+    pub(in crate::runtime) fn search_registry_revision(&self) -> u64 {
+        self.search_registry_revision
+    }
+
+    /// Snapshot of the only executable search backend and its installed revision.
+    pub(in crate::runtime) fn builtin_search_revision(&self) -> Option<u64> {
+        self.legacy_search_available()
+            .then_some(self.search_registry_revision)
     }
 
     /// Named profiles require the separate approved execution binding, even
@@ -136,6 +155,7 @@ impl RuntimeIntegrationComponent {
             config_layers: Arc::default(),
             config_root: None,
             search_registry: None,
+            search_registry_revision: 0,
             remote_endpoint_identity: None,
             remote_trust_store: None,
             remote_endpoint_addr,

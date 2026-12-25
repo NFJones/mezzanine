@@ -97,10 +97,13 @@ pub(crate) fn execute_agent_provider_persistence_work(
     // Only the successful single-use claimant reports executor exit, including
     // an error or unwind. Cloned or withdrawn deliveries cannot advance timing.
     let _return_observation = issuance.observe_worker_return();
-    if let Some(read) = fork_read {
+    if let Some(fork) = fork_read {
         #[cfg(test)]
-        read.signal_worker_started();
-        let snapshot = read.execute().map_err(|error| error.message().to_string());
+        fork.read.signal_worker_started();
+        let snapshot = fork
+            .read
+            .execute()
+            .map_err(|error| error.message().to_string());
         return Ok(RuntimeAgentProviderPersistenceOutcome {
             issuance,
             duplicate_delivery: false,
@@ -111,7 +114,7 @@ pub(crate) fn execute_agent_provider_persistence_work(
             model_profile,
             provider_id,
             execution,
-            fork_read: Some(read),
+            fork_read: Some(fork),
             fork_snapshot: Some(snapshot),
             context: None,
             bookkeeping_read: None,
@@ -272,7 +275,10 @@ pub(crate) fn execute_agent_provider_persistence_work(
             &execution.action_results,
             execution.final_turn,
         );
-        if issue_family_started || projected_state == AgentTurnState::Running {
+        if issue_family_started
+            || projected_state == AgentTurnState::Running
+            || crate::runtime::RuntimeSessionService::search_local_suffix_eligible(&execution)
+        {
             for (index, pending) in execution.action_results.iter().enumerate() {
                 if pending.status != ActionStatus::Running
                     || !matches!(
@@ -382,7 +388,11 @@ pub(super) fn persistence_action_pending(
     execution.action_results.iter().any(|result| {
         result.status == ActionStatus::Running
             && (matches!(result.action_type, "memory_search" | "memory_store")
-                || ((issue_family_started || execution.terminal_state == AgentTurnState::Running)
+                || ((issue_family_started
+                    || execution.terminal_state == AgentTurnState::Running
+                    || crate::runtime::RuntimeSessionService::search_local_suffix_eligible(
+                        execution,
+                    ))
                     && matches!(
                         result.action_type,
                         "issue_add" | "issue_update" | "issue_query" | "issue_delete"

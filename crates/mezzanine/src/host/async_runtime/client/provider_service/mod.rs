@@ -18,7 +18,7 @@ use super::{
     is_terminal_runtime_lifecycle_state, provider_error_retry_class,
     runtime_execute_auto_sizing_with_async_provider, sleep, watch,
 };
-use crate::integrations::agent::network::execute_network_action_with_transport_async_with_progress;
+use crate::integrations::agent::network::execute_planned_network_action;
 use crate::integrations::agent::provider::{
     ObservedAsyncModelProvider, PendingProviderWireObservations, ProviderRequestPurpose,
     ProviderWireRequestObservation, ProviderWireRequestObserver,
@@ -1734,6 +1734,8 @@ async fn produce_approved_external_outcome(
         action,
         attempt,
         mcp,
+        search_plan,
+        search_exchange,
         budget_custody,
         #[cfg(test)]
         http_transport_for_tests,
@@ -1782,11 +1784,13 @@ async fn produce_approved_external_outcome(
         let mut on_progress = move |source| {
             let _ = progress_sender.send(Some(source));
         };
-        let network_execution = execute_network_action_with_transport_async_with_progress(
+        let network_execution = execute_planned_network_action(
             &turn,
             &action,
+            search_plan.as_ref(),
             transport,
             &mut on_progress,
+            search_exchange.as_deref(),
         );
         // The concrete branch owns/pins transport work exactly once. The
         // scheduler borrows it; both retire at branch exit before completion.
@@ -2796,6 +2800,7 @@ async fn execute_runtime_agent_provider_dispatch_with_waiter(
         auto_sizing_provider,
         provider,
         permission_policy,
+        builtin_search_revision,
         sandbox_first_local_prompts,
         shell_classification,
         session_approvals,
@@ -2922,6 +2927,7 @@ async fn execute_runtime_agent_provider_dispatch_with_waiter(
     )
     .with_shell_classification(&shell_classification)
     .with_sandbox_first_local_prompts(sandbox_first_local_prompts)
+    .with_builtin_search_revision(builtin_search_revision)
     .with_macro_bridge_recipients(macro_bridge_recipients);
     let inputs = ObservedTurnInputs {
         turn_limits,

@@ -55,6 +55,7 @@ fn evaluation(
         (completeness == EffectCompleteness::Complete).then_some(effects.clone());
     PermissionEvaluation {
         decision: RuleDecision::Allow,
+        search_plan: None,
         candidates: vec![CandidateEvaluation {
             command: "cargo test".to_string(),
             decision: RuleDecision::Allow,

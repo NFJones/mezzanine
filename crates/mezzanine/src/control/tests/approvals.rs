@@ -200,14 +200,17 @@ fn approval_decision_control_can_emit_required_audit_records() {
         approval_id
     );
 
+    let mut committed_audit_failure = None;
     let response = dispatch_control_request_with_approvals_and_audit(
         &request,
         &mut session,
         &primary,
         &mut queue,
         &mut audit_log,
+        &mut committed_audit_failure,
     );
 
+    assert!(committed_audit_failure.is_none());
     assert!(response.contains(r#""state":"approved""#));
     let audit = fs::read_to_string(&path).unwrap();
     assert!(audit.contains(r#""event_type":"approval""#));

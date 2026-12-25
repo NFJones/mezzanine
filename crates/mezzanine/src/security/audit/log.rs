@@ -32,7 +32,14 @@ impl AuditLog {
             previous_hash: None,
             defer_writes: false,
             deferred_writes: Vec::new(),
+            #[cfg(test)]
+            reject_next_applied_disapproval_for_tests: false,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reject_next_applied_disapproval_for_tests(&mut self) {
+        self.reject_next_applied_disapproval_for_tests = true;
     }
 
     /// Returns immutable writer policy for original action obligations. This
@@ -153,6 +160,17 @@ impl AuditLog {
         }
         if !self.config.enabled {
             return Ok(None);
+        }
+
+        #[cfg(test)]
+        if record.event_type == "approval"
+            && record.outcome == "applied"
+            && record.approval_state == "disapprove"
+            && std::mem::take(&mut self.reject_next_applied_disapproval_for_tests)
+        {
+            return Err(MezError::invalid_state(
+                "injected applied disapproval audit refusal",
+            ));
         }
 
         record.event_id = self.next_event_id;

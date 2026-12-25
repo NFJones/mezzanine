@@ -20,13 +20,14 @@ mod lifecycle;
 mod mcp_transport;
 mod metrics;
 pub(crate) use agent_state::{
-    BlockedAgentApprovalRef, BudgetCapabilityProbeOwner, JoinedSubagentDependency, PaneDescriptor,
-    PendingFocusedShellHookContinuation, PendingFocusedShellHookTransaction,
-    PendingProgramHookContinuation, RunningShellTransactionKind, RunningShellTransactionRef,
-    RuntimeAgentPersonalityProfile, RuntimeAgentPreShellHookCompletion,
-    RuntimeApplyPatchBatchState, RuntimeBudgetPaneApprovalContext, RuntimeBudgetPanePatchOrigin,
-    RuntimeDisplayOverlay, RuntimeEnvironmentEvidenceCacheKey, RuntimeHookPipelineDecision,
-    RuntimeLiveOverlaySource, RuntimeLiveOverlaySourceKind, RuntimeModelProfileOverrideScope,
+    BlockedAgentApprovalRef, BudgetCapabilityProbeOwner, DeferredApprovalPolicy,
+    JoinedSubagentDependency, PaneDescriptor, PendingFocusedShellHookContinuation,
+    PendingFocusedShellHookTransaction, PendingProgramHookContinuation,
+    RunningShellTransactionKind, RunningShellTransactionRef, RuntimeAgentPersonalityProfile,
+    RuntimeAgentPreShellHookCompletion, RuntimeApplyPatchBatchState,
+    RuntimeBudgetPaneApprovalContext, RuntimeBudgetPanePatchOrigin, RuntimeDisplayOverlay,
+    RuntimeEnvironmentEvidenceCacheKey, RuntimeHookPipelineDecision, RuntimeLiveOverlaySource,
+    RuntimeLiveOverlaySourceKind, RuntimeModelProfileOverrideScope,
     RuntimeModelProfileOverrideStore, RuntimePaneAgentStatusSelector, RuntimePaneSettingsEntry,
     RuntimePathResolutionCacheKey, RuntimePendingApplyPatchPhase, RuntimePersistentSubagent,
     RuntimeRecordBrowserOverlayFrame, RuntimeRecordBrowserOverlaySource,

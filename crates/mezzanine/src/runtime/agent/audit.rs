@@ -214,6 +214,8 @@ impl RuntimeSessionService {
         turn: &AgentTurnRecord,
         action: &AgentAction,
         outcome: &str,
+        search_plan: Option<&mez_agent::search::SearchExecutionPlan>,
+        search_exchange: Option<crate::integrations::agent::network::SearchExchangeMetrics>,
     ) -> Result<()> {
         let permission_policy = self.permission_policy_for_turn(turn);
         let Some(audit_log) = self.persistence.audit_log_mut() else {
@@ -247,6 +249,48 @@ impl RuntimeSessionService {
                 );
                 if !domains.is_empty() {
                     record = record.with_metadata("domain_count", domains.len().to_string());
+                }
+                if let Some(plan) = search_plan {
+                    let evidence = plan
+                        .public_evidence()
+                        .map_err(|error| MezError::invalid_state(error.to_string()))?;
+                    for field in ["backend", "profile", "mode", "endpoint", "plan_digest"] {
+                        if let Some(value) = evidence[field].as_str() {
+                            record =
+                                record.with_metadata(format!("search_{field}"), value.to_string());
+                        }
+                    }
+                }
+                if let Some(exchange) = search_exchange {
+                    record = record
+                        .with_metadata("search_observed_attempts", "1")
+                        .with_metadata("search_elapsed_ms", exchange.elapsed_ms.to_string());
+                    for (field, value) in [
+                        (
+                            "search_status_code",
+                            exchange.status_code.map(|value| value.to_string()),
+                        ),
+                        (
+                            "search_body_bytes",
+                            exchange.body_bytes.map(|value| value.to_string()),
+                        ),
+                        (
+                            "search_returned_bytes",
+                            exchange.returned_bytes.map(|value| value.to_string()),
+                        ),
+                        (
+                            "search_returned_results",
+                            exchange.returned_results.map(|value| value.to_string()),
+                        ),
+                        (
+                            "search_truncated",
+                            exchange.truncated.map(|value| value.to_string()),
+                        ),
+                    ] {
+                        if let Some(value) = value {
+                            record = record.with_metadata(field, value);
+                        }
+                    }
                 }
             }
             _ => {}

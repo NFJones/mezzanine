@@ -79,6 +79,43 @@ impl RuntimeSessionService {
                 })
     }
 
+    /// A retained suffix may supply the predecessor that is holding an
+    /// external result in pane order. This admits only the suffix, never a
+    /// provider continuation or a replay of the external effect.
+    pub(in crate::runtime::agent) fn search_suffix_publication_ready(&self, turn_id: &str) -> bool {
+        !self.filesystem_completion_pending(turn_id)
+            && self.ensure_completion_required_gates_ready(turn_id).is_ok()
+            && self
+                .agent
+                .completion_settlements
+                .native
+                .values()
+                .all(|receipt| {
+                    receipt.owner.turn_id != turn_id
+                        || (receipt.raw.is_none()
+                            && receipt.failure.is_none()
+                            && matches!(
+                                receipt.phase,
+                                NativeCompletionPhase::PublicationAccepted
+                                    | NativeCompletionPhase::NextPhaseOwned
+                            ))
+                })
+            && self
+                .agent
+                .completion_settlements
+                .external
+                .values()
+                .all(|receipt| {
+                    receipt.owner.turn_id != turn_id
+                        || (receipt.raw.is_none()
+                            && receipt.failure.is_none()
+                            && (receipt.phase == ExternalCompletionPhase::PublicationAccepted
+                                || (receipt.phase == ExternalCompletionPhase::PublicationHeld
+                                    && !receipt.search_prerequisite_install_failed
+                                    && self.completion_paint_owner_is_current(&receipt.owner))))
+                })
+    }
+
     /// Checks immutable ordered components in the exact group, optionally only
     /// through an action ordinal. A prefix check is dispatch eligibility, never
     /// an acknowledgement of whole-group publication.
@@ -118,6 +155,20 @@ impl RuntimeSessionService {
             .clone();
         if !self.completion_paint_owner_is_current(&owner) {
             return Ok(false);
+        }
+        #[cfg(test)]
+        if self
+            .agent
+            .defer_external_publication_until_pane_denial_for_tests
+            .as_deref()
+            == Some(key.0.as_str())
+        {
+            if !self.search_pane_denial_pending(&key.0) {
+                self.external_completion_phase(key, ExternalCompletionPhase::PublicationHeld)?;
+                return Ok(false);
+            }
+            self.agent
+                .defer_external_publication_until_pane_denial_for_tests = None;
         }
         let execution = self
             .agent_turn_executions()
@@ -200,11 +251,15 @@ impl RuntimeSessionService {
                 self.hold_external_publication(key, &error)?;
                 return Ok(false);
             }
-            Ok(false) => {
-                self.external_completion_phase(key, ExternalCompletionPhase::PublicationHeld)?;
-                return Ok(false);
+            Ok(complete) => {
+                if let Some(receipt) = self.agent.completion_settlements.external.get_mut(key) {
+                    receipt.search_prerequisite_install_failed = false;
+                }
+                if !complete {
+                    self.external_completion_phase(key, ExternalCompletionPhase::PublicationHeld)?;
+                    return Ok(false);
+                }
             }
-            Ok(true) => {}
         }
         let trace_attempted = self
             .agent
@@ -443,6 +498,21 @@ impl RuntimeSessionService {
                 }))
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn defer_external_publication_until_pane_denial_for_tests(&mut self, turn: &str) {
+        self.agent
+            .defer_external_publication_until_pane_denial_for_tests = Some(turn.to_owned());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn external_publication_held_for_tests(&self, key: &ExternalCompletionKey) -> bool {
+        self.agent
+            .completion_settlements
+            .external
+            .get(key)
+            .is_some_and(|receipt| receipt.phase == ExternalCompletionPhase::PublicationHeld)
     }
 
     /// Shared actionable predicate for pump, idle scheduling and turn liveness.

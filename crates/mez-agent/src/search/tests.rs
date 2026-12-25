@@ -66,6 +66,21 @@ fn digests_bind_effects_without_diagnostic_corpus() {
 }
 
 #[test]
+fn installed_ddg_plan_binds_revision_and_exact_request() {
+    let request = request();
+    let plan = SearchExecutionPlan::installed_ddg(&request, 7).unwrap();
+    let next = SearchExecutionPlan::installed_ddg(&request, 8).unwrap();
+    assert_ne!(plan.digest().unwrap(), next.digest().unwrap());
+    assert_eq!(plan.ddg_url(&request).unwrap(), request.legacy_ddg_url());
+    let mut changed = request.clone();
+    changed.domains.reverse();
+    assert!(plan.ddg_url(&changed).is_err());
+    changed = request.clone();
+    changed.max_results = Some(0);
+    assert!(plan.ddg_url(&changed).is_err());
+}
+
+#[test]
 /// Strict hostname unions include subdomains without suffix collisions and
 /// never reinterpret the legacy arbitrary site-term syntax as this contract.
 fn hostname_union_validates_and_matches_precisely() {

@@ -10,9 +10,8 @@
 
 use super::{
     ActionResult, ActionStatus, AgentAction, AgentActionPayload, AgentTurnExecution,
-    AgentTurnRecord, AgentTurnState, MezError, Result, RuntimeSessionService,
-    runtime_agent_action_summary, runtime_agent_turn_state_from_action_results,
-    runtime_mezzanine_error_code,
+    AgentTurnRecord, MezError, Result, RuntimeSessionService, runtime_agent_action_summary,
+    runtime_agent_turn_state_from_action_results, runtime_mezzanine_error_code,
 };
 
 impl RuntimeSessionService {
@@ -106,7 +105,9 @@ impl RuntimeSessionService {
         turn: &AgentTurnRecord,
         execution: &mut AgentTurnExecution,
     ) -> Result<usize> {
-        if execution.terminal_state != AgentTurnState::Running {
+        // This reads the local catalog only. Keep its original slot from
+        // being stranded behind an independent search approval.
+        if !Self::local_discovery_phase_is_eligible(execution) {
             return Ok(0);
         }
         let Some(batch) = execution.response.action_batch.clone() else {

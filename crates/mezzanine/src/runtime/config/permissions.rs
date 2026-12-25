@@ -642,6 +642,27 @@ pub(super) fn runtime_blocked_approval_summary(
     result: &ActionResult,
     approval: Option<&Value>,
 ) -> String {
+    if result.action_type == "web_search" {
+        let evidence = result
+            .permission_evaluation
+            .as_deref()
+            .and_then(|evaluation| evaluation.search_plan.as_deref())
+            .and_then(|plan| plan.public_evidence().ok());
+        return evidence.map_or_else(
+            || "web_search (original provider plan unavailable)".to_string(),
+            |evidence| {
+                format!(
+                    "web_search {} / {} / {} to {}; plan {}; request {}",
+                    evidence["backend"].as_str().unwrap_or("unknown"),
+                    evidence["profile"].as_str().unwrap_or("built-in"),
+                    evidence["mode"].as_str().unwrap_or("unknown"),
+                    evidence["endpoint"].as_str().unwrap_or("unknown"),
+                    evidence["plan_digest"].as_str().unwrap_or("unknown"),
+                    evidence["request_digest"].as_str().unwrap_or("unknown"),
+                )
+            },
+        );
+    }
     if let Some(approval) = approval {
         if let Some(command) = approval.get("command").and_then(Value::as_str) {
             return command.to_string();

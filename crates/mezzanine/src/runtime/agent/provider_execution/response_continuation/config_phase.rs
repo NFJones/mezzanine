@@ -88,6 +88,7 @@ impl RuntimeSessionService {
                 execution,
                 observations,
                 defer_external_actions: true,
+                search_workspace: None,
             },
             actions_before_config: 0,
             config: Some(config),
@@ -165,6 +166,7 @@ impl RuntimeSessionService {
                 execution,
                 observations: Default::default(),
                 defer_external_actions: true,
+                search_workspace: None,
             },
             actions_before_config: 0,
             config,
@@ -634,6 +636,7 @@ impl RuntimeSessionService {
                             execution: source.response.execution.clone(),
                             observations,
                             defer_external_actions: source.response.defer_external_actions,
+                            search_workspace: source.response.search_workspace.clone(),
                         };
                         let response = std::mem::replace(&mut source.response, snapshot);
                         let count = source.actions_before_config;

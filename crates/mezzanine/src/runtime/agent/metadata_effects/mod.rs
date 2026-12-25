@@ -341,6 +341,15 @@ impl RuntimeMetadataEffectExecution {
 }
 
 impl RuntimeSessionService {
+    /// Only local read-only discovery may finish in the original metadata
+    /// phase while a search batch awaits approval. Other families retain
+    /// their normal admission requirements.
+    pub(super) fn local_discovery_phase_is_eligible(execution: &AgentTurnExecution) -> bool {
+        execution.terminal_state == AgentTurnState::Running
+            || (execution.terminal_state == AgentTurnState::Blocked
+                && Self::network_batch_has_search(execution))
+    }
+
     pub(crate) fn begin_metadata_effect_execution(
         turn: AgentTurnRecord,
         execution: AgentTurnExecution,
@@ -348,7 +357,17 @@ impl RuntimeSessionService {
     ) -> RuntimeMetadataEffectExecution {
         RuntimeMetadataEffectExecution {
             turn,
-            eligible: execution.terminal_state == AgentTurnState::Running,
+            eligible: if matches!(
+                family,
+                RuntimeMetadataEffectFamily::McpDiscovery
+                    | RuntimeMetadataEffectFamily::AgentDiscovery
+            ) {
+                Self::local_discovery_phase_is_eligible(&execution)
+            } else {
+                execution.terminal_state == AgentTurnState::Running
+                    || (family == RuntimeMetadataEffectFamily::CloseAgents
+                        && Self::search_local_suffix_eligible(&execution))
+            },
             execution,
             family,
             dispatch_cursor: 0,

@@ -399,6 +399,7 @@ impl RuntimeSessionService {
         self.agent_turn_executions_mut().remove(turn_id);
         self.agent.retained_config_continuations.remove(turn_id);
         self.agent.retained_metadata_continuations.remove(turn_id);
+        self.agent.retained_search_suffixes.remove(turn_id);
         self.agent.sandbox_failure_assessments.remove(turn_id);
         self.clear_agent_failure_feedback_attempts_for_turn(turn_id);
         self.clear_agent_execution_group_ownership_for_turn(turn_id);
@@ -792,6 +793,16 @@ impl RuntimeSessionService {
         &mut self,
         suppressed_turn_id: Option<&str>,
     ) -> Result<usize> {
+        self.start_ready_agent_turns_with_blocked_fallback(suppressed_turn_id, None)
+    }
+
+    /// An already-owned local suffix can take spare capacity when the bounded
+    /// queue cannot accept it and no queued candidate can use that capacity.
+    pub(super) fn start_ready_agent_turns_with_blocked_fallback(
+        &mut self,
+        suppressed_turn_id: Option<&str>,
+        mut blocked_fallback: Option<&str>,
+    ) -> Result<usize> {
         if self.message_restore_pending() {
             return Ok(0);
         }
@@ -843,14 +854,28 @@ impl RuntimeSessionService {
             .map(|turn| turn.turn_id.clone())
             .collect::<std::collections::HashSet<_>>();
         let deferred_macro_pane = self.agent.approved_macro_start_deferred_pane.clone();
-        while let Some(running) = self.agent.agent_scheduler.start_ready_where(|work| {
-            !budget_blocked_turns.contains(&work.turn_id)
-                && (deferred_macro_pane.is_none() || work.pane_id != deferred_macro_pane)
-                && work
-                    .pane_id
-                    .as_ref()
-                    .is_none_or(|pane_id| !startup_blocked_panes.contains(pane_id))
-        }) {
+        let eligible = |id: &str, pane: Option<&String>| {
+            !budget_blocked_turns.contains(id)
+                && (deferred_macro_pane.is_none() || pane != deferred_macro_pane.as_ref())
+                && pane.is_none_or(|pane_id| !startup_blocked_panes.contains(pane_id))
+        };
+        loop {
+            let running = self
+                .agent
+                .agent_scheduler
+                .start_ready_where(|work| eligible(&work.turn_id, work.pane_id.as_ref()));
+            let running = running.or_else(|| {
+                let id = blocked_fallback.take()?;
+                let scheduler = &mut self.agent.agent_scheduler;
+                let eligible = scheduler
+                    .blocked_turns()
+                    .any(|work| work.turn_id == id && eligible(id, work.pane_id.as_ref()));
+                if !eligible {
+                    return None;
+                }
+                scheduler.resume_blocked(id).ok()
+            });
+            let Some(running) = running else { break };
             let Some(turn) = self
                 .agent_turn_ledger()
                 .turns()
@@ -980,7 +1005,14 @@ impl RuntimeSessionService {
                 started = started.saturating_add(1);
                 let resumed_decided_action = previous_state == AgentTurnState::Blocked
                     && self.resume_decided_agent_action_after_reacquisition(&running.turn_id)?;
+                if resumed_decided_action {
+                    self.retry_deferred_approval_policy(&running.turn_id)?;
+                }
                 if !resumed_decided_action
+                    && !self
+                        .agent
+                        .retained_search_suffixes
+                        .contains_key(&running.turn_id)
                     && self.admit_completion_provider_continuation(&running.turn_id)?
                 {
                     let trace = self.append_agent_trace_turn_event(

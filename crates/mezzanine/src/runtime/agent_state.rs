@@ -57,6 +57,14 @@ pub(crate) struct RuntimeApprovedExternalOffer {
     pub(crate) schema_generation: Option<String>,
     pub(crate) identity: std::sync::Arc<()>,
     pub(crate) budget_claim: Option<crate::runtime::RuntimeBudgetEffectClaim>,
+    /// Original search plan and whether its exact occurrence was approved once.
+    pub(crate) search_authorization: Option<(Box<mez_agent::search::SearchExecutionPlan>, bool)>,
+    /// An explicit human approval of this exact fetch offer, never a sibling grant.
+    pub(crate) manual_fetch_approval: bool,
+    /// An authenticated decision for this exact MCP occurrence.
+    pub(crate) manual_mcp_approval: bool,
+    /// Created in the original provider suffix, not on approval resumption.
+    pub(crate) original_search_mcp_sibling: bool,
 }
 
 impl RuntimeApprovedExternalOffer {
@@ -65,6 +73,10 @@ impl RuntimeApprovedExternalOffer {
             schema_generation,
             identity: std::sync::Arc::new(()),
             budget_claim: None,
+            search_authorization: None,
+            manual_fetch_approval: false,
+            manual_mcp_approval: false,
+            original_search_mcp_sibling: false,
         }
     }
 }
@@ -90,6 +102,14 @@ pub(crate) struct RuntimeApprovedExternalActionDispatch {
     pub cancellation: crate::runtime::processes::native_cancellation::NativeActionCancellation,
     /// MCP-specific transport state when the action is an MCP call.
     pub mcp: Option<RuntimeApprovedMcpActionDispatch>,
+    /// Exact search plan retained at permission evaluation and checked at claim.
+    pub search_plan: Option<mez_agent::search::SearchExecutionPlan>,
+    /// Attempt-owned, write-once transport observations; never dispatch authority.
+    pub search_exchange: Option<
+        std::sync::Arc<
+            std::sync::OnceLock<crate::integrations::agent::network::SearchExchangeMetrics>,
+        >,
+    >,
     /// Original budget claim's result slot, shared with the registered reaper.
     pub budget_custody: Option<RuntimeExternalBudgetCustody>,
     /// Unique pre-enrollment guard, only for dispatches without a leased transport.
@@ -866,6 +886,8 @@ pub struct RuntimeAgentProviderDispatch {
     /// The field is part of the structured state exchanged across this module
     /// boundary and should remain aligned with the owning type invariant.
     pub permission_policy: PermissionPolicy,
+    /// Executable search selection frozen for this provider planning request.
+    pub(crate) builtin_search_revision: Option<u64>,
     /// Whether prompting local actions may attempt Bubblewrap execution before
     /// requesting user approval.
     pub sandbox_first_local_prompts: bool,
@@ -1163,6 +1185,14 @@ pub(crate) enum RuntimeProviderPersistencePhase {
     Metadata,
 }
 
+/// Fork worker input and the original search destination carried back to
+/// the actor. Neither can authorize child allocation from the worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RuntimeProviderForkRead {
+    pub(super) read: crate::runtime::control::RuntimeSubagentForkReadWork,
+    pub(super) search_workspace: Option<Box<super::agent::SearchSuffixWorkspace>>,
+}
+
 /// Immutable descriptor for one provider settlement phase.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeAgentProviderPersistenceWork {
@@ -1188,7 +1218,7 @@ pub struct RuntimeAgentProviderPersistenceWork {
     /// Provider execution whose running memory and issue results need settling.
     pub execution: AgentTurnExecution,
     /// Fork-only read phase; later persistence actions must wait for actor spawn settlement.
-    pub(crate) fork_read: Option<crate::runtime::control::RuntimeSubagentForkReadWork>,
+    pub(crate) fork_read: Option<RuntimeProviderForkRead>,
     /// Terminal bookkeeping read; actor settlement waits for checked chronology.
     pub(crate) bookkeeping_read: Option<crate::runtime::RuntimeBookkeepingTranscriptReadWork>,
     /// Whether persistent-memory actions were enabled for this execution.
@@ -1299,7 +1329,7 @@ pub struct RuntimeAgentProviderPersistenceOutcome {
     /// Original execution retained until actor-owned family boundaries apply results.
     pub execution: AgentTurnExecution,
     /// Captured fork owner returned for actor freshness validation.
-    pub(crate) fork_read: Option<crate::runtime::control::RuntimeSubagentForkReadWork>,
+    pub(crate) fork_read: Option<RuntimeProviderForkRead>,
     /// Checked fork history or bounded diagnostic; never authorizes worker-side spawning.
     pub(crate) fork_snapshot:
         Option<std::result::Result<crate::runtime::control::RuntimeSubagentForkSnapshot, String>>,

@@ -81,6 +81,28 @@ impl RuntimeSessionService {
                     "blocked approval request was cancelled",
                 );
             }
+            if self.session.is_attached_primary(caller_client_id)
+                && runtime_approval_decision_name_to_kind(&decision)
+                    == Some(ApprovalDecision::Approve)
+                && !matches!(
+                    requested_scope,
+                    None | Some(ApprovalDecisionScopePersistence::Once)
+                )
+                && self
+                    .blocked_approvals()
+                    .get(&approval_id)
+                    .is_some_and(|request| {
+                        request.action_kind == "web_search"
+                            && request.state
+                                == mez_agent::permissions::BlockedApprovalState::Pending
+                    })
+            {
+                return runtime_json_rpc_error(
+                    &request.id,
+                    crate::error::MezErrorKind::InvalidArgs,
+                    "search approval applies only to this action; select once",
+                );
+            }
             if runtime_approval_decision_name_to_kind(&decision) == Some(ApprovalDecision::Approve)
                 && self.session.is_attached_primary(caller_client_id)
                 && self
@@ -89,7 +111,24 @@ impl RuntimeSessionService {
                     .is_some_and(|request| {
                         request.state == mez_agent::permissions::BlockedApprovalState::Pending
                     })
-                && let Err(error) = self.check_budget_pane_patch_approval(&approval_id)
+                && let Err(error) = self
+                    .check_budget_pane_patch_approval(&approval_id)
+                    .and_then(|()| self.check_search_approval_context(&approval_id))
+            {
+                return runtime_json_rpc_error(&request.id, error.kind(), error.message());
+            }
+            if let Some(kind) = runtime_approval_decision_name_to_kind(&decision)
+                && self.session.is_attached_primary(caller_client_id)
+                && self
+                    .blocked_approvals()
+                    .get(&approval_id)
+                    .is_some_and(|approval| {
+                        approval.state == mez_agent::permissions::BlockedApprovalState::Pending
+                    })
+                && let Err(error) = self.check_search_batch_decision_reacquisition(
+                    &approval_id,
+                    matches!(kind, ApprovalDecision::Approve | ApprovalDecision::Redirect),
+                )
             {
                 return runtime_json_rpc_error(&request.id, error.kind(), error.message());
             }
@@ -161,13 +200,15 @@ impl RuntimeSessionService {
         {
             return runtime_json_rpc_error(&request.id, error.kind(), error.message());
         }
-        let response = if let Some(audit_log) = self.persistence.audit_log_mut() {
+        let mut committed_audit_failure = None;
+        let mut response = if let Some(audit_log) = self.persistence.audit_log_mut() {
             dispatch_control_request_with_approvals_and_audit(
                 body,
                 &mut self.session,
                 caller_client_id,
                 self.integration.blocked_approvals_mut(),
                 audit_log,
+                &mut committed_audit_failure,
             )
         } else {
             dispatch_control_request_with_approvals(
@@ -177,7 +218,9 @@ impl RuntimeSessionService {
                 self.integration.blocked_approvals_mut(),
             )
         };
-        if approval_decision_response_succeeded(&response) && request.method == "approval/decide" {
+        if (approval_decision_response_succeeded(&response) || committed_audit_failure.is_some())
+            && request.method == "approval/decide"
+        {
             let params = request.params.as_deref().unwrap_or("{}");
             let approval_id = runtime_json_string_field(params, "approval_id")
                 .unwrap_or_else(|| "unknown".to_string());
@@ -191,81 +234,141 @@ impl RuntimeSessionService {
                 }
             };
             let decided_approval = self.blocked_approvals().get(&approval_id).cloned();
-            if let Some(rule_decision) = (match decision_kind {
-                Some(ApprovalDecision::Approve) => Some(RuleDecision::Allow),
-                Some(ApprovalDecision::Disapprove) => Some(RuleDecision::Forbid),
-                Some(ApprovalDecision::Redirect) | None => None,
-            }) && let Some(approval) = decided_approval.as_ref()
-                && approval.action_kind == "shell_command"
-                && matches!(
-                    requested_scope,
-                    Some(
-                        ApprovalDecisionScopePersistence::Session
-                            | ApprovalDecisionScopePersistence::Project
-                            | ApprovalDecisionScopePersistence::Global
+            let search_pane_denial = decision_kind == Some(ApprovalDecision::Disapprove)
+                && self.is_group_owned_search_pane_denial(&approval_id);
+            if let Some(error) = committed_audit_failure.take() {
+                if search_pane_denial && let Some(approval) = decided_approval.as_ref() {
+                    if let Err(error) = self.settle_decided_blocked_agent_action_with_audit(
+                        &approval_id,
+                        approval,
+                        Some(error),
+                    ) {
+                        response =
+                            runtime_json_rpc_error(&request.id, error.kind(), error.message());
+                    }
+                    self.control.remove_approval_binding(&approval_id);
+                }
+                // Do not apply persistent rules, focus, or announce success
+                // when the dispatcher failed its post-decision audit.
+            } else {
+                let mut rule_failure = None;
+                if let Some(rule_decision) = (match decision_kind {
+                    Some(ApprovalDecision::Approve) => Some(RuleDecision::Allow),
+                    Some(ApprovalDecision::Disapprove) => Some(RuleDecision::Forbid),
+                    Some(ApprovalDecision::Redirect) | None => None,
+                }) && let Some(approval) = decided_approval.as_ref()
+                    && approval.action_kind == "shell_command"
+                    && matches!(
+                        requested_scope,
+                        Some(
+                            ApprovalDecisionScopePersistence::Session
+                                | ApprovalDecisionScopePersistence::Project
+                                | ApprovalDecisionScopePersistence::Global
+                        )
                     )
-                )
-            {
-                match self.persist_shell_approval_rule(
-                    approval,
-                    requested_scope
-                        .expect("requested_scope is Some for persisted approval decision"),
-                    rule_decision,
-                ) {
-                    Ok(_) => {}
-                    Err(error) => {
-                        return runtime_json_rpc_error(&request.id, error.kind(), error.message());
-                    }
-                }
-            }
-            let mut resumed_actions = 0usize;
-            if matches!(decision_kind, Some(ApprovalDecision::Approve))
-                && let Some(approval) = decided_approval.as_ref()
-            {
-                if matches!(
-                    requested_scope,
-                    None | Some(ApprovalDecisionScopePersistence::Once)
-                ) {
-                    self.capture_budget_pane_approval(approval, caller_client_id);
-                }
-                self.capture_config_decision_policy(&approval_id);
-                match self.resume_approved_blocked_agent_action(
-                    &approval_id,
-                    approval,
-                    caller_client_id,
-                ) {
-                    Ok(Some(count)) => resumed_actions = count,
-                    Ok(None) => {}
-                    Err(error) => {
-                        return runtime_json_rpc_error(&request.id, error.kind(), error.message());
-                    }
-                }
-            }
-            if matches!(
-                decision_kind,
-                Some(ApprovalDecision::Disapprove | ApprovalDecision::Redirect)
-            ) && let Some(approval) = decided_approval.as_ref()
-            {
-                match self.settle_decided_blocked_agent_action(&approval_id, approval) {
-                    Ok(Some(count)) => resumed_actions = count,
-                    Ok(None) => {}
-                    Err(error) => {
-                        return runtime_json_rpc_error(&request.id, error.kind(), error.message());
-                    }
-                }
-                if let Err(error) = self
-                    .session
-                    .select_pane_global(caller_client_id, &approval.pane_id)
                 {
-                    let error = crate::error::MezError::from(error);
-                    return runtime_json_rpc_error(&request.id, error.kind(), error.message());
+                    match self.persist_shell_approval_rule(
+                        approval,
+                        requested_scope
+                            .expect("requested_scope is Some for persisted approval decision"),
+                        rule_decision,
+                    ) {
+                        Ok(_) => {}
+                        Err(error) if search_pane_denial => rule_failure = Some(error),
+                        Err(error) => {
+                            return runtime_json_rpc_error(
+                                &request.id,
+                                error.kind(),
+                                error.message(),
+                            );
+                        }
+                    }
                 }
-                self.acknowledge_focused_pane_completion();
-                if let Err(error) = self.enter_agent_mode_for_pane(&approval.pane_id) {
-                    return runtime_json_rpc_error(&request.id, error.kind(), error.message());
+                let mut resumed_actions = 0usize;
+                if matches!(decision_kind, Some(ApprovalDecision::Approve))
+                    && let Some(approval) = decided_approval.as_ref()
+                {
+                    let once = matches!(
+                        requested_scope,
+                        None | Some(ApprovalDecisionScopePersistence::Once)
+                    );
+                    if once {
+                        self.capture_budget_pane_approval(approval, caller_client_id);
+                    }
+                    // Broader accepted scopes do not persist a fetch rule, but
+                    // still authorize this exact occurrence. Search is once-only.
+                    if approval.action_kind == "fetch_url"
+                        || (once && approval.action_kind == "web_search")
+                    {
+                        self.capture_manual_network_approval(&approval_id);
+                    }
+                    if approval.action_kind == "mcp_call" {
+                        self.capture_manual_mcp_approval(&approval_id);
+                    }
+                    self.capture_config_decision_policy(&approval_id);
+                    match self.resume_approved_blocked_agent_action(
+                        &approval_id,
+                        approval,
+                        caller_client_id,
+                    ) {
+                        Ok(Some(count)) => resumed_actions = count,
+                        Ok(None) => {}
+                        Err(error) => {
+                            return runtime_json_rpc_error(
+                                &request.id,
+                                error.kind(),
+                                error.message(),
+                            );
+                        }
+                    }
                 }
-            }
-            if let Err(error) = self.append_primary_lifecycle_event(
+                if matches!(
+                    decision_kind,
+                    Some(ApprovalDecision::Disapprove | ApprovalDecision::Redirect)
+                ) && let Some(approval) = decided_approval.as_ref()
+                {
+                    let settlement =
+                        self.settle_decided_blocked_agent_action(&approval_id, approval);
+                    if let Some(error) = rule_failure {
+                        // The queue decision is committed. Preserve the original
+                        // rule error even if settlement latched a separate failure.
+                        self.control.remove_approval_binding(&approval_id);
+                        response =
+                            runtime_json_rpc_error(&request.id, error.kind(), error.message());
+                        if let Some(cache_key) = cache_key {
+                            self.control.idempotency_mut().remember_response(
+                                cache_key,
+                                request.method.clone(),
+                                request.params.clone(),
+                                response.clone(),
+                            );
+                        }
+                        return response;
+                    }
+                    match settlement {
+                        Ok(Some(count)) => resumed_actions = count,
+                        Ok(None) => {}
+                        Err(error) => {
+                            return runtime_json_rpc_error(
+                                &request.id,
+                                error.kind(),
+                                error.message(),
+                            );
+                        }
+                    }
+                    if let Err(error) = self
+                        .session
+                        .select_pane_global(caller_client_id, &approval.pane_id)
+                    {
+                        let error = crate::error::MezError::from(error);
+                        return runtime_json_rpc_error(&request.id, error.kind(), error.message());
+                    }
+                    self.acknowledge_focused_pane_completion();
+                    if let Err(error) = self.enter_agent_mode_for_pane(&approval.pane_id) {
+                        return runtime_json_rpc_error(&request.id, error.kind(), error.message());
+                    }
+                }
+                if let Err(error) = self.append_primary_lifecycle_event(
                 EventKind::ApprovalChanged,
                 format!(
                     r#"{{"approval_id":"{}","decision":"{}","state":"decided","agent_actions_resumed":{}}}"#,
@@ -276,7 +379,8 @@ impl RuntimeSessionService {
             ) {
                 return runtime_json_rpc_error(&request.id, error.kind(), error.message());
             }
-            self.control.remove_approval_binding(&approval_id);
+                self.control.remove_approval_binding(&approval_id);
+            }
         }
         if let Some(cache_key) = cache_key {
             self.control.idempotency_mut().remember_response(

@@ -4,6 +4,35 @@ use super::*;
 
 mod search_outcomes;
 
+// Synthetic provider completions still need the runtime's installed plan;
+// a Running result on its own must not authorize HTTP.
+fn fixture_search_permission(
+    service: &RuntimeSessionService,
+    turn: &mez_agent::AgentTurnRecord,
+    action: &mez_agent::AgentAction,
+    decision: RuleDecision,
+) -> Option<mez_agent::PermissionEvaluation> {
+    use mez_agent::PermissionPlanning;
+
+    let request = mez_agent::search::SearchRequest::from_action(action)?;
+    let revision = service.integration.builtin_search_revision()?;
+    let plan = mez_agent::search::SearchExecutionPlan::installed_ddg(&request, revision).unwrap();
+    let command = format!(
+        "curl {}",
+        mez_agent::shell_quote(&plan.ddg_url(&request).unwrap())
+    );
+    let policy = service.permission_policy_for_turn(turn);
+    let mut evaluation = crate::security::permissions::ProductPermissionPlanning::new(
+        &policy,
+        service.session_approvals(),
+        None,
+    )
+    .evaluate_search_command(&command);
+    evaluation.decision = decision;
+    evaluation.search_plan = Some(Box::new(plan));
+    Some(evaluation)
+}
+
 /// Verifies runtime-owned URL actions render a human-readable execution line
 /// with themed gutter colors in normal mode.
 ///
@@ -517,6 +546,7 @@ async fn runtime_deferred_fetch_hidden_progress_does_not_acknowledge_result() {
 /// Exercises shared deferred-result setup with success or interrupted ownership.
 async fn run_deferred_fetch_result_context(interrupt: bool, progress_level: Option<AgentLogLevel>) {
     let mut service = test_runtime_service();
+    service.permission_policy_mut().approval_policy = mez_agent::ApprovalPolicy::AutoAllow;
     let root = progress_level.map(|_| temp_root("external-read-publication"));
     let store = root.as_ref().map(AgentTranscriptStore::new);
     if let Some(store) = &store {
@@ -793,6 +823,7 @@ async fn run_deferred_fetch_result_context(interrupt: bool, progress_level: Opti
 #[tokio::test]
 async fn runtime_deferred_fetch_http_404_queues_model_correction() {
     let mut service = test_runtime_service();
+    service.permission_policy_mut().approval_policy = mez_agent::ApprovalPolicy::AutoAllow;
     let primary = service
         .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
         .unwrap();
@@ -907,6 +938,7 @@ async fn runtime_deferred_fetch_http_404_queues_model_correction() {
 #[tokio::test]
 async fn runtime_deferred_external_aggregate_summary_presents_once() {
     let mut service = test_runtime_service();
+    service.permission_policy_mut().approval_policy = mez_agent::ApprovalPolicy::AutoAllow;
     let primary = service
         .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
         .unwrap();
@@ -1199,6 +1231,7 @@ async fn runtime_deferred_external_aggregate_summary_retries_after_install_failu
 #[tokio::test]
 async fn runtime_deferred_fetch_failure_presents_outcome_before_correction() {
     let mut service = test_runtime_service();
+    service.permission_policy_mut().approval_policy = mez_agent::ApprovalPolicy::AutoAllow;
     let primary = service
         .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
         .unwrap();
@@ -1319,6 +1352,10 @@ async fn runtime_deferred_fetch_failure_presents_outcome_before_correction() {
 #[tokio::test]
 async fn runtime_deferred_search_failure_waits_for_network_sibling() {
     let mut service = test_runtime_service();
+    service.permission_policy_mut().add_rule(
+        mez_agent::permissions::CommandRule::new(["curl"], RuleDecision::Allow, RuleMatch::Prefix)
+            .unwrap(),
+    );
     let primary = service
         .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
         .unwrap();
@@ -1379,6 +1416,12 @@ async fn runtime_deferred_search_failure_waits_for_network_sibling() {
             .into_iter()
             .map(|action| {
                 mez_agent::ActionResult::running(&turn, action, vec!["queued".to_string()], None)
+                    .with_permission_evaluation(fixture_search_permission(
+                        &service,
+                        &turn,
+                        action,
+                        RuleDecision::Allow,
+                    ))
             })
             .collect(),
         final_turn: true,
@@ -1481,6 +1524,7 @@ async fn runtime_deferred_search_failure_waits_for_network_sibling() {
 #[tokio::test]
 async fn runtime_deferred_fetch_http_failure_exhausts_correction_budget() {
     let mut service = test_runtime_service();
+    service.permission_policy_mut().approval_policy = mez_agent::ApprovalPolicy::AutoAllow;
     let primary = service
         .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
         .unwrap();
@@ -1614,6 +1658,7 @@ async fn runtime_deferred_fetch_http_failure_exhausts_correction_budget() {
 #[tokio::test]
 async fn runtime_deferred_fetch_denial_does_not_queue_correction() {
     let mut service = test_runtime_service();
+    service.permission_policy_mut().approval_policy = mez_agent::ApprovalPolicy::AutoAllow;
     let primary = service
         .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
         .unwrap();
@@ -1805,6 +1850,12 @@ async fn runtime_deferred_search_sequential_shell_and_fetch_settle_before_correc
             .into_iter()
             .map(|action| {
                 mez_agent::ActionResult::running(&turn, action, vec!["queued".to_string()], None)
+                    .with_permission_evaluation(fixture_search_permission(
+                        &service,
+                        &turn,
+                        action,
+                        RuleDecision::Allow,
+                    ))
             })
             .collect(),
         final_turn: true,
@@ -1998,6 +2049,12 @@ async fn runtime_deferred_search_native_shell_redispatch_waits_for_fetch() {
             .iter()
             .map(|action| {
                 mez_agent::ActionResult::running(&turn, action, vec!["queued".to_string()], None)
+                    .with_permission_evaluation(fixture_search_permission(
+                        &service,
+                        &turn,
+                        action,
+                        RuleDecision::Allow,
+                    ))
             })
             .collect(),
         final_turn: true,

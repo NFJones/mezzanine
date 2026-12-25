@@ -70,14 +70,27 @@ pub fn network_action_structured_content_json(
             "network structured content requires a network-backed action",
         ));
     };
-    Ok(serde_json::json!({
+    Ok(network_action_structured_content_from_plan(
+        action, &plan, approval, response,
+    ))
+}
+
+/// Renders the descriptor already used for permission evaluation or execution.
+/// This is presentation data, not execution authority.
+pub fn network_action_structured_content_from_plan(
+    action: &AgentAction,
+    plan: &NetworkActionPlan,
+    approval: serde_json::Value,
+    response: serde_json::Value,
+) -> String {
+    serde_json::json!({
         "kind": action.action_type(),
         "summary": plan.summary,
         "policy_command": plan.policy_command,
         "approval": approval,
         "response": response
     })
-    .to_string())
+    .to_string()
 }
 
 /// Result returned by network-action planning and structured result shaping.

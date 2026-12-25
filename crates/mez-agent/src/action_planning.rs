@@ -10,13 +10,13 @@
 use std::error::Error;
 use std::fmt;
 
+use crate::network_action::network_action_structured_content_from_plan;
 use crate::{
     ActionResult, ActionStatus, AgentAction, AgentActionPayload, AgentContext, AgentTurnExecution,
     AgentTurnResultIdentity, AgentTurnState, ApprovalPolicy, LocalActionPlan, MaapBatch,
     MemoryActionBudget, ModelRequest, ModelResponse, ModelTokenUsage, NetworkActionPlan,
     PermissionEvaluation, RuleDecision, SayStatus, message_payload_digest, message_payload_preview,
-    network_action_structured_content_json, shell_read_observations_for_command,
-    turn_state_from_action_results,
+    shell_read_observations_for_command, turn_state_from_action_results,
 };
 
 const APPROVAL_BROWSER_GUIDANCE: &str =
@@ -504,30 +504,74 @@ fn plan_network_action(
         .ok_or_else(|| {
             ActionPlanningError::new("network action permission decision is required")
         })?;
-    let (content, approval, response) = match decision {
-        RuleDecision::Allow => (vec!["network action accepted for runtime execution".to_string()], serde_json::Value::Null, serde_json::json!({"state":"pending_runtime_network"})),
-        RuleDecision::Prompt if input.approval_policy == ApprovalPolicy::AutoAllow && action_supports_auto_allow(action, input) => (
-            vec!["network action auto-allowed by model assessment".to_string(), action_auto_allow_reason(action, input), APPROVAL_BROWSER_GUIDANCE.to_string()],
-            auto_allow_approval_json(action, action.action_type(), input), serde_json::json!({"state":"pending_runtime_network"})),
-        RuleDecision::Prompt => return Ok(ActionResult::blocked(
-            turn, action, vec!["approval required before executing network action".to_string()],
-            network_action_structured_content_json(action, serde_json::json!({"state":"pending","kind":action.action_type(),"action_id":action.id,"policy_command":plan.policy_command}), serde_json::json!({"state":"pending_approval"}))
-                .map_err(ActionPlanningError::from_network)?,
-        ).with_permission_evaluation(permission_evaluation.cloned())),
-        RuleDecision::Forbid => return ActionResult::failed(turn, action, ActionStatus::Denied, "policy_forbidden", "network action denied by permission policy")
-            .map(|result| result.with_permission_evaluation(permission_evaluation.cloned()))
-            .map_err(ActionPlanningError::from_contract),
+    let search_evidence = permission_evaluation
+        .and_then(|evaluation| evaluation.search_plan.as_deref())
+        .map(crate::search::SearchExecutionPlan::public_evidence)
+        .transpose()
+        .map_err(|error| ActionPlanningError::new(error.to_string()))?;
+    let structured = |approval: serde_json::Value, response| {
+        if let Some(evidence) = &search_evidence {
+            serde_json::json!({
+                "kind": action.action_type(),
+                "summary": plan.summary,
+                "search_plan": evidence,
+                "approval": approval,
+                "response": response,
+            })
+            .to_string()
+        } else {
+            network_action_structured_content_from_plan(action, plan, approval, response)
+        }
     };
-    Ok(ActionResult::running(
-        turn,
-        action,
-        content,
-        Some(
-            network_action_structured_content_json(action, approval, response)
-                .map_err(ActionPlanningError::from_network)?,
+    let (content, approval, response) = match decision {
+        RuleDecision::Allow => (
+            vec!["network action accepted for runtime execution".to_string()],
+            serde_json::Value::Null,
+            serde_json::json!({"state":"pending_runtime_network"}),
         ),
+        RuleDecision::Prompt
+            if input.approval_policy == ApprovalPolicy::AutoAllow
+                && action_supports_auto_allow(action, input) =>
+        {
+            (
+                vec![
+                    "network action auto-allowed by model assessment".to_string(),
+                    action_auto_allow_reason(action, input),
+                    APPROVAL_BROWSER_GUIDANCE.to_string(),
+                ],
+                auto_allow_approval_json(action, action.action_type(), input),
+                serde_json::json!({"state":"pending_runtime_network"}),
+            )
+        }
+        RuleDecision::Prompt => {
+            let mut approval = serde_json::json!({"state":"pending","kind":action.action_type(),"action_id":action.id});
+            if search_evidence.is_none() {
+                approval["policy_command"] = serde_json::json!(plan.policy_command);
+            }
+            return Ok(ActionResult::blocked(
+                turn,
+                action,
+                vec!["approval required before executing network action".to_string()],
+                structured(approval, serde_json::json!({"state":"pending_approval"})),
+            )
+            .with_permission_evaluation(permission_evaluation.cloned()));
+        }
+        RuleDecision::Forbid => {
+            return ActionResult::failed(
+                turn,
+                action,
+                ActionStatus::Denied,
+                "policy_forbidden",
+                "network action denied by permission policy",
+            )
+            .map(|result| result.with_permission_evaluation(permission_evaluation.cloned()))
+            .map_err(ActionPlanningError::from_contract);
+        }
+    };
+    Ok(
+        ActionResult::running(turn, action, content, Some(structured(approval, response)))
+            .with_permission_evaluation(permission_evaluation.cloned()),
     )
-    .with_permission_evaluation(permission_evaluation.cloned()))
 }
 
 /// Plans one model-planned MMP `send_message` action against approval facts.
@@ -889,9 +933,6 @@ impl ActionPlanningError {
         }
     }
     fn from_contract(error: crate::ActionResultContractError) -> Self {
-        Self::new(error.message())
-    }
-    fn from_network(error: crate::NetworkActionPlanError) -> Self {
         Self::new(error.message())
     }
     /// Returns the unformatted planning diagnostic.

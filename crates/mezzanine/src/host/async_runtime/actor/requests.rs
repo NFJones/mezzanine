@@ -4224,6 +4224,21 @@ impl AsyncRuntimeSessionActor {
                 false
             }
             #[cfg(test)]
+            AsyncRuntimeRequest::SchedulerReacquiringForTests { turn_id, reply } => {
+                let _ = reply.send(
+                    self.service
+                        .agent_scheduler()
+                        .reacquiring_turns()
+                        .any(|work| work.turn_id == turn_id),
+                );
+                false
+            }
+            #[cfg(test)]
+            AsyncRuntimeRequest::ExternalPublicationHeldForTests { key, reply } => {
+                let _ = reply.send(self.service.external_publication_held_for_tests(&key));
+                false
+            }
+            #[cfg(test)]
             AsyncRuntimeRequest::QueuedProviderTurnsForTests { reply } => {
                 let _ = reply.send(self.side_effect_routes.queued_provider_turns_for_tests());
                 false
@@ -4236,26 +4251,64 @@ impl AsyncRuntimeSessionActor {
                 reply,
             } => {
                 let service = &self.service;
-                let retained = service.agent_turn_ledger().turn(&turn_id).is_some_and(|turn| {
-                    if turn.pane_id != pane_id
-                        || service.effective_agent_shell_mode_for_pane(&pane_id).name() != "pane"
-                        || service.scope_provider_execution_action_ids(turn, &mut expected).is_err()
-                    {
-                        return false;
-                    }
-                    let Some([action]) = expected.response.action_batch.as_ref().map(|batch| batch.actions.as_slice()) else {
-                        return false;
-                    };
-                    service.agent_turn_executions().get(&turn_id).is_some_and(|execution| {
-                        execution.response.action_batch.as_ref().is_some_and(|batch| {
-                            batch.actions.as_slice() == std::slice::from_ref(action)
-                        }) && matches!(execution.action_results.as_slice(), [result]
-                            if result.action_id == action.id && result.status == mez_agent::ActionStatus::Running)
-                            && service.execution_has_pending_shell_dispatch(&turn_id, execution)
-                            && !service.agent_action_has_native_owner(&turn_id, &action.id)
-                            && !service.agent_action_has_running_shell_transaction(&turn_id, &action.id)
-                    })
-                });
+                let retained = service
+                    .agent_turn_ledger()
+                    .turn(&turn_id)
+                    .is_some_and(|turn| {
+                        if turn.pane_id != pane_id
+                            || service.effective_agent_shell_mode_for_pane(&pane_id).name()
+                                != "pane"
+                            || service
+                                .scope_provider_execution_action_ids(turn, &mut expected)
+                                .is_err()
+                        {
+                            return false;
+                        }
+                        let Some(expected_batch) = expected.response.action_batch.as_ref() else {
+                            return false;
+                        };
+                        let mut shell_actions = expected_batch.actions.iter().filter(|action| {
+                            matches!(
+                                action.payload,
+                                mez_agent::AgentActionPayload::ShellCommand { .. }
+                            ) && (expected_batch
+                                .actions
+                                .iter()
+                                .filter(|candidate| candidate.action_type() == "shell_command")
+                                .count()
+                                == 1
+                                || expected.action_results.iter().any(|slot| {
+                                    slot.action_id == action.id
+                                        && slot.status == mez_agent::ActionStatus::Blocked
+                                }))
+                        });
+                        let (Some(action), None) = (shell_actions.next(), shell_actions.next())
+                        else {
+                            return false;
+                        };
+                        service
+                            .agent_turn_executions()
+                            .get(&turn_id)
+                            .is_some_and(|execution| {
+                                execution
+                                    .response
+                                    .action_batch
+                                    .as_ref()
+                                    .is_some_and(|batch| batch.actions == expected_batch.actions)
+                                    && execution.action_results.len()
+                                        == expected_batch.actions.len()
+                                    && execution.action_results.iter().any(|result| {
+                                        result.action_id == action.id
+                                            && result.status == mez_agent::ActionStatus::Running
+                                    })
+                                    && service
+                                        .execution_has_pending_shell_dispatch(&turn_id, execution)
+                                    && !service.agent_action_has_native_owner(&turn_id, &action.id)
+                                    && !service.agent_action_has_running_shell_transaction(
+                                        &turn_id, &action.id,
+                                    )
+                            })
+                    });
                 let _ = reply.send(retained);
                 false
             }
@@ -4469,15 +4522,27 @@ impl AsyncRuntimeSessionActor {
                     .agent_turn_executions_mut()
                     .get_mut(&turn_id)
                     .unwrap();
-                let [action] = execution
+                let live_shell_ids: std::collections::BTreeSet<_> = execution
+                    .action_results
+                    .iter()
+                    .filter(|slot| slot.action_type == "shell_command" && !slot.is_terminal())
+                    .map(|slot| slot.action_id.as_str())
+                    .collect();
+                let mut shell_actions = execution
                     .response
                     .action_batch
                     .as_mut()
                     .unwrap()
                     .actions
-                    .as_mut_slice()
-                else {
-                    panic!("expected exactly one readiness fixture action");
+                    .iter_mut()
+                    .filter(|action| {
+                        matches!(
+                            action.payload,
+                            mez_agent::AgentActionPayload::ShellCommand { .. }
+                        ) && live_shell_ids.contains(action.id.as_str())
+                    });
+                let (Some(action), None) = (shell_actions.next(), shell_actions.next()) else {
+                    panic!("expected exactly one live shell action in the readiness fixture");
                 };
                 let mez_agent::AgentActionPayload::ShellCommand {
                     command: retained, ..
@@ -5389,6 +5454,12 @@ impl AsyncRuntimeSessionActor {
                 let result = self
                     .service
                     .complete_external_action_with_retained_refusal(outcome);
+                let result = match result {
+                    Ok((true, None)) => Box::pin(self.resume_actor_search_suffix())
+                        .await
+                        .map(|()| (true, None)),
+                    result => result,
+                };
                 self.dispatch_bookkeeping_candidates();
                 let result = result.and_then(|(applied, refusal)| {
                     if let Some(error) = refusal {
@@ -5398,6 +5469,7 @@ impl AsyncRuntimeSessionActor {
                     }
                     self.queue_deferred_pane_io_side_effects_from_service()?;
                     self.queue_pending_provider_dispatch_side_effects()?;
+                    self.queue_shell_lifecycle_timer_side_effects()?;
                     Ok(ExternalActionCompletion::Applied(applied))
                 });
                 let should_notify = matches!(result, Ok(ExternalActionCompletion::Applied(_)));
@@ -5428,6 +5500,12 @@ impl AsyncRuntimeSessionActor {
                     .service
                     .complete_joined_budget_external_action(key, custody);
                 let _ = adopted.send(());
+                let result = match result {
+                    Ok((true, None)) => Box::pin(self.resume_actor_search_suffix())
+                        .await
+                        .map(|()| (true, None)),
+                    result => result,
+                };
                 self.dispatch_bookkeeping_candidates();
                 let result = result.and_then(|(applied, refusal)| {
                     if let Some(error) = refusal {
@@ -5435,6 +5513,7 @@ impl AsyncRuntimeSessionActor {
                     }
                     self.queue_deferred_pane_io_side_effects_from_service()?;
                     self.queue_pending_provider_dispatch_side_effects()?;
+                    self.queue_shell_lifecycle_timer_side_effects()?;
                     Ok(ExternalActionCompletion::Applied(applied))
                 });
                 let should_notify = matches!(result, Ok(ExternalActionCompletion::Applied(_)));

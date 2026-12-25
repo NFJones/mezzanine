@@ -402,6 +402,45 @@ fn scheduler_preserves_dependency_wait_when_requeue_admission_is_full() {
     assert_eq!(scheduler.snapshot().reacquiring, 1);
 }
 
+#[test]
+fn scheduler_blocked_requeue_preflight_preserves_ownership_under_pressure() {
+    for count_limited in [true, false] {
+        let mut scheduler = AgentScheduler::with_limits(1, 2, usize::MAX).unwrap();
+        scheduler.enqueue(work("t1", "a1", "%1")).unwrap();
+        let one_slot_bytes = scheduler.snapshot().queued_bytes;
+        assert_eq!(scheduler.start_ready().unwrap().turn_id, "t1");
+        scheduler.block_running("t1").unwrap();
+        scheduler
+            .set_queue_limits(
+                if count_limited { 1 } else { 2 },
+                if count_limited {
+                    usize::MAX
+                } else {
+                    one_slot_bytes
+                },
+            )
+            .unwrap();
+        scheduler.enqueue(work("t2", "a2", "%2")).unwrap();
+
+        let error = scheduler.check_requeue_blocked("t1").unwrap_err();
+        assert_eq!(error.kind(), SchedulerErrorKind::QueueFull);
+        assert_eq!(scheduler.snapshot().blocked, 1);
+        assert_eq!(scheduler.snapshot().queued, 1);
+        assert_eq!(scheduler.snapshot().reacquiring, 0);
+        assert_eq!(scheduler.snapshot().queued_bytes, one_slot_bytes);
+        assert_eq!(scheduler.snapshot().admission_rejections, 0);
+
+        assert_eq!(scheduler.start_ready().unwrap().turn_id, "t2");
+        scheduler.check_requeue_blocked("t1").unwrap();
+        assert_eq!(scheduler.snapshot().blocked, 1);
+        assert_eq!(scheduler.snapshot().queued, 0);
+        scheduler.requeue_blocked("t1").unwrap();
+        assert!(scheduler.start_ready().is_none());
+        scheduler.complete("t2").unwrap();
+        assert_eq!(scheduler.start_ready().unwrap().turn_id, "t1");
+    }
+}
+
 /// Verifies cancellation removes both dependency waits and queued
 /// reacquisition claims without leaking capacity or pane exclusivity.
 #[test]

@@ -75,10 +75,15 @@ The built-in DuckDuckGo profile is the credential-free default. Only the
 primary user may choose a [search profile](../configuration/reference.md#search).
 An unavailable selection fails before any HTTP request, with no fallback or
 reuse of inference credentials. This build cannot execute paid profiles.
+When search requires approval, approve the individual action. Mezzanine checks
+the original search plan and current policy before sending it. An approval does
+not carry over after the selected search plan changes.
 
-Ordinary `fetch_url` and DuckDuckGo search share bounded pooled HTTP execution
-with inference, but cannot be switched into inference SSE decoding by a remote
-content type. Truncation is observed locally, not trusted from response headers.
+Ordinary `fetch_url` shares bounded pooled HTTP execution with inference.
+Built-in DuckDuckGo search uses its own pinned HTTPS route without redirects
+or automatic retry. Neither action can be switched into inference SSE decoding
+by a remote content type. Truncation is observed locally, not trusted from
+response headers.
 At a text cap, an incomplete final UTF-8 character is omitted; invalid interior
 bytes fail. Slow progress consumers may receive only a contiguous prefix; final
 results remain authoritative. Cancellation retires the scoped forwarder/body.

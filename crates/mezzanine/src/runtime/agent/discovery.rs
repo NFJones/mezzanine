@@ -16,7 +16,7 @@ use mez_agent::{
 };
 
 use super::{
-    AgentTurnExecution, AgentTurnRecord, AgentTurnState, MezError, Result, RuntimeSessionService,
+    AgentTurnExecution, AgentTurnRecord, MezError, Result, RuntimeSessionService,
     runtime_agent_action_summary, runtime_agent_turn_state_from_action_results,
 };
 
@@ -35,7 +35,7 @@ impl RuntimeSessionService {
         turn: &AgentTurnRecord,
         execution: &mut AgentTurnExecution,
     ) -> Result<usize> {
-        if execution.terminal_state != AgentTurnState::Running {
+        if !Self::local_discovery_phase_is_eligible(execution) {
             return Ok(0);
         }
         let Some(batch) = execution.response.action_batch.clone() else {

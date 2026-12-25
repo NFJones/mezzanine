@@ -1208,6 +1208,16 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
         reply: oneshot::Sender<(Option<mez_agent::AgentTurnState>, (bool, bool))>,
     },
     #[cfg(test)]
+    SchedulerReacquiringForTests {
+        turn_id: String,
+        reply: oneshot::Sender<bool>,
+    },
+    #[cfg(test)]
+    ExternalPublicationHeldForTests {
+        key: (String, String, String),
+        reply: oneshot::Sender<bool>,
+    },
+    #[cfg(test)]
     QueuedProviderTurnsForTests { reply: oneshot::Sender<Vec<String>> },
     /// One paced observation of an existing budget-held provider source.
     PrepareHeldProviderBudgetActivity {
@@ -2235,6 +2245,8 @@ impl AsyncRuntimeRequest {
             | Self::BudgetCapabilityLiftEvidenceForTests { .. }
             | Self::BudgetTurnDeadlineForTests { .. }
             | Self::ProviderTurnStateAndOwnershipForTests { .. }
+            | Self::SchedulerReacquiringForTests { .. }
+            | Self::ExternalPublicationHeldForTests { .. }
             | Self::QueuedProviderTurnsForTests { .. }
             | Self::DeferBudgetPersistenceReofferForTests { .. }
             | Self::FillBudgetReadinessTimerLaneForTests { .. }

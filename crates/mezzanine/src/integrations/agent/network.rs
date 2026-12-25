@@ -26,15 +26,20 @@ const MAX_FETCH_URL_MAX_BYTES: usize = 256 * 1024;
 /// Timeout applied to runtime-owned network actions.
 const NETWORK_ACTION_TIMEOUT_MS: u64 = 30_000;
 
-/// Immutable web-search inputs retained while one request streams safely.
-struct WebSearchRequest<'a> {
-    query: &'a str,
-    domains: &'a [String],
-    recency_days: Option<u64>,
-    max_results: Option<u64>,
+/// Content-free observations of one locally completed search transport attempt.
+/// None means a field was not observed, not that the provider reported zero.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SearchExchangeMetrics {
+    pub(crate) elapsed_ms: u64,
+    pub(crate) status_code: Option<u16>,
+    pub(crate) body_bytes: Option<usize>,
+    pub(crate) returned_bytes: Option<usize>,
+    pub(crate) returned_results: Option<usize>,
+    pub(crate) truncated: Option<bool>,
 }
 
 /// Executes a network-backed semantic action through a runtime HTTP transport.
+#[cfg(test)]
 pub async fn execute_network_action_with_transport_async<T: AsyncProviderHttpTransport>(
     turn: &AgentTurnRecord,
     action: &AgentAction,
@@ -50,11 +55,8 @@ pub async fn execute_network_action_with_transport_async<T: AsyncProviderHttpTra
     .await
 }
 
-/// Executes a network-backed semantic action while publishing safe cumulative
-/// presentation source snapshots.
-///
-/// Progress remains presentation-only: callers retain sole authority over its
-/// attempt fencing and final action-result settlement.
+/// Adapter-only fixtures supply their own authorization and test transport.
+#[cfg(test)]
 pub async fn execute_network_action_with_transport_async_with_progress<
     T: AsyncProviderHttpTransport + ?Sized,
     F: FnMut(String) + Send,
@@ -64,29 +66,37 @@ pub async fn execute_network_action_with_transport_async_with_progress<
     transport: &T,
     on_progress: &mut F,
 ) -> Result<ActionResult> {
+    let plan = mez_agent::search::SearchRequest::from_action(action)
+        .map(|request| mez_agent::search::SearchExecutionPlan::installed_ddg(&request, 0))
+        .transpose()
+        .map_err(|error| MezError::invalid_args(error.to_string()))?;
+    execute_planned_network_action(turn, action, plan.as_ref(), transport, on_progress, None).await
+}
+
+/// Executes an admitted network action while publishing safe cumulative
+/// presentation source snapshots. Search requires a request-bound plan.
+///
+/// Progress remains presentation-only: callers retain sole authority over its
+/// attempt fencing and final action-result settlement.
+pub(crate) async fn execute_planned_network_action<
+    T: AsyncProviderHttpTransport + ?Sized,
+    F: FnMut(String) + Send,
+>(
+    turn: &AgentTurnRecord,
+    action: &AgentAction,
+    search_plan: Option<&mez_agent::search::SearchExecutionPlan>,
+    transport: &T,
+    on_progress: &mut F,
+    metrics: Option<&std::sync::OnceLock<SearchExchangeMetrics>>,
+) -> Result<ActionResult> {
     match &action.payload {
         AgentActionPayload::FetchUrl { url, max_bytes, .. } => {
             execute_fetch_url_action(turn, action, transport, url, *max_bytes, on_progress).await
         }
-        AgentActionPayload::WebSearch {
-            query,
-            domains,
-            recency_days,
-            max_results,
-        } => {
-            execute_web_search_action(
-                turn,
-                action,
-                transport,
-                WebSearchRequest {
-                    query,
-                    domains,
-                    recency_days: *recency_days,
-                    max_results: *max_results,
-                },
-                on_progress,
-            )
-            .await
+        AgentActionPayload::WebSearch { .. } => {
+            let plan = search_plan
+                .ok_or_else(|| MezError::conflict("search execution has no admitted plan"))?;
+            execute_web_search_action(turn, action, transport, plan, on_progress, metrics).await
         }
         _ => Err(MezError::invalid_args(
             "network executor requires a network-backed action",
@@ -188,27 +198,85 @@ async fn execute_web_search_action<T: AsyncProviderHttpTransport + ?Sized>(
     turn: &AgentTurnRecord,
     action: &AgentAction,
     transport: &T,
-    request: WebSearchRequest<'_>,
+    plan: &mez_agent::search::SearchExecutionPlan,
     on_progress: &mut (impl FnMut(String) + Send),
+    metrics: Option<&std::sync::OnceLock<SearchExchangeMetrics>>,
 ) -> Result<ActionResult> {
-    let request = mez_agent::search::SearchRequest {
-        query: request.query.to_string(),
-        domains: request.domains.to_vec(),
-        recency_days: request.recency_days,
-        max_results: request.max_results,
+    let request = mez_agent::search::SearchRequest::from_action(action)
+        .ok_or_else(|| MezError::invalid_args("search execution requires a search action"))?;
+    let url = plan
+        .ddg_url(&request)
+        .map_err(|_| MezError::conflict("search request does not match the admitted plan"))?;
+    let evidence = plan
+        .public_evidence()
+        .map_err(|error| MezError::invalid_state(error.to_string()))?;
+    let structured = |response: serde_json::Value| {
+        serde_json::json!({
+            "kind": action.action_type(),
+            "search_plan": evidence,
+            "approval": null,
+            "response": response,
+        })
+        .to_string()
     };
-    let url = request.legacy_ddg_url();
-    let full_query = request.legacy_ddg_full_query();
-    let response = match super::search::execute_legacy_ddg(transport, &request, on_progress).await {
+    let failure = |code, message: String, response| -> Result<ActionResult> {
+        let mut result = ActionResult::failed(turn, action, ActionStatus::Failed, code, message)?;
+        result.structured_content_json = Some(structured(response));
+        Ok(result)
+    };
+    let started = std::time::Instant::now();
+    let exchange =
+        super::search::execute_legacy_ddg(transport, &request, &url, plan.limits(), on_progress)
+            .await;
+    if let Some(metrics) = metrics {
+        use super::search::SearchExchangeError;
+        let mut observation = SearchExchangeMetrics {
+            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            status_code: None,
+            body_bytes: None,
+            returned_bytes: None,
+            returned_results: None,
+            truncated: None,
+        };
+        match &exchange {
+            Ok(response) => {
+                observation.status_code = Some(response.status_code);
+                observation.body_bytes = Some(response.body_bytes);
+                observation.returned_bytes = Some(response.returned_bytes);
+                observation.returned_results = Some(response.result.hits.len());
+                observation.truncated = Some(response.result.truncated);
+            }
+            Err(SearchExchangeError::Http {
+                status_code,
+                body_bytes,
+            }) => {
+                observation.status_code = Some(*status_code);
+                observation.body_bytes = Some(*body_bytes);
+            }
+            Err(SearchExchangeError::Unusable {
+                status_code,
+                body_bytes,
+                returned_bytes,
+                html_truncated,
+                ..
+            }) => {
+                observation.status_code = Some(*status_code);
+                observation.body_bytes = Some(*body_bytes);
+                observation.returned_bytes = Some(*returned_bytes);
+                observation.truncated = Some(*html_truncated);
+            }
+            Err(SearchExchangeError::Transport(_)) => {}
+        }
+        // This publication is exchange evidence, never an actor settlement.
+        let _ = metrics.set(observation);
+    }
+    let response = match exchange {
         Ok(response) => response,
         Err(super::search::SearchExchangeError::Transport(error)) => {
-            return network_action_failure(
-                turn,
-                action,
+            return failure(
                 "network_request_failed",
-                error.message().to_string(),
+                "web search did not complete its HTTP exchange".to_string(),
                 serde_json::json!({
-                    "url": url,
                     "error_kind": format!("{:?}", error.kind())
                 }),
             );
@@ -217,12 +285,10 @@ async fn execute_web_search_action<T: AsyncProviderHttpTransport + ?Sized>(
             status_code,
             body_bytes,
         }) => {
-            return network_action_failure(
-                turn,
-                action,
+            return failure(
                 "network_http_error",
                 format!("web search returned HTTP {status_code}"),
-                serde_json::json!({ "url": url, "status_code": status_code, "body_bytes": body_bytes }),
+                serde_json::json!({ "status_code": status_code, "body_bytes": body_bytes }),
             );
         }
         Err(super::search::SearchExchangeError::Unusable {
@@ -232,13 +298,10 @@ async fn execute_web_search_action<T: AsyncProviderHttpTransport + ?Sized>(
             html_truncated,
             outcome,
         }) => {
-            return network_action_failure(
-                turn,
-                action,
+            return failure(
                 "network_search_unusable_response",
-                "web search provider did not supply usable completed results; use an available source or report this limitation rather than treating it as zero results",
+                "web search provider did not supply usable completed results; use an available source or report this limitation rather than treating it as zero results".to_string(),
                 serde_json::json!({
-                    "url": url,
                     "status_code": status_code,
                     "body_bytes": body_bytes,
                     "returned_bytes": returned_bytes,
@@ -259,12 +322,7 @@ async fn execute_web_search_action<T: AsyncProviderHttpTransport + ?Sized>(
     if request.recency_days.is_some() {
         content.push_str("\n[mez: recency filtering is best-effort for this backend]");
     }
-    let structured = network_action_structured_content_json(
-        action,
-        serde_json::Value::Null,
-        serde_json::json!({
-            "query": request.query,
-            "full_query": full_query,
+    let structured = structured(serde_json::json!({
             "status_code": response.status_code,
             "body_bytes": response.body_bytes,
             "returned_bytes": response.returned_bytes,
@@ -273,8 +331,7 @@ async fn execute_web_search_action<T: AsyncProviderHttpTransport + ?Sized>(
             "returned_results": response.result.hits.len(),
             "max_results": response.result.effective_count,
             "recency_days": request.recency_days
-        }),
-    )?;
+    }));
     Ok(ActionResult::succeeded(
         turn,
         action,

@@ -143,6 +143,46 @@ redirect_rows! {
     inference_redirect_308_never_issues_hidden_exchanges: 308,
 }
 
+/// A live ordinary-fetch client must not lend its redirect policy to search.
+#[tokio::test]
+async fn search_keeps_fixed_destination_after_fetch_pool_warmup() {
+    check_exchange(302, false, false).await;
+    let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_url = format!("http://{}/target", target.local_addr().unwrap());
+    let source = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let request = ProviderHttpRequest {
+        method: "GET".into(),
+        url: format!("http://{}/search", source.local_addr().unwrap()),
+        headers: BTreeMap::new(),
+        body: String::new(),
+        timeouts: ProviderHttpTimeouts::from_total(1_000),
+        max_response_bytes: Some(4096),
+    };
+    let (completed, completion) = tokio::sync::oneshot::channel();
+    let serve = async {
+        let (mut socket, _) = source.accept().await.unwrap();
+        read_request(&mut socket).await;
+        socket.write_all(format!(
+            "HTTP/1.1 302 Found\r\nLocation: {target_url}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        ).as_bytes()).await.unwrap();
+    };
+    let search = async {
+        let mut observer = |_| Box::pin(async {}) as Pin<Box<dyn Future<Output = ()> + Send>>;
+        let response = ReqwestProviderHttpTransport
+            .send_search_async_with_body_chunks(&request, &mut observer)
+            .await;
+        let _ = completed.send(());
+        response.unwrap()
+    };
+    let (_, exchange, extra) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(serve, search, observe_target(target, completion))
+    })
+    .await
+    .expect("search redirect fixture watchdog");
+    assert_eq!(exchange.response.status_code, 302);
+    assert_eq!(extra, 0);
+}
+
 #[tokio::test]
 async fn target_observation_counts_exchange_after_primary_completion() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

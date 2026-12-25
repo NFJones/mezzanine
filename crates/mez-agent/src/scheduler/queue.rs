@@ -184,22 +184,34 @@ impl AgentScheduler {
     /// The turn re-enters the normal ready queue while a private claim keeps
     /// its agent and pane exclusive until it starts or is cancelled.
     pub fn requeue_blocked(&mut self, turn_id: &str) -> SchedulerResult<ScheduledWork> {
-        let work =
-            self.blocked.get(turn_id).cloned().ok_or_else(|| {
-                SchedulerError::new(SchedulerErrorKind::NotFound, "turn not found")
-            })?;
-        let scheduled = ScheduledWork {
+        let scheduled = self.blocked_requeue_work(turn_id)?;
+        self.ensure_queue_capacity(&scheduled)?;
+        let work = self
+            .blocked
+            .remove(turn_id)
+            .expect("validated blocked work");
+        self.reacquiring.insert(turn_id.to_string(), work);
+        self.insert_queued(scheduled.clone(), SchedulerTurnState::Reacquiring);
+        Ok(scheduled)
+    }
+
+    /// Preflights requeue without changing ownership, queue order or metrics.
+    pub fn check_requeue_blocked(&self, turn_id: &str) -> SchedulerResult<()> {
+        self.check_queue_capacity(&self.blocked_requeue_work(turn_id)?)
+    }
+
+    fn blocked_requeue_work(&self, turn_id: &str) -> SchedulerResult<ScheduledWork> {
+        let work = self
+            .blocked
+            .get(turn_id)
+            .ok_or_else(|| SchedulerError::new(SchedulerErrorKind::NotFound, "turn not found"))?;
+        Ok(ScheduledWork {
             turn_id: work.turn_id.clone(),
             conversation_id: work.conversation_id.clone(),
             agent_id: work.agent_id.clone(),
             pane_id: work.pane_id.clone(),
             kind: work.kind,
-        };
-        self.ensure_queue_capacity(&scheduled)?;
-        self.blocked.remove(turn_id);
-        self.reacquiring.insert(turn_id.to_string(), work);
-        self.insert_queued(scheduled.clone(), SchedulerTurnState::Reacquiring);
-        Ok(scheduled)
+        })
     }
 
     /// Moves a running parent into dependency-waiting state and releases its
@@ -523,11 +535,18 @@ impl AgentScheduler {
     }
 
     fn ensure_queue_capacity(&mut self, work: &ScheduledWork) -> SchedulerResult<()> {
+        let result = self.check_queue_capacity(work);
+        if result.is_err() {
+            self.admission_rejections = self.admission_rejections.saturating_add(1);
+        }
+        result
+    }
+
+    fn check_queue_capacity(&self, work: &ScheduledWork) -> SchedulerResult<()> {
         let estimated_bytes = estimated_work_bytes(work);
         if self.queued.len() >= self.max_queued_turns
             || self.queued_bytes.saturating_add(estimated_bytes) > self.max_queued_bytes
         {
-            self.admission_rejections = self.admission_rejections.saturating_add(1);
             return Err(SchedulerError::queue_full(
                 "scheduler queue admission limit exceeded",
             ));

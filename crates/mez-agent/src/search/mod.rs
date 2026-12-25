@@ -92,10 +92,10 @@ impl fmt::Debug for SearchIdentity {
     }
 }
 
-/// Optional future configuration identity; absent on the implicit DDG path.
+/// Configuration identity for a runtime-bound search effect.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
 pub struct SearchPlanBinding {
-    /// Explicit future profile name, not a user URL template.
+    /// Selected profile name, not a user URL template.
     pub profile: Option<SearchIdentity>,
     /// Immutable configuration revision, never a fabricated epoch.
     pub config_revision: Option<SearchIdentity>,
@@ -221,6 +221,25 @@ impl fmt::Debug for SearchRequest {
 }
 
 impl SearchRequest {
+    /// Copies provider-neutral request facts from a validated search action.
+    pub fn from_action(action: &crate::AgentAction) -> Option<Self> {
+        let crate::AgentActionPayload::WebSearch {
+            query,
+            domains,
+            recency_days,
+            max_results,
+        } = &action.payload
+        else {
+            return None;
+        };
+        Some(Self {
+            query: query.clone(),
+            domains: domains.clone(),
+            recency_days: *recency_days,
+            max_results: *max_results,
+        })
+    }
+
     /// Preserves the exact ordered legacy ` site:` conjunction, with no strict
     /// hostname validation or recency transformation during extraction.
     pub fn legacy_ddg_full_query(&self) -> String {
@@ -249,6 +268,13 @@ impl SearchRequest {
 /// SHA256 identity of canonical request/filter or complete plan values.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SearchDigest(String);
+
+impl SearchDigest {
+    /// Returns the hex digest without exposing the underlying request text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
 
 /// Immutable, secret-free effect description. No approval/config/auth I/O.
 #[derive(Clone, PartialEq, Eq, Serialize)]
@@ -289,9 +315,43 @@ impl SearchExecutionPlan {
     pub fn digest(&self) -> Result<SearchDigest, SearchError> {
         digest(self)
     }
+
+    /// Projects only the immutable, non-secret plan identity needed by result
+    /// and audit consumers. Credential bindings and request text are omitted.
+    pub fn public_evidence(&self) -> Result<serde_json::Value, SearchError> {
+        Ok(serde_json::json!({
+            "backend": self.backend,
+            "profile": self.binding.profile,
+            "mode": self.mode,
+            "endpoint": self.endpoint.url(),
+            "plan_digest": self.digest()?,
+            "request_digest": self.request_digest,
+        }))
+    }
+
     /// Effective immutable limits for this effect.
     pub const fn limits(&self) -> SearchLimits {
         self.limits
+    }
+
+    /// Binds the no-key built-in backend to the installed selection epoch.
+    pub fn installed_ddg(request: &SearchRequest, revision: u64) -> Result<Self, SearchError> {
+        let mut plan = Self::legacy_ddg(request)?;
+        plan.binding.profile = Some(SearchIdentity::new("duckduckgo")?);
+        plan.binding.config_revision = Some(SearchIdentity::new(&revision.to_string())?);
+        Ok(plan)
+    }
+
+    /// Returns the original legacy URL only for the exact planned request.
+    pub fn ddg_url(&self, request: &SearchRequest) -> Result<String, SearchError> {
+        if self.endpoint != FixedSearchEndpoint::DuckDuckGoHtml
+            || self.backend != SearchBackend::DuckDuckGo
+            || self.mode != SearchMode::Web
+            || self.request_digest != request.digest()?
+        {
+            return Err(SearchError::InvalidRequest);
+        }
+        Ok(request.legacy_ddg_url())
     }
 }
 

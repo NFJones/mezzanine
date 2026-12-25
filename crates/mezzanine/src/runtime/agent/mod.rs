@@ -44,12 +44,11 @@ use super::{
     SubagentWaitPolicy, TaskResultPayload, TaskState, TaskStatusPayload, TranscriptEntry,
     TranscriptRole, assemble_model_request, current_unix_millis, current_unix_seconds,
     decode_shell_output_transport_with_diagnostics, discover_project_root, exact_command_sha256,
-    execute_mcp_action_through_runtime_async, execute_network_action_with_transport_async,
-    json_escape, local_action_plan, network_action_plan, next_transcript_sequence,
-    runtime_agent_turn_duration_display, runtime_agent_turn_start_hook_payload,
-    runtime_agent_turn_state_from_action_results, runtime_agent_turn_state_name,
-    runtime_apply_persisted_config_mutation_batch, runtime_blocked_approval_request,
-    runtime_cooperation_mode, runtime_cooperation_mode_name,
+    execute_mcp_action_through_runtime_async, json_escape, local_action_plan, network_action_plan,
+    next_transcript_sequence, runtime_agent_turn_duration_display,
+    runtime_agent_turn_start_hook_payload, runtime_agent_turn_state_from_action_results,
+    runtime_agent_turn_state_name, runtime_apply_persisted_config_mutation_batch,
+    runtime_blocked_approval_request, runtime_cooperation_mode, runtime_cooperation_mode_name,
     runtime_execution_ready_for_provider_continuation, runtime_hook_event_name,
     runtime_marker_for_action, runtime_mcp_error_code, runtime_message_recipient,
     runtime_message_scope, runtime_mezzanine_error_code, runtime_pane_by_id,
@@ -284,6 +283,7 @@ mod persistence_custody;
 mod provider_context;
 mod provider_execution;
 mod provider_failure;
+pub(super) use provider_execution::SearchSuffixWorkspace;
 pub(crate) use provider_execution::execute_agent_provider_persistence_work;
 pub(crate) use provider_execution::{
     ProviderFailureRecoveryDecision, decide_provider_failure_recovery,
@@ -595,6 +595,8 @@ pub(crate) struct RuntimeAgentComponent {
     /// Earlier original metadata-family source, sharing the persistence lane,
     /// not a second queue or a cache from which work can be reconstructed.
     retained_metadata_continuations: BTreeMap<String, provider_execution::MetadataContinuation>,
+    /// The original post-MCP suffix parked by a mixed search approval.
+    retained_search_suffixes: BTreeMap<String, Box<provider_execution::RetainedSearchSuffix>>,
     /// Pre-shell hooks already completed for an action.
     agent_pre_shell_hook_completions: BTreeSet<RuntimeAgentPreShellHookCompletion>,
     /// Effective provider model profile retained for each active turn.
@@ -936,6 +938,12 @@ pub(crate) struct RuntimeAgentComponent {
     /// Test-only one-shot approval publication failure after accepted send paint.
     #[cfg(test)]
     fail_next_approved_message_late_publication: bool,
+    /// Test-only refusal of the first publication attempt after an accepted denial.
+    #[cfg(test)]
+    fail_next_search_pane_denial_publication: bool,
+    /// Holds the fixture's external publication until its pane denial is accepted.
+    #[cfg(test)]
+    defer_external_publication_until_pane_denial_for_tests: Option<String>,
     /// Test-only one-shot failure injected before receiver presentation work.
     #[cfg(test)]
     fail_next_received_peer_message_presentation: bool,

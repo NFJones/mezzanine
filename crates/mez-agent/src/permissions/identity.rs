@@ -86,6 +86,11 @@ pub trait PermissionPlanning: Send + Sync {
     /// the original shell-shaped policy command.
     fn evaluate_command_structured(&self, command: &str) -> super::PermissionEvaluation;
 
+    /// Evaluates a search's classifier-only command, preserving explicit denies.
+    fn evaluate_search_command(&self, command: &str) -> super::PermissionEvaluation {
+        self.evaluate_command_structured(command)
+    }
+
     /// Returns the shell classification whose grammar is used for command
     /// analysis and whose executable will receive the authorized source.
     fn shell_classification(&self) -> &str {
@@ -102,6 +107,11 @@ pub trait PermissionPlanning: Send + Sync {
 
     /// Returns whether the product currently bypasses fresh approvals.
     fn approval_bypass(&self) -> bool;
+
+    /// Installed built-in search revision, or no executable search selection.
+    fn builtin_search_revision(&self) -> Option<u64> {
+        None
+    }
 
     /// Returns whether prompting local actions may proceed to a configured
     /// sandbox before requesting user approval.

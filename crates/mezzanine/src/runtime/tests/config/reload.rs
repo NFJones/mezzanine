@@ -113,6 +113,7 @@ fn runtime_direct_reload_replays_only_the_final_search_outcome() {
     };
 
     assert!(service.integration.legacy_search_available());
+    let original_search_revision = service.integration.search_registry_revision();
     fs::write(
         &path,
         format!(
@@ -124,6 +125,8 @@ fn runtime_direct_reload_replays_only_the_final_search_outcome() {
     assert!(accepted.contains(r#""applied":true"#), "{accepted}");
     assert!(!service.integration.legacy_search_available());
     let generation = service.session.config_generation;
+    let accepted_search_revision = service.integration.search_registry_revision();
+    assert_eq!(accepted_search_revision, original_search_revision + 1);
 
     fs::create_dir(&blocked).unwrap();
     let updated =
@@ -143,10 +146,18 @@ fn runtime_direct_reload_replays_only_the_final_search_outcome() {
     assert!(!service.integration.legacy_search_available());
     assert_eq!(reload(&mut service, "refused"), refused);
     assert!(!service.integration.legacy_search_available());
+    assert_eq!(
+        service.integration.search_registry_revision(),
+        accepted_search_revision
+    );
 
     let recovered = reload(&mut service, "recovered");
     assert!(recovered.contains(r#""applied":true"#), "{recovered}");
     assert!(service.integration.legacy_search_available());
+    assert_eq!(
+        service.integration.search_registry_revision(),
+        accepted_search_revision + 1
+    );
     fs::remove_dir_all(root).unwrap();
 }
 

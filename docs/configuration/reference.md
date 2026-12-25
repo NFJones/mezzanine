@@ -239,8 +239,10 @@ session sees the new selection after a successful configuration reload.
 
 Only the built-in DuckDuckGo profile is executable in this build. Selecting a
 named profile does not activate it: search fails before any request is sent
-and does not fall back. Paid adapters and binding to an approved request are
-separate work.
+and does not fall back. A successful change of search selection applies to new
+searches; a pending approval cannot be used to send its search to the new
+profile. Submit a new search if the old plan is no longer current. Paid adapters
+are not enabled by this configuration support.
 
 ### Top-level fields
 

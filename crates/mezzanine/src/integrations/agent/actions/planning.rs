@@ -14,7 +14,7 @@ use mez_agent::{ActionPlanningInput, network_action_plan, subagent_action_scope_
 
 impl<'a, P> AgentTurnRunner<'a, P> {
     /// Plans one initial action result from product-owned policy facts.
-    pub(super) fn plan_action_result(
+    pub(crate) fn plan_action_result(
         &self,
         turn: &AgentTurnRecord,
         action: &AgentAction,
@@ -54,7 +54,40 @@ impl<'a, P> AgentTurnRunner<'a, P> {
             .map_err(|error| MezError::invalid_state(error.message()));
         }
         let local_plan = local_action_plan(action)?;
-        let network_plan = network_action_plan(action);
+        let (network_plan, search_plan) = if let AgentActionPayload::WebSearch {
+            query,
+            domains,
+            recency_days,
+            max_results,
+        } = &action.payload
+        {
+            let Some(revision) = self.permissions.builtin_search_revision() else {
+                // The network reducer settles this unbound slot locally. A
+                // terminal failure here would suppress runnable siblings in
+                // the same batch before the reducer can offer their work.
+                return Ok(ActionResult::running(turn, action, Vec::new(), None));
+            };
+            let request = mez_agent::search::SearchRequest {
+                query: query.clone(),
+                domains: domains.clone(),
+                recency_days: *recency_days,
+                max_results: *max_results,
+            };
+            let plan = mez_agent::search::SearchExecutionPlan::installed_ddg(&request, revision)
+                .map_err(|error| MezError::invalid_args(error.to_string()))?;
+            let url = plan
+                .ddg_url(&request)
+                .map_err(|error| MezError::invalid_args(error.to_string()))?;
+            (
+                Some(mez_agent::NetworkActionPlan {
+                    summary: format!("I’ll search the web for `{query}`."),
+                    policy_command: format!("curl {}", mez_agent::shell_quote(&url)),
+                }),
+                Some(plan),
+            )
+        } else {
+            (network_action_plan(action), None)
+        };
         let subagent_scope_risk = match (self.subagent_scope, local_plan.as_ref()) {
             (Some(scope), Some(plan)) => subagent_action_scope_violation(
                 self.subagent_scope_enforcement,
@@ -71,8 +104,15 @@ impl<'a, P> AgentTurnRunner<'a, P> {
                 .evaluate_command_structured(&plan.policy_command)
         });
         let network_permission_evaluation = network_plan.as_ref().map(|plan| {
-            self.permissions
-                .evaluate_command_structured(&plan.policy_command)
+            let mut evaluation = if search_plan.is_some() {
+                self.permissions
+                    .evaluate_search_command(&plan.policy_command)
+            } else {
+                self.permissions
+                    .evaluate_command_structured(&plan.policy_command)
+            };
+            evaluation.search_plan = search_plan.map(Box::new);
+            evaluation
         });
         let mcp_approval_required = match &action.payload {
             AgentActionPayload::McpCall { server, tool, .. } => {

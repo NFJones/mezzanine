@@ -6894,6 +6894,7 @@ migration. A validated edit MUST compare the primary file against the bytes
 or absence observed when planning before publishing. A running session MUST
 keep its installed search registry until configuration is successfully applied;
 a failed or stale reload MUST NOT install its candidate registry.
+Registry validation and publication MUST NOT resolve credentials or issue HTTP.
 
 The `91 -> 92` migration MUST remove every authored
 `frames.window.pills.<name>.style` leaf while preserving all other window-pill
@@ -13023,7 +13024,13 @@ payload validation failures, and subagent spawn validation failures. Deferred
 `fetch_url` and `web_search` failures MUST wait for still-running siblings to
 settle before bounded correction; settled successful siblings and the failed
 network result MUST reach model context once, without dispatching either action
-again. A warning emitted before correction admission MUST NOT claim the model
+again. When an original local suffix of a search batch must settle before a
+dependent pane approval, it MUST leave that approval pending. If another shell
+action, spawn, or configuration change in that suffix cannot run before the pane
+decision without a dependency cycle, the runtime MUST report the unstarted action as a failure and
+ask the model to submit it separately, rather than issuing it. This does not
+authorize discarding an already-issued sibling or its result.
+A warning emitted before correction admission MUST NOT claim the model
 has already received the result. Non-zero `shell_command` exits are ordinary
 command results rather than semantic-action failures, and `apply_patch`
 failures are patch-context recovery rather than bounded retry events:
@@ -13760,9 +13767,13 @@ the shared strict normalizer requires the trusted adapter's existing URL parser,
 not a configurable plugin. `network` remains the semantic-action bridge over
 the existing runtime HTTP port. Search plan identities are secret-free effect
 descriptions, NOT approval receipts. Backend/profile/mode, fixed endpoint,
-request/filter digest, effective bounds and optional revision/logical credential
-binding MUST be captured by future approved plans; the implicit default has no
-configuration revision or credential binding. This contract alone MUST NOT
+request/filter digest, effective bounds, installed search revision, and any
+logical credential binding MUST be captured by the admitted plan. The built-in
+default has no credential binding. Approval applies only to that action and
+plan, not a persistent rule. Dispatch MUST recheck current policy and the
+original plan before I/O; explicit deny wins, and a stale plan MUST NOT retarget
+to the newly selected backend. An already issued exchange retains its original
+plan. This contract alone MUST NOT
 activate paid providers, retries, fallback, pagination, hidden page fetches,
 caching, deepening or generated answers. Required compact MAAP remains query-only.
 

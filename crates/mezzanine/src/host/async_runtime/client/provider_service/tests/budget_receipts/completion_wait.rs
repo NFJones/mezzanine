@@ -67,6 +67,65 @@ async fn budget_completed_response_approved_ready_pane_issues_once_after_lift() 
     Box::pin(qualify(CompletionCase::PaneApprovalReady)).await;
 }
 
+/// A dependent pane approval must not strand its search prerequisite. A
+/// failed search must not retire the original, still-authorizable pane writer.
+#[tokio::test]
+async fn budget_completed_response_failed_search_preserves_dependent_pane_writer() {
+    Box::pin(qualify(CompletionCase::SearchWithPaneApproval)).await;
+}
+
+/// A successful search releases the parked issue query, not the pane writer.
+#[tokio::test]
+async fn budget_completed_response_successful_search_releases_dependent_issue_query() {
+    Box::pin(qualify(CompletionCase::SuccessfulSearchWithPaneApproval)).await;
+}
+
+/// No delegation starts while a sibling requires the dependent pane writer.
+#[tokio::test]
+async fn budget_completed_response_search_spawn_conflict_preserves_pane_approval() {
+    Box::pin(qualify(CompletionCase::SearchSpawnConflictWithPaneApproval)).await;
+}
+
+#[tokio::test]
+async fn budget_completed_response_failed_search_settles_unissued_spawn() {
+    Box::pin(qualify(
+        CompletionCase::FailedSearchWithSpawnAndPaneApproval,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn budget_completed_response_search_shell_conflict_preserves_pane_approval() {
+    Box::pin(qualify(CompletionCase::SearchShellConflictWithPaneApproval)).await;
+}
+
+#[tokio::test]
+async fn budget_completed_response_search_pane_denial_settles_without_capacity() {
+    Box::pin(qualify(CompletionCase::SearchWithPaneDenial)).await;
+}
+
+#[tokio::test]
+async fn budget_completed_response_search_pane_denial_preserves_failed_search() {
+    Box::pin(qualify(CompletionCase::FailedSearchWithPaneDenial)).await;
+}
+
+#[tokio::test]
+async fn budget_completed_response_search_pane_denial_retains_applied_audit_failure() {
+    Box::pin(qualify(CompletionCase::SearchPaneDenialAuditRefusal)).await;
+}
+
+/// A failed memory worker cannot strand a later unstarted issue query.
+#[tokio::test]
+async fn budget_completed_response_search_local_failure_preserves_pane_approval() {
+    Box::pin(qualify(CompletionCase::SearchLocalFailureWithPaneApproval)).await;
+}
+
+/// A locally refused search still publishes its result before pane redirect.
+#[tokio::test]
+async fn budget_completed_response_unavailable_search_then_pane_redirect_corrects() {
+    Box::pin(qualify(CompletionCase::UnavailableSearchWithPaneRedirect)).await;
+}
+
 /// Disconnecting the original decider must revoke an unissued workload.
 #[tokio::test]
 async fn budget_completed_response_approved_ready_pane_refuses_detached_decider() {
@@ -228,7 +287,7 @@ async fn assert_approved_ready_pane_transfer(
     handle: &crate::host::async_runtime::AsyncRuntimeSessionHandle,
     instance: &crate::runtime::PaneProcessInstance,
     turn: &str,
-) {
+) -> String {
     handle
         .finish_changed_budget_readiness_action_for_tests(turn)
         .await
@@ -283,6 +342,143 @@ async fn assert_approved_ready_pane_transfer(
             ))
             .count(),
         1
+    );
+    marker.to_owned()
+}
+
+/// Return the exact issued callback without delivering wrapper bytes to the PTY.
+async fn assert_mixed_pane_correction(
+    handle: &crate::host::async_runtime::AsyncRuntimeSessionHandle,
+    instance: &crate::runtime::PaneProcessInstance,
+    agent: AgentId,
+    turn: &str,
+    marker: String,
+    mode: CompletionCase,
+) {
+    let mut failed = RuntimeEventBatch::new();
+    failed.push(RuntimeEvent::PaneProcess {
+        instance: instance.clone(),
+        event: crate::runtime::PaneProcessEvent::ShellTransactionWriteFailed {
+            marker,
+            error: "offline mixed pane write failure".into(),
+        },
+    });
+    assert_eq!(
+        handle
+            .submit_runtime_events(failed.clone())
+            .await
+            .unwrap()
+            .applied,
+        1
+    );
+    assert_eq!(
+        handle.submit_runtime_events(failed).await.unwrap().applied,
+        0
+    );
+    if mode == CompletionCase::SearchLocalFailureWithPaneApproval {
+        // Disabled memory is not model-correctable even alongside a pane error.
+        settle_external_fixture_bookkeeping(handle).await.unwrap();
+        assert!(!handle.agent_turn_is_running(turn).await.unwrap());
+        assert!(
+            handle
+                .claim_configured_agent_provider_task(agent, turn.to_owned())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    } else {
+        assert_mixed_correction_results(handle, agent, turn, mode).await;
+    }
+}
+
+async fn assert_mixed_correction_results(
+    handle: &crate::host::async_runtime::AsyncRuntimeSessionHandle,
+    agent: AgentId,
+    turn: &str,
+    mode: CompletionCase,
+) {
+    settle_external_fixture_bookkeeping(handle).await.unwrap();
+    let correction = handle
+        .claim_configured_agent_provider_task(agent, turn.to_owned())
+        .await
+        .unwrap()
+        .expect("all original slots must reach same-turn correction");
+    assert_eq!(correction.turn.turn_id, turn);
+    let context = correction.context.durable();
+    let mut ids = std::collections::BTreeSet::new();
+    let mut slots = Vec::new();
+    for block in context
+        .blocks()
+        .iter()
+        .filter(|block| block.source == mez_agent::ContextSourceKind::ActionResult)
+    {
+        let mut lines = block.content.lines();
+        let header = lines.next().unwrap();
+        let fields = header
+            .strip_prefix("[action_result ")
+            .unwrap()
+            .strip_suffix(']')
+            .unwrap();
+        let fields = fields.split_whitespace().collect::<Vec<_>>();
+        let [id, kind, status] = fields.as_slice() else {
+            panic!("invalid result header: {header}")
+        };
+        assert!(ids.insert(*id), "duplicate result for slot {id}");
+        assert_eq!(block.label, format!("action result {id}"));
+        slots.push((
+            *kind,
+            *status,
+            lines.find(|line| line.starts_with("error: ")),
+        ));
+    }
+    let absent = mode == CompletionCase::UnavailableSearchWithPaneRedirect;
+    let failed_spawn = mode == CompletionCase::FailedSearchWithSpawnAndPaneApproval;
+    let failed_search = absent || failed_spawn || mode == CompletionCase::SearchWithPaneApproval;
+    let spawn = failed_spawn || mode == CompletionCase::SearchSpawnConflictWithPaneApproval;
+    let shell = mode == CompletionCase::SearchShellConflictWithPaneApproval;
+    let mut expected = vec![(
+        "web_search",
+        if failed_search { "failed" } else { "succeeded" },
+    )];
+    if failed_spawn {
+        expected.push(("spawn_agent", "cancelled"));
+        assert!(slots.contains(&("spawn_agent", "cancelled", Some("error: action_abandoned_not_started action was not started because another action in the same batch failed"))));
+    } else if spawn {
+        expected.push(("spawn_agent", "failed"));
+        assert!(slots.contains(&("spawn_agent", "failed", Some("error: invalid_params submit spawn_agent separately from a search batch awaiting pane approval"))));
+    } else if !shell {
+        expected.push((
+            "issue_query",
+            if failed_search {
+                "cancelled"
+            } else {
+                "succeeded"
+            },
+        ));
+    }
+    if shell {
+        expected.push(("shell_command", "failed"));
+        assert!(slots.contains(&("shell_command", "failed", Some("error: search_pane_sibling_not_started submit shell work separately from a search batch awaiting a dependent pane approval"))));
+    }
+    // Redirect settles the approval successfully without transferring a writer.
+    expected.push(("shell_command", if absent { "succeeded" } else { "failed" }));
+    let mut actual = slots
+        .iter()
+        .map(|&(kind, status, _)| (kind, status))
+        .collect::<Vec<_>>();
+    actual.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(actual, expected, "original settlement: {slots:?}");
+    let witness = if absent {
+        "search_profile_unavailable"
+    } else {
+        "offline mixed pane write failure"
+    };
+    assert!(
+        slots
+            .iter()
+            .any(|(_, _, error)| error.is_some_and(|error| error.contains(witness))),
+        "missing {witness}: {slots:?}"
     );
 }
 
@@ -1393,6 +1589,16 @@ enum CompletionCase {
     PaneCapability,
     PaneApproval,
     PaneApprovalReady,
+    SearchWithPaneApproval,
+    SuccessfulSearchWithPaneApproval,
+    SearchSpawnConflictWithPaneApproval,
+    FailedSearchWithSpawnAndPaneApproval,
+    SearchShellConflictWithPaneApproval,
+    SearchWithPaneDenial,
+    FailedSearchWithPaneDenial,
+    SearchPaneDenialAuditRefusal,
+    SearchLocalFailureWithPaneApproval,
+    UnavailableSearchWithPaneRedirect,
     PaneApprovalDetached,
     PaneApprovalReplacement,
     PaneApprovalDirectoryChanged,
@@ -1459,6 +1665,35 @@ async fn settle_external_fixture_bookkeeping(
 }
 
 const FIXTURE_BOOKKEEPING_DRAIN_LIMIT: usize = 64;
+
+/// Drive the actual writer until the terminal result reaches disk. Scheduler
+/// settlement only transfers archive custody; it does not acknowledge an append.
+async fn wait_for_denial_archive(
+    handle: &AsyncRuntimeSessionHandle,
+    archive: &crate::storage::transcript::AgentTranscriptStore,
+    conversation: &str,
+    turn: &str,
+) -> std::result::Result<(), String> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            settle_external_fixture_bookkeeping(handle)
+                .await
+                .map_err(|error| error.to_string())?;
+            let rows = archive.inspect(conversation).map_err(|error| error.to_string())?;
+            if rows.iter().any(|row| {
+                row.conversation_id == conversation && row.turn_id == turn
+                    && matches!(mez_agent::TranscriptContextEvent::from_transcript_content(&row.content),
+                        Some(mez_agent::TranscriptContextEvent::ExecutionBlock {
+                            source: mez_agent::ContextSourceKind::ActionResult, content, ..
+                        }) if content.lines().any(|line| line.starts_with("error: approval_disapproved ")))
+            }) {
+                return Ok(());
+            }
+        }
+    })
+    .await
+    .map_err(|_| "original pane denial did not reach durable transcript".to_owned())?
+}
 
 async fn run_fixture_bookkeeping(
     handle: &AsyncRuntimeSessionHandle,
@@ -1649,7 +1884,7 @@ async fn qualify_search_claim(
     store: &crate::storage::token_usage::TokenUsageStore,
     turn: &str,
     action: &str,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<crate::runtime::RuntimeApprovedExternalActionDispatch, String> {
     super::remember_retirement::publish_policy(
         store,
         "search-claim-equality",
@@ -1692,13 +1927,459 @@ async fn qualify_search_claim(
     {
         return Err("web search claim did not transfer the exact original offer once".to_owned());
     }
-    Ok(())
+    Ok(dispatch)
 }
 
 fn is_original_search(payload: &mez_agent::AgentActionPayload) -> bool {
     matches!(payload, mez_agent::AgentActionPayload::WebSearch {
         query, domains, recency_days: None, max_results: None,
     } if query == "original budget fixture" && domains.is_empty())
+}
+
+struct PaneSearchTransport(Arc<AtomicUsize>, bool);
+
+impl crate::integrations::http::AsyncProviderHttpTransport for PaneSearchTransport {
+    fn send_async<'a>(
+        &'a self,
+        _request: &'a mez_agent::ProviderHttpRequest,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = mez_agent::ProviderHttpResult<mez_agent::ProviderHttpResponse>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(mez_agent::ProviderHttpResponse {
+                status_code: if self.1 { 200 } else { 202 },
+                headers: Default::default(),
+                body: if self.1 {
+                    r#"<a class="result__a" href="https://example.test/fixture">Offline result</a>"#
+                        .into()
+                } else {
+                    String::new()
+                },
+            })
+        })
+    }
+}
+
+async fn settle_search_before_pane_approval(
+    handle: &crate::host::async_runtime::AsyncRuntimeSessionHandle,
+    primary: &mez_core::ids::ClientId,
+    store: &crate::storage::token_usage::TokenUsageStore,
+    turn: &str,
+    unavailable: bool,
+    success: bool,
+    spawn_conflict: bool,
+    capacity_pane: Option<&str>,
+    retry_denial: bool,
+    deny_audit_refused: bool,
+) -> std::result::Result<(), String> {
+    let pending = pane_approval_control(
+        handle,
+        primary,
+        "approval/list",
+        serde_json::json!({"state":"pending"}),
+    )
+    .await;
+    let requests = pending["result"]["approvals"]
+        .as_array()
+        .expect("approval list envelope");
+    let pane = requests
+        .iter()
+        .find(|request| request["action_kind"] == "shell_command")
+        .expect("dependent pane approval");
+    let early = pane_approval_control(
+        handle,
+        primary,
+        "approval/decide",
+        serde_json::json!({
+            "approval_id":pane["id"], "decision":"approve", "idempotency_key":"premature-pane"
+        }),
+    )
+    .await;
+    assert!(early.get("error").is_some(), "{early}");
+    if let Some(search) = requests
+        .iter()
+        .find(|request| request["action_kind"] == "web_search")
+    {
+        assert!(
+            capacity_pane.is_none(),
+            "capacity fixture must not reacquire for search approval"
+        );
+        let approved = pane_approval_control(handle, primary, "approval/decide", serde_json::json!({
+            "approval_id":search["id"], "decision":"approve", "idempotency_key":"prerequisite-search"
+        })).await;
+        assert!(approved.get("error").is_none(), "{approved}");
+    }
+    settle_external_fixture_bookkeeping(handle)
+        .await
+        .map_err(|error| error.to_string())?;
+    let offers = handle
+        .drain_runtime_side_effects(256)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|effect| match effect {
+            RuntimeSideEffect::DispatchApprovedExternalAction { turn_id, action_id }
+                if turn_id == turn =>
+            {
+                Some(action_id)
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let [action] = offers.as_slice() else {
+        return Err(format!("expected one search offer, got {offers:?}"));
+    };
+    if unavailable {
+        for _ in 0..2 {
+            assert!(
+                handle
+                    .claim_approved_external_action(turn.into(), action.clone())
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "unavailable profile reached a worker"
+            );
+        }
+        settle_external_fixture_bookkeeping(handle)
+            .await
+            .map_err(|error| error.to_string())?;
+        let redirect = pane_approval_control(handle, primary, "approval/decide", serde_json::json!({
+            "approval_id": pane["id"], "decision":"redirect", "instruction":"Use an offline alternative",
+            "idempotency_key":"redirect-after-local-search-refusal"
+        })).await;
+        assert!(redirect.get("error").is_none(), "{redirect}");
+        return Ok(());
+    }
+    let mut dispatch = qualify_search_claim(handle, store, turn, action).await?;
+    assert!(dispatch.budget_custody.is_some() && dispatch.search_plan.is_some());
+    let capacity_turn = if let Some(pane) = capacity_pane {
+        handle
+            .execute_terminal_command(primary.clone(), format!("select-pane -t {pane}"))
+            .await
+            .unwrap();
+        let sibling_submission = handle
+            .execute_agent_shell_command(
+                primary.clone(),
+                "Hold scheduler capacity without provider I/O".into(),
+            )
+            .await
+            .unwrap();
+        settle_external_fixture_bookkeeping(handle)
+            .await
+            .map_err(|error| error.to_string())?;
+        let tasks = handle.pending_agent_provider_tasks().await.unwrap();
+        let task = tasks
+            .into_iter()
+            .find(|task| task.pane_id == pane)
+            .unwrap_or_else(|| {
+                panic!("independent running sibling on {pane}: {sibling_submission}")
+            });
+        handle
+            .execute_terminal_command(primary.clone(), "select-pane -t %1".into())
+            .await
+            .unwrap();
+        Some(task.turn_id)
+    } else {
+        None
+    };
+    let redirect = pane_approval_control(
+        handle,
+        primary,
+        "approval/decide",
+        serde_json::json!({
+            "approval_id":pane["id"], "decision":"redirect", "instruction":"Use an offline alternative",
+            "idempotency_key":"redirect-during-issued-search"
+        }),
+    )
+    .await;
+    assert!(
+        redirect["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("still in flight")),
+        "{redirect}"
+    );
+    let deny = serde_json::json!({
+        "approval_id":pane["id"], "decision":"disapprove",
+        "idempotency_key":"deny-during-issued-search"
+    });
+    let denial = pane_approval_control(handle, primary, "approval/decide", deny.clone()).await;
+    assert!(
+        denial["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("still in flight")),
+        "{denial}"
+    );
+    let pending = pane_approval_control(
+        handle,
+        primary,
+        "approval/list",
+        serde_json::json!({"state":"pending"}),
+    )
+    .await;
+    let pending_panes = requests
+        .iter()
+        .filter(|request| request["action_kind"] == "shell_command")
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(pending_panes.len(), if retry_denial { 2 } else { 1 });
+    assert_eq!(
+        pending["result"]["approvals"],
+        serde_json::json!(pending_panes)
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let accepted = Arc::new(std::sync::Mutex::new(None));
+    dispatch.http_transport_for_tests = Some(Arc::new(PaneSearchTransport(calls.clone(), success)));
+    dispatch.accepted_result_for_tests = Some(accepted.clone());
+    let mut workers = JoinSet::new();
+    let mut owners = AgentProviderWorkerOwners::default();
+    let receipt = (turn.to_owned(), action.clone(), dispatch.attempt.clone());
+    worker_ownership::spawn_owned_external_agent_worker(
+        &mut workers,
+        &mut owners,
+        handle.clone(),
+        dispatch,
+    );
+    let joined = tokio::time::timeout(Duration::from_secs(8), workers.join_next_with_id())
+        .await
+        .map_err(|_| "offline search worker did not finish".to_owned())?
+        .expect("original search worker");
+    let mut report = AsyncAgentProviderPollReport {
+        polls: 0,
+        executions: 0,
+        idle_polls: 0,
+        terminal_state: RuntimeLifecycleState::Running,
+    };
+    record_owned_agent_provider_worker(
+        joined,
+        handle,
+        &mut report,
+        &mut owners,
+        &ProviderObservationDrains::default(),
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(
+        accepted
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|(owner, id, status)| owner == turn
+                && id == action
+                && *status
+                    == if success {
+                        mez_agent::ActionStatus::Succeeded
+                    } else {
+                        mez_agent::ActionStatus::Failed
+                    })
+    );
+    if retry_denial {
+        let sibling = capacity_turn.as_deref().expect("capacity holder");
+        assert!(handle.agent_turn_is_running(sibling).await.unwrap());
+        if !success {
+            assert!(
+                handle
+                    .external_publication_held_for_tests(receipt)
+                    .await
+                    .unwrap(),
+                "the issued failed result must still own the pane-first publication hold"
+            );
+        }
+        if success && !deny_audit_refused {
+            waiting::browser_input(handle, primary, b"/list-agents --all\r").await;
+            waiting::browser_input(handle, primary, b"p").await;
+            waiting::assert_browser_paused(handle, "%1", true).await;
+            waiting::browser_input(handle, primary, b"\x1b").await;
+        }
+        let denial = pane_approval_control(handle, primary, "approval/decide", deny.clone()).await;
+        if deny_audit_refused {
+            assert_eq!(
+                denial["error"]["message"],
+                "injected applied disapproval audit refusal"
+            );
+            let replay = pane_approval_control(handle, primary, "approval/decide", deny).await;
+            assert_eq!(denial["error"], replay["error"]);
+            let pending = pane_approval_control(
+                handle,
+                primary,
+                "approval/list",
+                serde_json::json!({"state":"pending"}),
+            )
+            .await;
+            assert_eq!(pending["result"]["approvals"], serde_json::json!([]));
+            assert_eq!(
+                handle
+                    .provider_turn_state_and_ownership_for_tests(turn)
+                    .await
+                    .unwrap(),
+                (Some(mez_agent::AgentTurnState::Blocked), (false, false)),
+            );
+            assert!(handle.agent_turn_is_running(sibling).await.unwrap());
+            return Ok(());
+        }
+        assert!(denial.get("error").is_none(), "{denial}");
+        let replay = pane_approval_control(handle, primary, "approval/decide", deny).await;
+        assert_eq!(denial["result"], replay["result"], "{replay}");
+        let pending = pane_approval_control(
+            handle,
+            primary,
+            "approval/list",
+            serde_json::json!({"state":"pending"}),
+        )
+        .await;
+        assert_eq!(pending["result"]["approvals"], serde_json::json!([]));
+        if success {
+            settle_external_fixture_bookkeeping(handle)
+                .await
+                .map_err(|error| error.to_string())?;
+            assert_eq!(
+                handle
+                    .provider_turn_state_and_ownership_for_tests(turn)
+                    .await
+                    .unwrap()
+                    .0,
+                Some(mez_agent::AgentTurnState::Blocked)
+            );
+            waiting::browser_input(handle, primary, b"/list-agents --all\r").await;
+            waiting::assert_browser_paused(handle, "%1", true).await;
+            waiting::browser_input(handle, primary, b"p").await;
+            waiting::browser_input(handle, primary, b"\x1b").await;
+        }
+        if !success {
+            // The timer owner consumes schedule/cancel pairs and fires the
+            // current generation through the actor's real publication pump.
+            let timers = Box::pin(
+                crate::host::async_runtime::run_async_runtime_timer_side_effect_service(
+                    handle,
+                    crate::host::async_runtime::AsyncRuntimeSideEffectServiceConfig {
+                        max_polls: 64,
+                        drain_limit: 128,
+                        idle_interval: Duration::from_millis(2),
+                    },
+                    crate::runtime::current_unix_millis(),
+                    |_, _| false,
+                ),
+            );
+            let report = tokio::time::timeout(Duration::from_secs(5), timers)
+                .await
+                .map_err(|_| "timer owner did not finish".to_owned())?
+                .map_err(|error| error.to_string())?;
+            assert!(report.fired > 0, "no actor timers fired: {report:?}");
+        }
+        settle_external_fixture_bookkeeping(handle)
+            .await
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            handle
+                .provider_turn_state_and_ownership_for_tests(turn)
+                .await
+                .unwrap(),
+            (Some(mez_agent::AgentTurnState::Failed), (false, false))
+        );
+        assert!(handle.agent_turn_is_running(sibling).await.unwrap());
+        handle
+            .execute_terminal_command(
+                primary.clone(),
+                format!("select-pane -t {}", capacity_pane.unwrap()),
+            )
+            .await
+            .unwrap();
+        handle
+            .execute_agent_shell_command(primary.clone(), "/stop".into())
+            .await
+            .unwrap();
+        handle
+            .execute_terminal_command(primary.clone(), "select-pane -t %1".into())
+            .await
+            .unwrap();
+        return Ok(());
+    }
+    if let (Some(capacity_pane), Some(capacity_turn)) = (capacity_pane, capacity_turn) {
+        assert!(handle.agent_turn_is_running(&capacity_turn).await.unwrap());
+        assert!(handle.scheduler_reacquiring_for_tests(turn).await.unwrap());
+        for decision in ["approve", "redirect", "disapprove"] {
+            let mut params = serde_json::json!({
+                "approval_id": pane["id"], "decision": decision,
+                "idempotency_key": format!("{decision}-during-suffix-reacquisition")
+            });
+            if decision == "redirect" {
+                params["instruction"] = "Wait for the original suffix".into();
+            }
+            let refusal = pane_approval_control(handle, primary, "approval/decide", params).await;
+            assert!(
+                refusal["error"]["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("waiting for turn capacity")),
+                "{refusal}"
+            );
+        }
+        let pending = pane_approval_control(
+            handle,
+            primary,
+            "approval/list",
+            serde_json::json!({"state":"pending"}),
+        )
+        .await;
+        assert_eq!(
+            pending["result"]["approvals"]
+                .as_array()
+                .unwrap()
+                .as_slice(),
+            std::slice::from_ref(pane)
+        );
+        assert!(handle.scheduler_reacquiring_for_tests(turn).await.unwrap());
+        handle
+            .execute_terminal_command(primary.clone(), format!("select-pane -t {capacity_pane}"))
+            .await
+            .unwrap();
+        handle
+            .execute_agent_shell_command(primary.clone(), "/stop".into())
+            .await
+            .unwrap();
+        handle
+            .execute_terminal_command(primary.clone(), "select-pane -t %1".into())
+            .await
+            .unwrap();
+        assert!(!handle.agent_turn_is_running(&capacity_turn).await.unwrap());
+    }
+    if success && !spawn_conflict {
+        // External ingress has handed off the original issue phase. Do not
+        // drain its worker yet: Redirect must not change its predecessor.
+        let redirect = pane_approval_control(handle, primary, "approval/decide", serde_json::json!({
+            "approval_id":pane["id"], "decision":"redirect", "instruction":"Wait for the local result",
+            "idempotency_key":"redirect-during-original-issue"
+        })).await;
+        assert!(
+            redirect["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("still in flight")),
+            "{redirect}"
+        );
+    }
+    settle_external_fixture_bookkeeping(handle)
+        .await
+        .map_err(|error| error.to_string())?;
+    let pending = pane_approval_control(
+        handle,
+        primary,
+        "approval/list",
+        serde_json::json!({"state":"pending"}),
+    )
+    .await;
+    assert!(
+        pending["result"]["approvals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|request| request["id"] == pane["id"])
+    );
+    Ok(())
 }
 
 /// Queue real auxiliary work for a separate root. Do not claim it until the
@@ -2195,7 +2876,32 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
     let competing_slots = mode == CompletionCase::PaneApprovalSiblings;
     let change_shell_mode = mode == CompletionCase::PaneApprovalModeChanged;
     let pane_patch_approval = mode == CompletionCase::PanePatchApproval;
+    let unavailable_search = mode == CompletionCase::UnavailableSearchWithPaneRedirect;
+    let local_failure = mode == CompletionCase::SearchLocalFailureWithPaneApproval;
+    let failed_spawn = mode == CompletionCase::FailedSearchWithSpawnAndPaneApproval;
+    let spawn_conflict =
+        failed_spawn || mode == CompletionCase::SearchSpawnConflictWithPaneApproval;
+    let shell_conflict = mode == CompletionCase::SearchShellConflictWithPaneApproval;
+    let retry_denial = matches!(
+        mode,
+        CompletionCase::SearchWithPaneDenial
+            | CompletionCase::FailedSearchWithPaneDenial
+            | CompletionCase::SearchPaneDenialAuditRefusal
+    );
+    let deny_audit_refused = mode == CompletionCase::SearchPaneDenialAuditRefusal;
+    let successful_search = mode == CompletionCase::SuccessfulSearchWithPaneApproval
+        || local_failure
+        || (spawn_conflict && !failed_spawn)
+        || shell_conflict
+        || deny_audit_refused
+        || mode == CompletionCase::SearchWithPaneDenial;
+    let search_with_pane = mode == CompletionCase::SearchWithPaneApproval
+        || unavailable_search
+        || successful_search
+        || failed_spawn
+        || retry_denial;
     let ready_approval = mode == CompletionCase::PaneApprovalReady
+        || search_with_pane
         || detach_decider
         || change_directory
         || competing_slots
@@ -2217,6 +2923,16 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
             | CompletionCase::PaneCapability
             | CompletionCase::PaneApproval
             | CompletionCase::PaneApprovalReady
+            | CompletionCase::SearchWithPaneApproval
+            | CompletionCase::SuccessfulSearchWithPaneApproval
+            | CompletionCase::SearchSpawnConflictWithPaneApproval
+            | CompletionCase::FailedSearchWithSpawnAndPaneApproval
+            | CompletionCase::SearchShellConflictWithPaneApproval
+            | CompletionCase::SearchWithPaneDenial
+            | CompletionCase::FailedSearchWithPaneDenial
+            | CompletionCase::SearchPaneDenialAuditRefusal
+            | CompletionCase::SearchLocalFailureWithPaneApproval
+            | CompletionCase::UnavailableSearchWithPaneRedirect
             | CompletionCase::PaneApprovalDetached
             | CompletionCase::PaneApprovalReplacement
             | CompletionCase::PaneApprovalDirectoryChanged
@@ -2335,6 +3051,17 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
         dispatch.permission_policy.set_approval_bypass(false);
         dispatch.permission_policy.approval_policy = mez_agent::ApprovalPolicy::Ask;
     }
+    if shell_conflict {
+        use mez_agent::permissions::{CommandRule, RuleDecision, RuleMatch};
+        dispatch.permission_policy.add_rule(
+            CommandRule::new(
+                ["printf", "allowed-sibling"],
+                RuleDecision::Allow,
+                RuleMatch::Exact,
+            )
+            .unwrap(),
+        );
+    }
     if mode == CompletionCase::NativeClaimBeforeRecross {
         let mut layers = service.config_layers().to_vec();
         layers[0].text.push_str(
@@ -2372,7 +3099,19 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
                 "[permissions]\napproval_policy=\"ask\"\n",
             );
         }
+        if unavailable_search {
+            layers[0].text.push_str("\n[search]\ndefault_profile='work'\n[search.profiles.work]\nbackend='brave'\ncredential_ref='env:SYNTHETIC_BRAVE'\n");
+        }
+        if local_failure {
+            dispatch.memory_actions_enabled = true;
+            layers[0].text.push_str("\n[memory]\nenabled=false\n");
+        }
         service.replace_config_layers_async(layers).await.unwrap();
+        if unavailable_search {
+            // The fixture prepared this dispatch before installing the named
+            // profile. Mirror the normal dispatch snapshot for that profile.
+            dispatch.builtin_search_revision = None;
+        }
         service.clear_agent_shell_mode_override("%1");
         if pane_approval {
             service.permission_policy_mut().set_approval_bypass(false);
@@ -2461,11 +3200,27 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
             mez_agent::PaneReadinessState::PromptCandidate
         };
         service.set_pane_readiness("%1", readiness);
+        if unavailable_search || retry_denial {
+            // The offline PTY stands in for an already-entered shell. The
+            // approval can settle without starting shell bootstrap.
+            service.enter_agent_subshell("%1");
+        }
         let _ = service.drain_pane_io_transition();
         Some(processes.pop().unwrap())
     } else {
         None
     };
+    if search_with_pane {
+        service.set_config_root(root.0.as_ref().unwrap().clone());
+    }
+    if shell_conflict || retry_denial {
+        use mez_agent::permissions::{CommandRule, RuleDecision, RuleMatch};
+        // Search uses a fake transport below. Allow its network policy command
+        // in this fixture so it can settle while the turn is still blocked.
+        let rule = CommandRule::new(["curl"], RuleDecision::Allow, RuleMatch::Prefix).unwrap();
+        dispatch.permission_policy.add_rule(rule.clone());
+        service.permission_policy_mut().add_rule(rule);
+    }
     let counter = root.0.as_ref().unwrap().join("retained-candidate-count");
     let changed_directory = change_directory.then(|| {
         let path = root.0.as_ref().unwrap().join("changed-directory");
@@ -2514,7 +3269,51 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
             CompletionCase::NativeClaimBeforeRecross | CompletionCase::McpBeforeRecross
         ))
     .then(|| queue_independent_title(&mut service, &primary));
+    let capacity_pane = (shell_conflict || retry_denial).then(|| {
+        service
+            .agent_scheduler_mut()
+            .set_max_concurrent_agents(1)
+            .unwrap();
+        let pane = service
+            .session_mut_for_tests()
+            .split_active_pane(&primary, mez_mux::layout::SplitDirection::Vertical)
+            .unwrap();
+        service
+            .agent_shell_store_mut()
+            .enter_or_resume(pane.as_str())
+            .unwrap();
+        service.set_pane_readiness(pane.as_str(), mez_agent::PaneReadinessState::Ready);
+        service
+            .execute_terminal_command(&primary, "select-pane -t %1")
+            .unwrap();
+        pane.to_string()
+    });
     let turn = dispatch.turn.turn_id.clone();
+    if deny_audit_refused {
+        use crate::security::audit::{AuditConfig, AuditLog};
+        let mut log = AuditLog::new(AuditConfig {
+            enabled: true,
+            path: root.0.as_ref().unwrap().join("denial-audit.jsonl"),
+            hash_chain: false,
+            required: true,
+        });
+        log.reject_next_applied_disapproval_for_tests();
+        service.set_audit_log(log);
+    }
+    let denial_archive = (retry_denial && !deny_audit_refused).then(|| {
+        service
+            .execute_agent_shell_command(&primary, "/log-level verbose")
+            .unwrap();
+        assert!(service.agent_verbose_enabled("%1"));
+        service.fail_next_search_pane_denial_publication_for_tests();
+        if !successful_search {
+            service.defer_external_publication_until_pane_denial_for_tests(&turn);
+        }
+        (
+            service.agent_transcript_store().unwrap().clone(),
+            dispatch.turn.conversation_id.clone(),
+        )
+    });
     let audit_refusal_archive = refuse_external_audit.then(|| {
         (
             service.agent_transcript_store().unwrap().clone(),
@@ -2617,6 +3416,31 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
         }
         let content = if mcp {
             serde_json::json!({"rationale":"fixture", "actions":[{"type":"mcp_call","server":"fixture","tool":"echo","arguments":serde_json::json!({"message":"original"}).to_string()}]}).to_string()
+        } else if search_with_pane {
+            let mut actions = vec![
+                serde_json::json!({"type":"web_search", "query":"original budget fixture"}),
+                serde_json::json!({"type":"shell_command", "summary":"Original retained candidate", "command":command}),
+            ];
+            if retry_denial {
+                actions.swap(0, 1);
+                actions.push(serde_json::json!({"type":"shell_command", "summary":"Second pending pane command", "command":"printf second >> retained-candidate-count"}));
+            }
+            if !spawn_conflict && !shell_conflict && !retry_denial {
+                actions.insert(1, serde_json::json!({"type":"issue_query", "limit":1}));
+            }
+            if local_failure {
+                actions.insert(
+                    1,
+                    serde_json::json!({"type":"memory_search", "query":"fixture"}),
+                );
+            }
+            if spawn_conflict {
+                actions.insert(1, serde_json::json!({"type":"spawn_agent", "role":"worker", "task_prompt":"Inspect the fixture"}));
+            }
+            if shell_conflict {
+                actions.insert(1, serde_json::json!({"type":"shell_command", "summary":"Allowed sibling", "command":"printf allowed-sibling"}));
+            }
+            serde_json::json!({"rationale":"fixture", "actions":actions}).to_string()
         } else if search {
             serde_json::json!({"rationale":"fixture", "actions":[{"type":"web_search", "query":"original budget fixture"}]}).to_string()
         } else if let Some(url) = external_url {
@@ -2658,7 +3482,7 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
         };
         let mut worker = tokio::spawn(monitor_runtime_agent_provider_dispatch(
             handle.clone(),
-            agent,
+            agent.clone(),
             turn.clone(),
             dispatch,
             drains.clone(),
@@ -3009,6 +3833,29 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
                         Box::pin(settle_external_fixture_bookkeeping(&handle)).await.map_err(|error| error.to_string())?;
                         Box::pin(handle.refresh_held_provider_budget_activity()).await.unwrap();
                         assert!(Box::pin(handle.drain_pane_process_io_side_effects(instance.clone(), 64)).await.unwrap().is_empty());
+                        if search_with_pane {
+                            Box::pin(settle_search_before_pane_approval(&handle, &primary, &store, &turn, unavailable_search, successful_search, spawn_conflict || shell_conflict, capacity_pane.as_deref(), retry_denial, deny_audit_refused)).await?;
+                            let pane_effects = Box::pin(handle.drain_pane_process_io_side_effects(instance.clone(), 64)).await.unwrap();
+                            for effect in pane_effects {
+                                if let RuntimeSideEffect::PaneProcessIo {
+                                    effect: crate::runtime::PaneProcessIoEffect::WriteShellInput { delivery }, ..
+                                } = effect {
+                                    assert!(retry_denial && delivery.delivery_id.is_none()
+                                        && matches!(delivery.bytes.as_slice(), b"\x04" | b"exit\n"),
+                                        "search settlement transferred input other than subshell exit");
+                                }
+                            }
+                            if retry_denial {
+                                if let Some((archive, conversation)) = denial_archive.as_ref() {
+                                    Box::pin(wait_for_denial_archive(&handle, archive, conversation, &turn)).await?;
+                                }
+                                return Ok(published);
+                            }
+                            if unavailable_search {
+                                Box::pin(assert_mixed_correction_results(&handle, agent.clone(), &turn, mode)).await;
+                                return Ok(published);
+                            }
+                        }
                         if change_directory || competing_slots {
                             let operation = crate::storage::token_usage::budget::operations::BudgetPolicyOperation {
                                 id: crate::storage::token_usage::new_token_usage_event_id(),
@@ -3144,7 +3991,10 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
                         }).await;
                     }
                     if ready_approval {
-                        Box::pin(assert_approved_ready_pane_transfer(&handle, instance, &turn)).await;
+                        let marker = Box::pin(assert_approved_ready_pane_transfer(&handle, instance, &turn)).await;
+                        if search_with_pane {
+                            Box::pin(assert_mixed_pane_correction(&handle, instance, agent.clone(), &turn, marker, mode)).await;
+                        }
                         return Ok(published);
                     }
                     handle.finish_changed_budget_readiness_action_for_tests(&turn).await.unwrap();
@@ -4090,6 +4940,26 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
         Ok(())
     };
     exit.service.terminate_all_pane_processes().unwrap();
+    if deny_audit_refused && matches!(&exercise, Ok(Ok(_))) {
+        let retained = exit
+            .service
+            .retained_completion_execution_for_tests(&turn)
+            .unwrap();
+        assert_eq!(retained.terminal_state, AgentTurnState::Failed);
+        assert_eq!(
+            retained
+                .action_results
+                .iter()
+                .map(|slot| slot.status)
+                .collect::<Vec<_>>(),
+            [
+                mez_agent::ActionStatus::Denied,
+                mez_agent::ActionStatus::Succeeded,
+                mez_agent::ActionStatus::Cancelled
+            ]
+        );
+        assert!(!exit.service.agent_provider_task_is_pending(&turn));
+    }
     if refuse_external_audit && matches!(&exercise, Ok(Ok(_))) {
         let key = late_external_key.as_ref().unwrap();
         assert_budget_external_audit_refusal_archive(audit_refusal_archive.unwrap(), key, mcp);
@@ -4155,6 +5025,62 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
                 .collect::<Vec<_>>()
         })
     });
+    if let Some((archive, conversation)) = denial_archive
+        && matches!(&exercise, Ok(Ok(_)))
+    {
+        use mez_agent::{ContextSourceKind, TranscriptContextEvent};
+        let results = archive
+            .inspect(&conversation)
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.conversation_id == conversation && row.turn_id == turn)
+            .filter_map(
+                |row| match TranscriptContextEvent::from_transcript_content(&row.content) {
+                    Some(TranscriptContextEvent::ExecutionBlock {
+                        source: ContextSourceKind::ActionResult,
+                        label,
+                        content,
+                        ..
+                    }) => Some((label, content)),
+                    _ => None,
+                },
+            )
+            .collect::<Vec<_>>();
+        let [
+            (search_label, search),
+            (pane_label, pane),
+            (cancelled_label, cancelled),
+        ] = results.as_slice()
+        else {
+            panic!("expected exactly three durable results in the original turn: {results:?}");
+        };
+        let search_id = search_label.strip_prefix("action result ").unwrap();
+        let pane_id = pane_label.strip_prefix("action result ").unwrap();
+        let cancelled_id = cancelled_label.strip_prefix("action result ").unwrap();
+        assert_ne!(search_id, pane_id);
+        assert!(cancelled_id != search_id && cancelled_id != pane_id);
+        assert_eq!(
+            cancelled.lines().next().unwrap(),
+            format!("[action_result {cancelled_id} shell_command cancelled]")
+        );
+        let search_status = if successful_search {
+            "succeeded"
+        } else {
+            "failed"
+        };
+        assert_eq!(
+            search.lines().next().unwrap(),
+            format!("[action_result {search_id} web_search {search_status}]")
+        );
+        assert_eq!(
+            pane.lines().next().unwrap(),
+            format!("[action_result {pane_id} shell_command denied]")
+        );
+        assert!(
+            pane.lines()
+                .any(|line| line.starts_with("error: approval_disapproved "))
+        );
+    }
     drop((exit, handle, drains));
     // The stdio cases prove the child's wait and both pump joins in the
     // exercise itself. On a failed exercise, Drop is not that proof.
@@ -4326,6 +5252,16 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
                     | CompletionCase::PaneCapability
                     | CompletionCase::PaneApproval
                     | CompletionCase::PaneApprovalReady
+                    | CompletionCase::SearchWithPaneApproval
+                    | CompletionCase::SuccessfulSearchWithPaneApproval
+                    | CompletionCase::SearchSpawnConflictWithPaneApproval
+                    | CompletionCase::FailedSearchWithSpawnAndPaneApproval
+                    | CompletionCase::SearchShellConflictWithPaneApproval
+                    | CompletionCase::SearchWithPaneDenial
+                    | CompletionCase::FailedSearchWithPaneDenial
+                    | CompletionCase::SearchPaneDenialAuditRefusal
+                    | CompletionCase::SearchLocalFailureWithPaneApproval
+                    | CompletionCase::UnavailableSearchWithPaneRedirect
                     | CompletionCase::PaneApprovalDetached
                     | CompletionCase::PaneApprovalReplacement
                     | CompletionCase::PaneApprovalDirectoryChanged

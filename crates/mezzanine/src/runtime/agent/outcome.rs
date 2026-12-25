@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 /// Callers invoke this after planning and after each executor family. The
 /// result vector is therefore ordered by actor transition boundaries rather
 /// than MAAP array position or one final category scan.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(super) struct RuntimeTerminalActionObservations {
     action_ids: std::collections::BTreeSet<String>,
     results: Vec<ActionResult>,
@@ -488,6 +488,24 @@ impl RuntimeSessionService {
         turn: &AgentTurnRecord,
         execution: &mut AgentTurnExecution,
     ) -> Result<usize> {
+        self.settle_unstarted_siblings(turn, execution, true)
+    }
+
+    /// External settlement must preserve deferred shell redispatch.
+    pub(super) fn settle_unstarted_discovery_siblings(
+        &mut self,
+        turn: &AgentTurnRecord,
+        execution: &mut AgentTurnExecution,
+    ) -> Result<usize> {
+        self.settle_unstarted_siblings(turn, execution, false)
+    }
+
+    fn settle_unstarted_siblings(
+        &mut self,
+        turn: &AgentTurnRecord,
+        execution: &mut AgentTurnExecution,
+        include_shell: bool,
+    ) -> Result<usize> {
         if execution.terminal_state != AgentTurnState::Failed
             || !execution
                 .action_results
@@ -501,7 +519,9 @@ impl RuntimeSessionService {
             .iter()
             .map(|result| {
                 runtime_action_type_is_local_unstarted_sibling(result.action_type)
-                    || self.action_result_is_inactive_pending_shell_sibling(&turn.turn_id, result)
+                    || (include_shell
+                        && self
+                            .action_result_is_inactive_pending_shell_sibling(&turn.turn_id, result))
             })
             .collect::<Vec<_>>();
         let mut abandoned = Vec::new();
@@ -527,6 +547,86 @@ impl RuntimeSessionService {
             execution.action_results[index] = result;
         }
         Ok(count)
+    }
+
+    /// Settle slots skipped by a blocked search batch before releasing its
+    /// existing external owners. A retained family owner forbids abandonment.
+    pub(super) fn settle_failed_search_skipped_slots(
+        &mut self,
+        turn: &AgentTurnRecord,
+        execution: &mut AgentTurnExecution,
+    ) -> Result<Vec<ActionResult>> {
+        if !Self::network_batch_has_search(execution) {
+            return Ok(Vec::new());
+        }
+        let id = &turn.turn_id;
+        let original_suffix_parked = self.retained_search_suffix_matches(execution)?;
+        // A pending pane prompt masks failure after the original local phase
+        // has returned, even though the parked source has transferred. Only
+        // the exact prompt or the still-parked original source qualifies.
+        if execution.terminal_state != AgentTurnState::Failed
+            && !(execution.terminal_state == AgentTurnState::Blocked
+                && execution
+                    .action_results
+                    .iter()
+                    .any(|slot| slot.is_terminal() && slot.is_error)
+                && (original_suffix_parked
+                    || execution.action_results.iter().any(|slot| {
+                        slot.status == ActionStatus::Blocked
+                            && self.has_original_pending_search_pane_prompt(turn, execution, slot)
+                    })))
+        {
+            return Ok(Vec::new());
+        }
+        let persistence_owned = self.agent.pending_agent_provider_persistence.contains(id)
+            || self.agent.persistence_custody.has_unwithdrawn_phase(id);
+        let close_owned = self
+            .agent
+            .retained_metadata_continuations
+            .get(id)
+            .is_some_and(|source| {
+                source.family == super::metadata_effects::RuntimeMetadataEffectFamily::CloseAgents
+            });
+        let skipped = execution
+            .action_results
+            .iter()
+            .enumerate()
+            .filter_map(|(index, slot)| {
+                let unowned = match slot.action_type {
+                    "memory_search" | "memory_store" | "issue_add" | "issue_update"
+                    | "issue_query" | "issue_delete" => !persistence_owned,
+                    "close_agent" => !close_owned,
+                    // The matching source was captured before either phase.
+                    "spawn_agent" => original_suffix_parked,
+                    "config_change" => {
+                        original_suffix_parked
+                            && !persistence_owned
+                            && !self.agent.retained_config_continuations.contains_key(id)
+                    }
+                    "shell_command" => {
+                        original_suffix_parked
+                            && self.action_result_is_inactive_pending_shell_sibling(id, slot)
+                    }
+                    _ => false,
+                };
+                (slot.status == ActionStatus::Running && !slot.is_error && unowned)
+                    .then(|| (index, Self::unstarted_sibling_result(slot)))
+            })
+            .collect::<Vec<_>>();
+        let results = skipped
+            .iter()
+            .map(|(_, result)| result.clone())
+            .collect::<Vec<_>>();
+        if !results.is_empty() {
+            self.commit_settled_action_results_context(id, &results)?;
+            for (index, result) in skipped {
+                execution.action_results[index] = result;
+            }
+        }
+        if !persistence_owned && !close_owned {
+            self.retire_failed_search_suffix(execution)?;
+        }
+        Ok(results)
     }
 
     /// Construct a terminal disposition only after the calling owner proves
@@ -627,8 +727,16 @@ impl RuntimeSessionService {
                 return result.is_terminal();
             }
             result.is_error
-                && result.error.as_ref().map(|error| error.code.as_str())
-                    != Some("network_action_no_progress")
+                && !matches!(
+                    result.error.as_ref().map(|error| error.code.as_str()),
+                    Some(
+                        "network_action_no_progress"
+                            | "search_profile_unavailable"
+                            | "search_plan_stale"
+                            | "search_approval_required"
+                            | "policy_forbidden"
+                    )
+                )
         });
         if made_progress_beyond_search {
             self.mark_network_action_progress(turn_id);

@@ -115,8 +115,20 @@ struct ExternalCompletionOwner {
 /// One current admitted attempt, with raw outcome only until canonical transfer.
 struct ExternalCompletionReceipt {
     owner: ExternalCompletionOwner,
+    /// Search facts owned by this exact attempt, not by the rendered result.
+    search_exchange: Option<
+        std::sync::Arc<
+            std::sync::OnceLock<crate::integrations::agent::network::SearchExchangeMetrics>,
+        >,
+    >,
     /// Captured at actor issuance, never inferred from the callback or pane mode.
     staged_budget_claim: bool,
+    /// Actor-owned proof that preflight refused before worker release.
+    local_mcp_refusal: bool,
+    /// Original automatic MCP offer, independent of the current scheduler state.
+    search_mcp_offer: Option<std::sync::Weak<()>>,
+    /// A failed installation, not ordinary pane-first ordering or a trace diagnostic.
+    search_prerequisite_install_failed: bool,
     /// Original writer-qualified root, independent of the live pane binding.
     budget_root: Option<RootKey>,
     budget_custody: Option<crate::runtime::RuntimeExternalBudgetCustody>,
@@ -321,6 +333,16 @@ impl RuntimeSessionService {
             ));
         }
         self.record_completion_issued_attempt(turn_id, action_id, attempt)?;
+        let search_mcp_offer = self
+            .agent
+            .pending_approved_external_actions
+            .get(&(turn_id.to_string(), action_id.to_string()))
+            .filter(|offer| {
+                owner.action_type == "mcp_call"
+                    && offer.original_search_mcp_sibling
+                    && offer.schema_generation.is_some()
+            })
+            .map(|offer| std::sync::Arc::downgrade(&offer.identity));
         let detached_archive = budget_root.as_ref().and_then(|_| {
             let group = self.agent.completion_settlements.groups.get(turn_id)?;
             match &group.transcript {
@@ -333,8 +355,12 @@ impl RuntimeSessionService {
         self.agent.completion_settlements.external.insert(
             key,
             Box::new(ExternalCompletionReceipt {
+                search_exchange: (owner.action_type == "web_search").then(Default::default),
                 owner,
                 staged_budget_claim,
+                local_mcp_refusal: false,
+                search_mcp_offer,
+                search_prerequisite_install_failed: false,
                 budget_root,
                 budget_custody: None,
                 detached_archive,
@@ -719,6 +745,38 @@ impl RuntimeSessionService {
             .is_some_and(|receipt| receipt.budget_custody.is_some())
     }
 
+    pub(super) fn mark_external_local_mcp_refusal(
+        &mut self,
+        key: &ExternalCompletionKey,
+    ) -> Result<()> {
+        let receipt = self
+            .agent
+            .completion_settlements
+            .external
+            .get_mut(key)
+            .filter(|receipt| {
+                receipt.owner.action_type == "mcp_call"
+                    && receipt.phase == ExternalCompletionPhase::Issued
+                    && receipt.budget_custody.is_none()
+            })
+            .ok_or_else(|| {
+                MezError::invalid_state("local MCP refusal has no untransferred receipt")
+            })?;
+        receipt.local_mcp_refusal = true;
+        Ok(())
+    }
+
+    pub(super) fn external_completion_is_local_mcp_refusal(
+        &self,
+        key: &ExternalCompletionKey,
+    ) -> bool {
+        self.agent
+            .completion_settlements
+            .external
+            .get(key)
+            .is_some_and(|receipt| receipt.local_mcp_refusal)
+    }
+
     /// Reads the issuance domain from the exact original attempt.
     pub(super) fn external_completion_has_staged_budget_claim(
         &self,
@@ -797,9 +855,66 @@ impl RuntimeSessionService {
             .iter()
             .find(|turn| turn.turn_id == turn_id)
             .ok_or_else(|| MezError::invalid_state("completion turn owner is unavailable"))?;
+        let pending_mcp_writer = self
+            .agent
+            .pending_approved_external_actions
+            .get(&(turn_id.to_string(), action_id.to_string()))
+            .is_some_and(|offer| {
+                offer.original_search_mcp_sibling
+                    && offer.schema_generation.is_some()
+                    && offer
+                        .budget_claim
+                        .as_ref()
+                        .is_some_and(|claim| claim.transferred())
+            });
+        let issued = self.agent.completion_settlements.external.get(&(
+            turn_id.to_string(),
+            action_id.to_string(),
+            attempt.to_string(),
+        ));
         if turn.state != AgentTurnState::Running
             && !(turn.state == AgentTurnState::Blocked
                 && ((allow_human_pause && self.agent_turn_is_human_paused(turn_id))
+                    || self.search_network_prerequisite_on_blocked_turn(turn_id, action_id)
+                    || (pending_mcp_writer
+                        && self.search_mcp_slot_on_blocked_turn(turn_id, action_id, false))
+                    || (allow_human_pause
+                        && (self.search_network_publication_on_blocked_turn(turn_id, action_id)
+                            // Denial removes the last blocked slot, but the exact
+                            // already-settled receipt below still owns its paint.
+                            || (self.search_pane_denial_pending(turn_id)
+                                && self.agent_turn_executions().get(turn_id).is_some_and(
+                                    |execution| {
+                                        execution.terminal_state == AgentTurnState::Failed
+                                            && execution.action_results.iter().any(|result| {
+                                                result.action_id == action_id && result.is_terminal()
+                                            })
+                                    },
+                                ))
+                            || (self.search_mcp_slot_on_blocked_turn(turn_id, action_id, true)
+                                && issued.is_some_and(|receipt| {
+                                    receipt.search_mcp_offer.is_some()
+                                        && receipt.budget_root.is_some()
+                                        && self.external_search_offer_matches_pending(receipt)
+                                })))
+                        && self.agent.completion_settlements.external.iter().any(
+                            |(key, receipt)| {
+                                key.0 == turn_id
+                                    && key.1 == action_id
+                                    && key.2 == attempt
+                                    && receipt.raw.is_none()
+                                    && receipt.failure.is_none()
+                                    && matches!(
+                                        receipt.phase,
+                                        ExternalCompletionPhase::AuditAccepted
+                                            | ExternalCompletionPhase::ProgressPublication
+                                            | ExternalCompletionPhase::ResultPublication
+                                            | ExternalCompletionPhase::TracePublication
+                                            | ExternalCompletionPhase::PublicationHeld
+                                            | ExternalCompletionPhase::PublicationAccepted
+                                    )
+                            },
+                        ))
                     || self
                         .agent
                         .agent_scheduler
@@ -877,6 +992,7 @@ impl RuntimeSessionService {
             .get(&key)
             .is_some_and(|receipt| {
                 receipt.phase == ExternalCompletionPhase::Issued
+                    && self.external_search_offer_matches_pending(receipt)
                     && self
                         .external_completion_owner(turn_id, action_id, attempt)
                         .is_ok_and(|current| current == receipt.owner)
@@ -901,12 +1017,30 @@ impl RuntimeSessionService {
             .external
             .get(&key)
             .is_some_and(|receipt| {
-                self.agent
-                    .agent_execution_groups_by_turn
-                    .get(turn_id)
-                    .and_then(|groups| groups.get(action_id))
-                    == Some(&receipt.owner.group)
+                self.external_search_offer_matches_pending(receipt)
+                    && self
+                        .agent
+                        .agent_execution_groups_by_turn
+                        .get(turn_id)
+                        .and_then(|groups| groups.get(action_id))
+                        == Some(&receipt.owner.group)
             })
+    }
+
+    /// If pending custody still exists, it must be the original allocation.
+    /// After transfer only the frozen receipt remains; the weak need not upgrade.
+    fn external_search_offer_matches_pending(&self, receipt: &ExternalCompletionReceipt) -> bool {
+        receipt.search_mcp_offer.as_ref().is_none_or(|original| {
+            self.agent
+                .pending_approved_external_actions
+                .get(&(
+                    receipt.owner.turn_id.clone(),
+                    receipt.owner.action_id.clone(),
+                ))
+                .is_none_or(|offer| {
+                    std::sync::Weak::ptr_eq(original, &std::sync::Arc::downgrade(&offer.identity))
+                })
+        })
     }
 
     /// Distinguishes an exact retained duplicate from a new delivery. Original
@@ -1109,6 +1243,22 @@ impl RuntimeSessionService {
             .ok_or_else(|| MezError::invalid_state("retained external outcome is unavailable"))
     }
 
+    pub(super) fn external_search_exchange(
+        &self,
+        key: &ExternalCompletionKey,
+    ) -> Option<
+        &std::sync::Arc<
+            std::sync::OnceLock<crate::integrations::agent::network::SearchExchangeMetrics>,
+        >,
+    > {
+        self.agent
+            .completion_settlements
+            .external
+            .get(key)?
+            .search_exchange
+            .as_ref()
+    }
+
     /// Returns the transport exactly once, without changing canonical ownership.
     pub(super) fn take_retained_mcp_transport(
         &mut self,
@@ -1225,8 +1375,42 @@ impl RuntimeSessionService {
             return Err((**required).clone());
         }
         receipt.publication_failure = Some(Box::new(error.clone()));
+        receipt.search_prerequisite_install_failed = true;
         receipt.phase = ExternalCompletionPhase::PublicationHeld;
         Ok(())
+    }
+
+    /// A dependent pane decision must not overtake this exact issued effect
+    /// or a failed installation. Pane-first ordering by itself is not a hold.
+    pub(super) fn search_prerequisite_receipt_pending(
+        &self,
+        turn_id: &str,
+        action_id: &str,
+    ) -> bool {
+        self.agent
+            .completion_settlements
+            .external
+            .values()
+            .any(|receipt| {
+                let owner = &receipt.owner;
+                owner.turn_id == turn_id
+                    && owner.action_id == action_id
+                    && (matches!(owner.action_type.as_str(), "web_search" | "fetch_url")
+                        || receipt.search_mcp_offer.is_some())
+                    && (receipt.phase == ExternalCompletionPhase::Issued
+                        || receipt.search_prerequisite_install_failed)
+                    && self.external_completion_pending_group_is_current(
+                        turn_id,
+                        action_id,
+                        &owner.attempt,
+                    )
+                    && self
+                        .agent
+                        .completion_settlements
+                        .groups
+                        .get(turn_id)
+                        .is_some_and(|group| group.group == owner.group && !group.paint_revoked)
+            })
     }
 
     /// A settled sibling cannot schedule another provider across an earlier

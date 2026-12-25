@@ -223,6 +223,16 @@ pub trait AsyncProviderHttpTransport: Send + Sync {
         })
     }
 
+    /// Sends an unauthenticated search exchange without implicit redirects or
+    /// retries. Injected transports must honor the same single-exchange contract.
+    fn send_search_async_with_body_chunks<'a>(
+        &'a self,
+        request: &'a ProviderHttpRequest,
+        on_chunk: &'a mut (dyn FnMut(Vec<u8>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send),
+    ) -> Pin<Box<dyn Future<Output = ProviderHttpResult<HttpExchangeResponse>> + Send + 'a>> {
+        self.send_async_with_body_chunks(request, on_chunk)
+    }
+
     /// Sends one request and reports parsed SSE events as they become available.
     ///
     /// Compatibility transports may retain a complete body and use this default
@@ -291,9 +301,9 @@ struct ProviderHttpClientPolicy {
 /// Construction bundles; compression and pool limits are fixed for all clients.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum HttpRoutingPolicy {
-    /// Preserve fetch/DDG ambient routing and redirect behavior.
+    /// Preserve Fetch ambient routing and redirect behavior.
     Legacy,
-    /// One provider exchange; no implicit redirects/retries, ambient proxy kept.
+    /// One inference or public search exchange: no redirects or retries; keeps ambient proxy.
     Inference,
     /// Verified HTTPS, no redirects, and no ambient proxy discovery.
     AuthenticatedSearch,
@@ -519,32 +529,15 @@ impl AsyncProviderHttpTransport for ReqwestProviderHttpTransport {
         request: &'a ProviderHttpRequest,
         on_chunk: &'a mut (dyn FnMut(Vec<u8>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send),
     ) -> Pin<Box<dyn Future<Output = ProviderHttpResult<HttpExchangeResponse>> + Send + 'a>> {
-        Box::pin(async move {
-            // Four bounded retained chunks plus one callback at most. Once
-            // saturated, stop progress rather than join noncontiguous bytes.
-            // This scoped forwarder is dropped with the exchange, not spawned.
-            let (sender, mut receiver) = tokio::sync::mpsc::channel(4);
-            let mut sender = Some(sender);
-            let mut enqueue = |chunk| {
-                if sender
-                    .as_ref()
-                    .is_some_and(|sender| sender.try_send(chunk).is_err())
-                {
-                    sender = None;
-                }
-                Box::pin(tokio::task::yield_now()) as Pin<Box<dyn Future<Output = ()> + Send>>
-            };
-            let forward = async {
-                while let Some(chunk) = receiver.recv().await {
-                    on_chunk(chunk).await;
-                }
-                std::future::pending::<()>().await;
-            };
-            tokio::select! {
-                result = self.send_async_with_observers(request, HttpExecution::legacy(HttpResponseMode::Ordinary), None, Some(&mut enqueue)) => result,
-                () = forward => unreachable!("forwarder remains pending after channel closure"),
-            }
-        })
+        self.send_ordinary_body_chunks(request, HttpRoutingPolicy::Legacy, on_chunk)
+    }
+
+    fn send_search_async_with_body_chunks<'a>(
+        &'a self,
+        request: &'a ProviderHttpRequest,
+        on_chunk: &'a mut (dyn FnMut(Vec<u8>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send),
+    ) -> Pin<Box<dyn Future<Output = ProviderHttpResult<HttpExchangeResponse>> + Send + 'a>> {
+        self.send_ordinary_body_chunks(request, HttpRoutingPolicy::Inference, on_chunk)
     }
 
     /// Streams complete SSE events to the provider decoder during body reads.
@@ -567,6 +560,44 @@ impl AsyncProviderHttpTransport for ReqwestProviderHttpTransport {
 }
 
 impl ReqwestProviderHttpTransport {
+    fn send_ordinary_body_chunks<'a>(
+        &'a self,
+        request: &'a ProviderHttpRequest,
+        routing: HttpRoutingPolicy,
+        on_chunk: &'a mut (dyn FnMut(Vec<u8>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send),
+    ) -> Pin<Box<dyn Future<Output = ProviderHttpResult<HttpExchangeResponse>> + Send + 'a>> {
+        Box::pin(async move {
+            // Four bounded retained chunks plus one callback at most. Once
+            // saturated, stop progress rather than join noncontiguous bytes.
+            // This scoped forwarder is dropped with the exchange, not spawned.
+            let (sender, mut receiver) = tokio::sync::mpsc::channel(4);
+            let mut sender = Some(sender);
+            let mut enqueue = |chunk| {
+                if sender
+                    .as_ref()
+                    .is_some_and(|sender| sender.try_send(chunk).is_err())
+                {
+                    sender = None;
+                }
+                Box::pin(tokio::task::yield_now()) as Pin<Box<dyn Future<Output = ()> + Send>>
+            };
+            let forward = async {
+                while let Some(chunk) = receiver.recv().await {
+                    on_chunk(chunk).await;
+                }
+                std::future::pending::<()>().await;
+            };
+            let execution = HttpExecution {
+                routing,
+                ..HttpExecution::legacy(HttpResponseMode::Ordinary)
+            };
+            tokio::select! {
+                result = self.send_async_with_observers(request, execution, None, Some(&mut enqueue)) => result,
+                () = forward => unreachable!("forwarder remains pending after channel closure"),
+            }
+        })
+    }
+
     /// Runs the shared bounded response loop with optional typed observers.
     pub fn send_async_with_observers<'a>(
         &'a self,

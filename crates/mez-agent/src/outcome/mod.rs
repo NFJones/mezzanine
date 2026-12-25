@@ -576,7 +576,10 @@ pub fn runtime_action_result_is_feedback_candidate(result: &ActionResult) -> boo
     }
     if result.action_type == "shell_command"
         && result.status == ActionStatus::Failed
-        && error.code == "pane_not_ready"
+        && matches!(
+            error.code.as_str(),
+            "pane_not_ready" | "search_pane_sibling_not_started"
+        )
     {
         return true;
     }
@@ -755,9 +758,10 @@ pub fn runtime_action_result_is_abandoned_unstarted(result: &ActionResult) -> bo
     result.status == ActionStatus::Cancelled
         && result.is_error
         && (runtime_action_type_can_be_abandoned_unstarted(result.action_type)
-            // The persistence boundary, not generic sibling discovery, can
-            // produce this disposition after proving that no issue work began.
-            || matches!(result.action_type, "issue_add" | "issue_update" | "issue_query" | "issue_delete"))
+            // Only the owning runtime phase may prove these effects never began.
+            || matches!(result.action_type,
+                "issue_add" | "issue_update" | "issue_query" | "issue_delete"
+                    | "memory_search" | "memory_store" | "close_agent" | "spawn_agent"))
         && result
             .error
             .as_ref()

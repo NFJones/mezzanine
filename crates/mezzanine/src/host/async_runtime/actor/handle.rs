@@ -1050,6 +1050,24 @@ impl AsyncRuntimeSessionHandle {
     }
 
     #[cfg(test)]
+    pub(crate) async fn scheduler_reacquiring_for_tests(&self, turn_id: &str) -> Result<bool> {
+        self.request(|reply| AsyncRuntimeRequest::SchedulerReacquiringForTests {
+            turn_id: turn_id.to_owned(),
+            reply,
+        })
+        .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn external_publication_held_for_tests(
+        &self,
+        key: (String, String, String),
+    ) -> Result<bool> {
+        self.request(|reply| AsyncRuntimeRequest::ExternalPublicationHeldForTests { key, reply })
+            .await
+    }
+
+    #[cfg(test)]
     pub(crate) async fn budget_turn_deadline_for_tests(
         &self,
         turn_id: &str,

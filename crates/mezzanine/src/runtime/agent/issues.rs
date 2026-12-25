@@ -85,7 +85,9 @@ impl RuntimeSessionService {
         turn: &AgentTurnRecord,
         execution: &mut AgentTurnExecution,
     ) -> Result<usize> {
-        if execution.terminal_state != AgentTurnState::Running {
+        if execution.terminal_state != AgentTurnState::Running
+            && !self.search_local_suffix_owns_capacity(turn, execution)
+        {
             return Ok(0);
         }
         let Some(batch) = execution.response.action_batch.clone() else {

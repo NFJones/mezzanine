@@ -18,6 +18,7 @@ pub struct ProductPermissionPlanning<'a> {
     shell_classification: &'a str,
     sandbox_first_local_prompts: bool,
     macro_bridge_recipients: Vec<String>,
+    builtin_search_revision: Option<u64>,
 }
 
 impl<'a> ProductPermissionPlanning<'a> {
@@ -34,7 +35,13 @@ impl<'a> ProductPermissionPlanning<'a> {
             shell_classification: DEFAULT_COMMAND_SHELL_CLASSIFICATION,
             sandbox_first_local_prompts: false,
             macro_bridge_recipients: Vec::new(),
+            builtin_search_revision: if cfg!(test) { Some(0) } else { None },
         }
+    }
+
+    pub(crate) fn with_builtin_search_revision(mut self, revision: Option<u64>) -> Self {
+        self.builtin_search_revision = revision;
+        self
     }
 
     /// Selects the grammar from the same live pane shell identity that will
@@ -104,6 +111,31 @@ impl PermissionPlanning for ProductPermissionPlanning<'_> {
             )
     }
 
+    fn evaluate_search_command(&self, command: &str) -> PermissionEvaluation {
+        let mut policy = self.policy.clone();
+        policy.set_approval_bypass(false);
+        let mut evaluation = policy
+            .evaluate_shell_command_structured_with_approvals_scoped_for_shell_classification(
+                command,
+                self.approvals,
+                self.path_scopes,
+                self.shell_classification,
+            );
+        if let Some(denials) = policy.network_command_explicit_denials(
+            command,
+            self.path_scopes,
+            self.shell_classification,
+        ) {
+            evaluation.decision = RuleDecision::Forbid;
+            evaluation.matched_rule_ids.extend(denials);
+            evaluation.matched_rule_ids.sort_unstable();
+            evaluation.matched_rule_ids.dedup();
+        } else if evaluation.decision == RuleDecision::Prompt && self.policy.approval_bypass() {
+            evaluation.decision = RuleDecision::Allow;
+        }
+        evaluation
+    }
+
     fn shell_classification(&self) -> &str {
         self.shell_classification
     }
@@ -114,6 +146,10 @@ impl PermissionPlanning for ProductPermissionPlanning<'_> {
 
     fn approval_bypass(&self) -> bool {
         self.policy.approval_bypass()
+    }
+
+    fn builtin_search_revision(&self) -> Option<u64> {
+        self.builtin_search_revision
     }
 
     fn sandbox_first_local_prompts(&self) -> bool {

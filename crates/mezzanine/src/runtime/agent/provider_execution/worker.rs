@@ -625,6 +625,7 @@ impl RuntimeSessionService {
                     self.session_approvals(),
                     path_scopes.as_ref(),
                 )
+                .with_builtin_search_revision(self.integration.builtin_search_revision())
                 .with_shell_classification(shell_classification.as_str())
                 .with_sandbox_first_local_prompts(sandbox_first_local_prompts)
                 .with_macro_bridge_recipients(
@@ -976,6 +977,7 @@ impl RuntimeSessionService {
                     self.session_approvals(),
                     path_scopes.as_ref(),
                 )
+                .with_builtin_search_revision(self.integration.builtin_search_revision())
                 .with_shell_classification(shell_classification.as_str())
                 .with_sandbox_first_local_prompts(sandbox_first_local_prompts)
                 .with_macro_bridge_recipients(

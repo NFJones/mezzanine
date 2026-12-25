@@ -9,7 +9,10 @@ use super::super::{
     runtime_agent_turn_state_from_action_results, runtime_agent_turn_state_name,
     runtime_execution_ready_for_provider_continuation,
 };
-use super::response_continuation::{ConfigContinuation, ResponseContinuation, SpawnContinuation};
+use super::response_continuation::{
+    ConfigContinuation, ResponseContinuation, RetainedSearchSuffix, SearchSuffixWorkspace,
+    SpawnContinuation,
+};
 use crate::runtime::{RuntimeAgentProviderPersistenceOutcome, RuntimeAgentProviderPersistenceWork};
 
 /// Actor completion policy, separate from provider response and execution identity.
@@ -169,6 +172,7 @@ impl RuntimeSessionService {
             execution,
             observations: terminal_observations,
             defer_external_actions,
+            search_workspace: None,
         };
         if self.agent_turn_is_human_paused(&turn.turn_id) {
             return self.retain_human_paused_execution(
@@ -218,6 +222,7 @@ impl RuntimeSessionService {
             mut execution,
             observations: mut terminal_observations,
             defer_external_actions,
+            search_workspace,
         } = continuation;
         let turn = &retained_turn;
         let turn_id = turn.turn_id.as_str();
@@ -268,6 +273,7 @@ impl RuntimeSessionService {
             execution,
             observations: terminal_observations,
             defer_external_actions,
+            search_workspace,
         };
         if !RuntimeMetadataEffectFamily::McpDiscovery.has_evidence(&response.execution)
             && !RuntimeMetadataEffectFamily::AgentDiscovery.has_evidence(&response.execution)
@@ -315,12 +321,16 @@ impl RuntimeSessionService {
             mut execution,
             observations: mut terminal_observations,
             defer_external_actions,
+            search_workspace,
         } = response;
         let turn = &retained_turn;
         let model_profile = &retained_profile;
         let provider_id = retained_provider.as_str();
         let expected = self.metadata_suffix_predecessor(turn, &execution)?;
-        let mcp_actions_executed = if defer_external_actions {
+        let mcp_actions_executed = if defer_external_actions
+            || (execution.terminal_state == AgentTurnState::Blocked
+                && Self::network_batch_has_search(&execution))
+        {
             self.queue_running_mcp_actions_for_turn(turn, &mut execution)
         } else {
             self.execute_running_mcp_actions_for_turn_async(turn, &mut execution)
@@ -331,7 +341,113 @@ impl RuntimeSessionService {
         let mcp_actions_executed =
             self.settle_metadata_suffix_step(turn, expected, &execution, mcp_actions_executed)?;
         let actions_before_spawn = actions_before_metadata.saturating_add(mcp_actions_executed);
-        let needs_fork = execution.terminal_state == AgentTurnState::Running
+        if execution.terminal_state == AgentTurnState::Blocked
+            && Self::network_batch_has_search(&execution)
+            && execution.action_results.iter().any(|slot| {
+                slot.status == super::super::ActionStatus::Running
+                    && (matches!(
+                        slot.action_type,
+                        "spawn_agent"
+                            | "close_agent"
+                            | "memory_search"
+                            | "memory_store"
+                            | "issue_add"
+                            | "issue_update"
+                            | "issue_query"
+                            | "issue_delete"
+                    ) || (matches!(slot.action_type, "shell_command" | "config_change")
+                        && execution.action_results.iter().any(|sibling| {
+                            sibling.status == super::super::ActionStatus::Blocked
+                                && sibling.action_type == "shell_command"
+                        })
+                        && (slot.action_type == "config_change"
+                            || self.action_result_is_inactive_pending_shell_sibling(
+                                &turn.turn_id,
+                                slot,
+                            ))))
+            })
+        {
+            let id = turn.turn_id.clone();
+            if self.agent.retained_search_suffixes.contains_key(&id) {
+                return Err(super::super::MezError::conflict(
+                    "original search suffix already retained",
+                ));
+            }
+            self.agent.retained_search_suffixes.insert(
+                id,
+                Box::new(RetainedSearchSuffix {
+                    workspace: self.search_suffix_workspace(turn),
+                    source: SpawnContinuation {
+                        response: ResponseContinuation {
+                            turn: retained_turn.clone(),
+                            model_profile: retained_profile.clone(),
+                            provider_id: retained_provider.clone(),
+                            execution: execution.clone(),
+                            observations: terminal_observations.clone(),
+                            defer_external_actions,
+                            search_workspace: None,
+                        },
+                        actions_before_spawn,
+                        prepared_fork: None,
+                    },
+                }),
+            );
+            return Box::pin(self.finalize_agent_provider_execution_after_persistence(
+                turn,
+                model_profile,
+                provider_id,
+                execution,
+                terminal_observations,
+                actions_before_spawn,
+            ))
+            .await;
+        }
+        Box::pin(
+            self.resume_agent_provider_execution_at_spawn(SpawnContinuation {
+                response: ResponseContinuation {
+                    turn: retained_turn,
+                    model_profile: retained_profile,
+                    provider_id: retained_provider,
+                    execution,
+                    observations: terminal_observations,
+                    defer_external_actions,
+                    search_workspace,
+                },
+                actions_before_spawn,
+                prepared_fork: None,
+            }),
+        )
+        .await
+    }
+
+    /// Resumes the original spawn phase, deferring durable fork history to
+    /// its read-only worker before any child allocation.
+    async fn resume_agent_provider_execution_at_spawn(
+        &mut self,
+        mut continuation: SpawnContinuation,
+    ) -> Result<AgentTurnExecution> {
+        let response = &continuation.response;
+        let turn = &response.turn;
+        if self.agent_turn_is_human_paused(&turn.turn_id) {
+            let response = continuation.response;
+            return self.retain_human_paused_execution(
+                &response.turn,
+                response.execution,
+                response.observations.results(),
+            );
+        }
+        if response
+            .search_workspace
+            .as_deref()
+            .is_some_and(|original| original != &self.search_suffix_workspace(turn))
+        {
+            return Err(super::super::MezError::conflict(
+                "retained search suffix workspace or store destination changed before spawn phase",
+            ));
+        }
+        let execution = &response.execution;
+        let needs_fork = continuation.prepared_fork.is_none()
+            && execution.terminal_state == AgentTurnState::Running
             && execution
                 .response
                 .action_batch
@@ -350,19 +466,22 @@ impl RuntimeSessionService {
                         })
                     })
                 });
-        if defer_external_actions
+        if response.defer_external_actions
             && self.persistence.provider_settlement_uses_adapter()
             && needs_fork
             && let Some(read) = self.prepare_subagent_fork_read_work(&turn.agent_id)?
         {
             let generation = self.queue_provider_settlement_phase(
                 turn,
-                model_profile,
-                provider_id,
-                &execution,
-                &terminal_observations,
-                actions_before_spawn,
-                Some(read),
+                &response.model_profile,
+                &response.provider_id,
+                execution,
+                &response.observations,
+                continuation.actions_before_spawn,
+                Some(crate::runtime::agent_state::RuntimeProviderForkRead {
+                    read,
+                    search_workspace: response.search_workspace.clone(),
+                }),
                 None,
             )?;
             if let Some(source) = self
@@ -372,38 +491,7 @@ impl RuntimeSessionService {
             {
                 source.fork_generation = Some(generation);
             }
-            return Ok(execution);
-        }
-        Box::pin(
-            self.resume_agent_provider_execution_at_spawn(SpawnContinuation {
-                response: ResponseContinuation {
-                    turn: retained_turn,
-                    model_profile: retained_profile,
-                    provider_id: retained_provider,
-                    execution,
-                    observations: terminal_observations,
-                    defer_external_actions,
-                },
-                actions_before_spawn,
-                prepared_fork: None,
-            }),
-        )
-        .await
-    }
-
-    /// Resumes at the spawn family after an optional off-actor fork read.
-    /// Earlier action families and provider accounting must never be replayed.
-    async fn resume_agent_provider_execution_at_spawn(
-        &mut self,
-        mut continuation: SpawnContinuation,
-    ) -> Result<AgentTurnExecution> {
-        if self.agent_turn_is_human_paused(&continuation.response.turn.turn_id) {
-            let response = continuation.response;
-            return self.retain_human_paused_execution(
-                &response.turn,
-                response.execution,
-                response.observations.results(),
-            );
+            return Ok(continuation.response.execution);
         }
         if self.runtime_budget_assembly_enabled()
             && continuation.response.execution.terminal_state == AgentTurnState::Running
@@ -443,7 +531,8 @@ impl RuntimeSessionService {
         let observations = &mut response.observations;
         use super::super::metadata_effects::RuntimeMetadataEffectFamily;
         let claim_close = self.runtime_budget_assembly_enabled()
-            && execution.terminal_state == AgentTurnState::Running
+            && (execution.terminal_state == AgentTurnState::Running
+                || self.search_local_suffix_owns_capacity(turn, execution))
             && RuntimeMetadataEffectFamily::CloseAgents.has_evidence(execution);
         if claim_close {
             // A stored send can own the canonical prefix before the first
@@ -533,7 +622,10 @@ impl RuntimeSessionService {
         // settle; its waiting result must not block their ordered publication.
         self.retain_joined_parent_execution(turn, execution)?;
         let expected = self.metadata_suffix_predecessor(turn, execution)?;
-        if claim_close && execution.terminal_state == AgentTurnState::Running {
+        if claim_close
+            && (execution.terminal_state == AgentTurnState::Running
+                || self.search_local_suffix_owns_capacity(turn, execution))
+        {
             // The preceding family (including one retained across a fork read)
             // has published its settled prefix. Only the new close pass owns
             // the next action; it must not inherit the earlier writer grant.
@@ -604,32 +696,281 @@ impl RuntimeSessionService {
             .retained_config_continuations
             .keys()
             .chain(self.agent.retained_metadata_continuations.keys())
+            .chain(self.agent.retained_search_suffixes.keys())
     }
 
     pub(crate) fn retained_config_continuation_owns_turn(&self, turn_id: &str) -> bool {
         self.agent
             .retained_config_continuations
             .contains_key(turn_id)
+            || self.agent.retained_search_suffixes.contains_key(turn_id)
             || self
                 .agent
                 .retained_metadata_continuations
                 .contains_key(turn_id)
     }
 
+    /// Withdraw only the parked phase for this response, after canonical
+    /// failure settlement proves that its remaining slots will not run.
+    pub(in crate::runtime::agent) fn retire_failed_search_suffix(
+        &mut self,
+        execution: &AgentTurnExecution,
+    ) -> Result<()> {
+        if self.retained_search_suffix_matches(execution)? {
+            self.agent
+                .retained_search_suffixes
+                .remove(&execution.request.turn_id);
+        }
+        Ok(())
+    }
+
+    pub(in crate::runtime::agent) fn retained_search_suffix_matches(
+        &self,
+        execution: &AgentTurnExecution,
+    ) -> Result<bool> {
+        let Some(source) = self
+            .agent
+            .retained_search_suffixes
+            .get(&execution.request.turn_id)
+        else {
+            return Ok(false);
+        };
+        let original = &source.source.response.execution;
+        Ok(original.request == execution.request
+            && original.response.action_batch == execution.response.action_batch
+            && super::provider_log_execution_group_id(original)?
+                == super::provider_log_execution_group_id(execution)?)
+    }
+
+    pub(super) fn search_suffix_workspace(&self, turn: &AgentTurnRecord) -> SearchSuffixWorkspace {
+        let config_root = self.integration.config_root().map(ToOwned::to_owned);
+        let issue_database = config_root
+            .as_ref()
+            .map(|root| super::super::issues::runtime_issue_database_path(self, root));
+        let issue_project = config_root
+            .as_ref()
+            .map(|root| super::super::issues::issue_action_project(self, turn, root));
+        SearchSuffixWorkspace {
+            directory: self.agent_effective_working_directory(&turn.pane_id),
+            config_root,
+            issue_database,
+            issue_project,
+            memory_scopes: self.memory_action_search_scopes(turn),
+        }
+    }
+
+    /// Only the local families this suffix originally parked may precede an
+    /// exact dependent pane prompt. Keep its slot Blocked throughout.
+    pub(in crate::runtime::agent) fn search_local_suffix_eligible(
+        execution: &AgentTurnExecution,
+    ) -> bool {
+        use super::super::ActionStatus;
+        execution.terminal_state == AgentTurnState::Blocked
+            && Self::network_batch_has_search(execution)
+            && execution
+                .action_results
+                .iter()
+                .all(|slot| match slot.status {
+                    ActionStatus::Blocked => slot.action_type == "shell_command",
+                    ActionStatus::Running => matches!(
+                        slot.action_type,
+                        "close_agent"
+                            | "memory_search"
+                            | "memory_store"
+                            | "issue_add"
+                            | "issue_update"
+                            | "issue_query"
+                            | "issue_delete"
+                    ),
+                    _ => slot.is_terminal() && !slot.is_error,
+                })
+    }
+
+    /// Local dispatch may advance only after the original prompt was recorded
+    /// and the exact blocked turn reacquired its scheduler slot.
+    pub(in crate::runtime::agent) fn search_local_suffix_owns_capacity(
+        &self,
+        turn: &AgentTurnRecord,
+        execution: &AgentTurnExecution,
+    ) -> bool {
+        Self::search_local_suffix_eligible(execution)
+            && !self.search_batch_has_independent_prompt(&turn.turn_id, execution)
+            && self.agent.agent_scheduler.running_turns().any(|work| {
+                work.turn_id == turn.turn_id
+                    && work.agent_id == turn.agent_id
+                    && work.conversation_id == turn.conversation_id
+            })
+    }
+
+    /// The parked suffix can precede dependent pane approval, but cannot
+    /// consume a prompt, issue external work, or start a new provider request.
+    fn retained_search_suffix_ready(&self, turn_id: &str, source: &RetainedSearchSuffix) -> bool {
+        let original = &source.source.response.turn;
+        self.agent_turn_ledger().turn(turn_id).is_some_and(|turn| {
+            matches!(
+                turn.state,
+                AgentTurnState::Running | AgentTurnState::Blocked
+            ) && turn.agent_id == original.agent_id
+                && turn.pane_id == original.pane_id
+                && turn.conversation_id == original.conversation_id
+                && self
+                    .agent_shell_store()
+                    .get(&turn.pane_id)
+                    .is_some_and(|session| {
+                        session.session_id == turn.conversation_id
+                            && session.running_turn_id.as_deref() == Some(turn_id)
+                    })
+        }) && (self
+            .agent
+            .agent_scheduler
+            .running_turns()
+            .any(|work| work.turn_id == turn_id)
+            || self
+                .agent
+                .agent_scheduler
+                .blocked_turns()
+                .any(|work| work.turn_id == turn_id))
+            && self.session.layout_owner_client_id().is_some()
+            && !self.agent_turn_is_human_paused(turn_id)
+            && !self.agent_provider_failure_is_refused(turn_id)
+            && !self
+                .agent
+                .pending_agent_provider_persistence
+                .contains(turn_id)
+            && self.search_suffix_publication_ready(turn_id)
+            && self
+                .agent_turn_executions()
+                .get(turn_id)
+                .is_some_and(|execution| {
+                    (execution.terminal_state == AgentTurnState::Running
+                        && execution.action_results.iter().all(|slot| {
+                            slot.status != super::super::ActionStatus::Blocked
+                                && (!matches!(
+                                    slot.action_type,
+                                    "web_search" | "fetch_url" | "mcp_call"
+                                ) || slot.is_terminal())
+                        }))
+                        || ((Self::search_local_suffix_eligible(execution)
+                            || self.parked_search_effect_conflicts_with_pane(execution))
+                            && execution
+                                .action_results
+                                .iter()
+                                .filter(|slot| slot.status == super::super::ActionStatus::Blocked)
+                                .all(|slot| {
+                                    self.has_original_pending_search_pane_prompt(
+                                        original, execution, slot,
+                                    )
+                                }))
+                })
+    }
+
+    /// A joined child or another pane command can need the very capacity or
+    /// writer that the dependent approval is waiting for. Refuse only work
+    /// that has not issued and is still owned by the original parked response.
+    fn parked_search_effect_conflicts_with_pane(&self, execution: &AgentTurnExecution) -> bool {
+        execution.terminal_state == AgentTurnState::Blocked
+            && execution.action_results.iter().any(|slot| {
+                slot.status == super::super::ActionStatus::Blocked
+                    && slot.action_type == "shell_command"
+            })
+            && execution
+                .action_results
+                .iter()
+                .any(|slot| self.parked_search_conflicting_action(execution, slot))
+            && execution.action_results.iter().all(|slot| {
+                !matches!(slot.action_type, "web_search" | "fetch_url" | "mcp_call")
+                    || slot.is_terminal()
+            })
+    }
+
+    fn parked_search_conflicting_action(
+        &self,
+        execution: &AgentTurnExecution,
+        slot: &super::super::ActionResult,
+    ) -> bool {
+        slot.status == super::super::ActionStatus::Running
+            // The matching parked response is still before spawn and config;
+            // neither slot can have obtained its effect claim from this pass.
+            && (matches!(slot.action_type, "spawn_agent" | "config_change")
+                || self.action_result_is_inactive_pending_shell_sibling(
+                    &execution.request.turn_id,
+                    slot,
+                ))
+    }
+
+    fn reject_parked_search_conflicting_actions(
+        &mut self,
+        mut original: SpawnContinuation,
+    ) -> Result<SpawnContinuation> {
+        use super::super::{ActionResult, ActionStatus, MezError};
+        let response = &mut original.response;
+        let before = response.execution.clone();
+        let batch =
+            before.response.action_batch.as_ref().ok_or_else(|| {
+                MezError::invalid_state("parked search suffix has no action batch")
+            })?;
+        for slot in &mut response.execution.action_results {
+            if self.parked_search_conflicting_action(&before, slot) {
+                let action = batch
+                    .actions
+                    .iter()
+                    .find(|action| {
+                        action.id == slot.action_id && action.action_type() == slot.action_type
+                    })
+                    .ok_or_else(|| {
+                        MezError::invalid_state("parked search sibling lost its original action")
+                    })?;
+                let (code, message) = match slot.action_type {
+                    "spawn_agent" => (
+                        "invalid_params",
+                        "submit spawn_agent separately from a search batch awaiting pane approval",
+                    ),
+                    "config_change" => (
+                        "invalid_params",
+                        "submit config_change separately from a search batch awaiting pane approval",
+                    ),
+                    _ => (
+                        "search_pane_sibling_not_started",
+                        "submit shell work separately from a search batch awaiting a dependent pane approval",
+                    ),
+                };
+                *slot = ActionResult::failed(
+                    &response.turn,
+                    action,
+                    ActionStatus::Failed,
+                    code,
+                    message,
+                )?;
+            }
+        }
+        self.adopt_completion_canonical_transition(&response.turn, &before, &response.execution)?;
+        response.observations.observe(&response.execution);
+        Ok(original)
+    }
+
+    pub(crate) fn retained_search_suffix_recovery_needed(&self) -> bool {
+        self.agent
+            .retained_search_suffixes
+            .iter()
+            .any(|(id, source)| self.retained_search_suffix_ready(id, source))
+    }
+
     /// Detached owners need no poll until attachment; stale binding/ledger
     /// owners still need retirement. Human Pause never supplies resume authority.
     pub(crate) fn retained_config_continuation_recovery_needed(&self) -> bool {
-        self.agent
-            .retained_metadata_continuations
-            .values()
-            .any(|source| {
-                let turn = &source.response.turn;
-                (self
-                    .agent_provider_persistence_generation(&turn.turn_id)
-                    .is_none()
-                    || self.budget_persistence_claim_is_quiescent(&turn.turn_id))
-                    && !self.retained_config_binding_current(turn)
-            })
+        self.retained_search_suffix_recovery_needed()
+            || self
+                .agent
+                .retained_metadata_continuations
+                .values()
+                .any(|source| {
+                    let turn = &source.response.turn;
+                    (self
+                        .agent_provider_persistence_generation(&turn.turn_id)
+                        .is_none()
+                        || self.budget_persistence_claim_is_quiescent(&turn.turn_id))
+                        && !self.retained_config_binding_current(turn)
+                })
             || self
                 .agent
                 .retained_config_continuations
@@ -692,13 +1033,117 @@ impl RuntimeSessionService {
     /// loss interrupts only the original turn, never its replacement pane.
     pub(crate) async fn resume_retained_config_continuations(&mut self) -> Result<usize> {
         let metadata_retired = self.reconcile_retained_metadata_continuations()?;
+        let search_ids = self
+            .agent
+            .retained_search_suffixes
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut resumed = metadata_retired;
+        for id in search_ids {
+            let Some(source) = self.agent.retained_search_suffixes.get(&id) else {
+                continue;
+            };
+            if !self.retained_search_suffix_ready(&id, source) {
+                continue;
+            }
+            let current = self.agent_turn_executions()[&id].clone();
+            let original = source.source.response.turn.clone();
+            let profile = source.source.response.model_profile.clone();
+            let provider = source.source.response.provider_id.clone();
+            let validation = self
+                .ensure_completion_settlement_source_current(&original, &current)
+                .and_then(|()| {
+                    if !self.retained_search_suffix_matches(&current)? {
+                        return Err(super::super::MezError::conflict(
+                            "retained search suffix differs from the original response",
+                        ));
+                    }
+                    Ok(())
+                });
+            if validation.is_ok()
+                && self
+                    .agent
+                    .agent_scheduler
+                    .blocked_turns()
+                    .any(|work| work.turn_id == id)
+            {
+                match self.agent.agent_scheduler.requeue_blocked(&id) {
+                    Ok(_) => self.start_ready_agent_turns()?,
+                    Err(error)
+                        if error.kind() == mez_agent::scheduler::SchedulerErrorKind::QueueFull =>
+                    {
+                        self.start_ready_agent_turns_with_blocked_fallback(None, Some(&id))?
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                if !self
+                    .agent
+                    .agent_scheduler
+                    .running_turns()
+                    .any(|work| work.turn_id == id)
+                {
+                    continue;
+                }
+            }
+            let Some(parked) = self.agent.retained_search_suffixes.remove(&id) else {
+                continue;
+            };
+            let RetainedSearchSuffix {
+                mut source,
+                workspace,
+            } = *parked;
+            let result = match validation {
+                Ok(()) if self.search_suffix_workspace(&original) != workspace => {
+                    Err(super::super::MezError::conflict(
+                        "retained search suffix workspace or store destination changed",
+                    ))
+                }
+                Ok(()) => {
+                    source.response.observations.observe(&current);
+                    source.response.execution = current;
+                    source.response.search_workspace = Some(Box::new(workspace));
+                    if let Some(turn) = self.agent_turn_ledger().turn(&id) {
+                        source.response.turn = turn.clone();
+                    }
+                    if self.parked_search_effect_conflicts_with_pane(&source.response.execution) {
+                        match self.reject_parked_search_conflicting_actions(source) {
+                            Ok(source) => {
+                                let response = source.response;
+                                Box::pin(self.finalize_agent_provider_execution_after_persistence(
+                                    &response.turn,
+                                    &response.model_profile,
+                                    &response.provider_id,
+                                    response.execution,
+                                    response.observations,
+                                    source.actions_before_spawn,
+                                ))
+                                .await
+                            }
+                            Err(error) => Err(error),
+                        }
+                    } else {
+                        Box::pin(self.resume_agent_provider_execution_at_spawn(source)).await
+                    }
+                }
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result {
+                self.fail_agent_turn_after_provider_completion_application_error(
+                    &original,
+                    &provider,
+                    Some(&profile),
+                    &error,
+                );
+            }
+            resumed = resumed.saturating_add(1);
+        }
         let ids = self
             .agent
             .retained_config_continuations
             .keys()
             .cloned()
             .collect::<Vec<_>>();
-        let mut resumed = metadata_retired;
         for id in ids {
             let source = &self.agent.retained_config_continuations[&id];
             let original = source.response.turn.clone();
@@ -886,6 +1331,7 @@ impl RuntimeSessionService {
                     mut execution,
                     observations: mut terminal_observations,
                     defer_external_actions,
+                    search_workspace,
                 },
             actions_before_config,
             config,
@@ -910,6 +1356,7 @@ impl RuntimeSessionService {
                     execution: config.execution().clone(),
                     observations: terminal_observations,
                     defer_external_actions,
+                    search_workspace,
                 },
                 actions_before_config,
                 config: Some(config),
@@ -934,6 +1381,7 @@ impl RuntimeSessionService {
                 execution,
                 observations: terminal_observations,
                 defer_external_actions,
+                search_workspace,
             },
             actions_before_config.saturating_add(config_actions_executed),
         )
@@ -954,6 +1402,7 @@ impl RuntimeSessionService {
             mut execution,
             observations: mut terminal_observations,
             defer_external_actions,
+            search_workspace,
         } = response;
         let turn = &retained_turn;
         let turn_id = turn.turn_id.as_str();
@@ -961,19 +1410,18 @@ impl RuntimeSessionService {
         let provider_id = retained_provider.as_str();
         #[cfg(test)]
         self.take_config_phase_fault_for_tests(turn_id, "suffix")?;
-        let persistence_actions_pending = execution.terminal_state == AgentTurnState::Running
-            && execution.action_results.iter().any(|result| {
-                result.status == super::super::ActionStatus::Running
-                    && matches!(
-                        result.action_type,
-                        "memory_search"
-                            | "memory_store"
-                            | "issue_add"
-                            | "issue_update"
-                            | "issue_query"
-                            | "issue_delete"
-                    )
-            });
+        let persistence_actions_pending = (execution.terminal_state == AgentTurnState::Running
+            || self.search_local_suffix_owns_capacity(turn, &execution))
+            && super::persistence::persistence_action_pending(&execution, false);
+        if persistence_actions_pending
+            && search_workspace
+                .as_deref()
+                .is_some_and(|original| original != &self.search_suffix_workspace(turn))
+        {
+            return Err(super::super::MezError::conflict(
+                "retained search suffix workspace or store destination changed before persistence",
+            ));
+        }
         if defer_external_actions
             && self.persistence.provider_settlement_uses_adapter()
             && persistence_actions_pending
@@ -1032,15 +1480,19 @@ impl RuntimeSessionService {
             )?;
             return Ok(execution);
         }
+        let expected = self.metadata_suffix_predecessor(turn, &execution)?;
         let memory_result = self.execute_running_memory_actions_for_turn(turn, &mut execution);
         terminal_observations.observe(&execution);
         self.observe_retained_config_suffix(turn_id, &execution, &terminal_observations);
-        let memory_actions_executed = memory_result?;
+        let memory_actions_executed =
+            self.settle_metadata_suffix_step(turn, expected, &execution, memory_result)?;
         self.publish_skipped_issue_actions(turn, &mut execution)?;
+        let expected = self.metadata_suffix_predecessor(turn, &execution)?;
         let issue_result = self.execute_running_issue_actions_for_turn(turn, &mut execution);
         terminal_observations.observe(&execution);
         self.observe_retained_config_suffix(turn_id, &execution, &terminal_observations);
-        let _issue_actions_executed = issue_result?;
+        let _issue_actions_executed =
+            self.settle_metadata_suffix_step(turn, expected, &execution, issue_result)?;
         self.finalize_agent_provider_execution_after_persistence(
             turn,
             model_profile,
@@ -1062,7 +1514,7 @@ impl RuntimeSessionService {
         execution: &AgentTurnExecution,
         observations: &RuntimeTerminalActionObservations,
         actions_before_spawn: usize,
-        fork_read: Option<crate::runtime::control::RuntimeSubagentForkReadWork>,
+        fork_read: Option<crate::runtime::agent_state::RuntimeProviderForkRead>,
         bookkeeping_read: Option<crate::runtime::RuntimeBookkeepingTranscriptReadWork>,
     ) -> Result<u64> {
         let (generation, issuance) = self.mark_agent_provider_persistence_phase(&turn.turn_id);
@@ -1150,7 +1602,11 @@ impl RuntimeSessionService {
         })?;
         let mut terminal_observations = RuntimeTerminalActionObservations::default();
         terminal_observations.observe_results(&settled_action_results_before_persistence);
-        if let Some(read) = fork_read {
+        if let Some(crate::runtime::agent_state::RuntimeProviderForkRead {
+            read,
+            search_workspace,
+        }) = fork_read
+        {
             let id = turn.turn_id.clone();
             let metadata_owner = self.agent.retained_metadata_continuations.get(&id);
             if metadata_owner.is_some_and(|source| {
@@ -1187,6 +1643,7 @@ impl RuntimeSessionService {
                         execution,
                         observations: terminal_observations,
                         defer_external_actions: true,
+                        search_workspace,
                     },
                     actions_before_spawn: actions_executed_before_persistence,
                     prepared_fork: Some((read, snapshot)),
@@ -1243,6 +1700,7 @@ impl RuntimeSessionService {
         );
         terminal_observations.observe(&execution);
         if execution.terminal_state == AgentTurnState::Running
+            || Self::search_local_suffix_eligible(&execution)
             || context
                 .as_ref()
                 .is_some_and(|context| context.issue_family_started)
@@ -1401,17 +1859,51 @@ impl RuntimeSessionService {
             &execution.action_results,
         )?;
         self.record_runtime_agent_patch_results_for_turn(turn, &execution);
+        if execution.terminal_state == AgentTurnState::Blocked {
+            let hooks = self.apply_permission_request_hooks_for_execution(turn, &mut execution);
+            let last_prompt_denied = hooks.as_ref().is_ok_and(|count| *count > 0)
+                && execution.terminal_state == AgentTurnState::Failed;
+            terminal_observations.observe(&execution);
+            self.observe_retained_config_suffix(&turn.turn_id, &execution, &terminal_observations);
+            if hooks? > 0 {
+                self.commit_settled_action_results_context(
+                    &turn.turn_id,
+                    terminal_observations.results(),
+                )?;
+                if last_prompt_denied {
+                    // No approval callback will release these original slots.
+                    self.offer_unissued_network_siblings(turn, &execution);
+                }
+            }
+        }
         let siblings = self.settle_unstarted_action_siblings(turn, &mut execution);
         self.observe_retained_config_suffix(&turn.turn_id, &execution, &terminal_observations);
         siblings?;
+        let has_pending_pane = execution.terminal_state == AgentTurnState::Blocked
+            && execution.action_results.iter().any(|slot| {
+                slot.status == super::super::ActionStatus::Blocked
+                    && self.has_original_pending_search_pane_prompt(turn, &execution, slot)
+            });
+        let before_skips = has_pending_pane.then(|| execution.clone());
+        if (execution.terminal_state == AgentTurnState::Failed || has_pending_pane)
+            && !self
+                .settle_failed_search_skipped_slots(turn, &mut execution)?
+                .is_empty()
+        {
+            if let Some(before) = before_skips {
+                self.adopt_completion_canonical_transition(turn, &before, &execution)?;
+            }
+            terminal_observations.observe(&execution);
+            self.observe_retained_config_suffix(&turn.turn_id, &execution, &terminal_observations);
+        }
+        if execution.terminal_state == AgentTurnState::Failed {
+            if self.execution_has_running_external_sibling(&turn.turn_id, &execution) {
+                execution.terminal_state = AgentTurnState::Running;
+            }
+        }
         if execution.terminal_state == AgentTurnState::Failed {
             let error = runtime_agent_execution_failure_error(&execution);
             self.append_provider_request_failure_audit(turn, model_profile, provider_id, &error)?;
-        }
-        if execution.terminal_state == AgentTurnState::Blocked {
-            let hooks = self.apply_permission_request_hooks_for_execution(turn, &mut execution);
-            self.observe_retained_config_suffix(&turn.turn_id, &execution, &terminal_observations);
-            hooks?;
         }
         self.finalize_settled_outbound_message_previews(&turn.pane_id, &turn.turn_id, &execution)
             .map_err(|error| {
@@ -1495,6 +1987,7 @@ impl RuntimeSessionService {
             }
         } else if execution.terminal_state == AgentTurnState::Blocked {
             self.queue_blocked_approvals_for_execution(turn, &execution)?;
+            self.offer_unissued_network_siblings(turn, &execution);
             self.agent_turn_executions_mut()
                 .insert(turn_id.to_string(), execution.clone());
             let _ = self.agent.agent_scheduler.block_running(turn_id);
@@ -1634,7 +2127,9 @@ impl RuntimeSessionService {
                     &execution.request,
                 )?
             {
-                if self.parent_has_pending_joined_tasks(turn_id) {
+                if self.parent_has_pending_joined_tasks(turn_id)
+                    || self.completion_owns_transcript_policy(turn_id)
+                {
                     self.agent_turn_executions_mut()
                         .insert(turn_id.to_string(), execution.clone());
                     self.admit_completion_provider_continuation(turn_id)?;

@@ -23,3 +23,5 @@ pub(crate) use persistence::execute_agent_provider_persistence_work;
 pub(crate) use recovery::{ProviderFailureRecoveryDecision, decide_provider_failure_recovery};
 pub(super) use response_continuation::ConfigContinuation;
 pub(super) use response_continuation::MetadataContinuation;
+pub(super) use response_continuation::RetainedSearchSuffix;
+pub(in crate::runtime) use response_continuation::SearchSuffixWorkspace;
