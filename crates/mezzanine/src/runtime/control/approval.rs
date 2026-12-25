@@ -140,10 +140,8 @@ impl RuntimeSessionService {
                     .is_some_and(|approval| {
                         approval.state == mez_agent::permissions::BlockedApprovalState::Pending
                     })
-                && let Err(error) = self.check_search_batch_decision_reacquisition(
-                    &approval_id,
-                    matches!(kind, ApprovalDecision::Approve | ApprovalDecision::Redirect),
-                )
+                && let Err(error) =
+                    self.check_search_batch_decision_reacquisition(&approval_id, kind)
             {
                 return runtime_json_rpc_error(&request.id, error.kind(), error.message());
             }

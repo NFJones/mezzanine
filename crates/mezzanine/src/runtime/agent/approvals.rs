@@ -19,6 +19,7 @@ use super::{
 };
 use crate::runtime::RuntimeSandboxFallbackAudit;
 use crate::runtime::service_state::DeferredApprovalPolicy;
+use mez_agent::permissions::ApprovalDecision;
 
 /// Exact human decision and its observed pane context. This is permission
 /// evidence only; it does not confer an effect claim or survive turn retirement.
@@ -129,7 +130,7 @@ impl RuntimeSessionService {
     pub(crate) fn check_search_batch_decision_reacquisition(
         &self,
         approval_id: &str,
-        reacquires_capacity: bool,
+        decision: ApprovalDecision,
     ) -> Result<()> {
         let Some(reference) = self.agent.blocked_agent_approval_refs.get(approval_id) else {
             return Ok(());
@@ -182,7 +183,10 @@ impl RuntimeSessionService {
                 "a prerequisite in this search batch is still in flight, queued, or awaiting publication; retry this pane decision after it settles",
             ));
         }
-        if !reacquires_capacity {
+        if !matches!(
+            decision,
+            ApprovalDecision::Approve | ApprovalDecision::Redirect
+        ) {
             if reference.budget_pane_context.is_some()
                 && let Some(execution) = self.agent_turn_executions().get(&reference.turn_id)
                 && Self::network_batch_has_search(execution)
@@ -206,16 +210,28 @@ impl RuntimeSessionService {
             }
             return Ok(());
         }
-        if reference.budget_pane_context.is_some()
-            && self
-                .agent
-                .agent_scheduler
-                .blocked_turns()
-                .any(|work| work.turn_id == reference.turn_id)
-            && self
-                .agent_turn_executions()
-                .get(&reference.turn_id)
-                .is_some_and(Self::network_batch_has_search)
+        let Some(execution) = self.agent_turn_executions().get(&reference.turn_id) else {
+            return Ok(());
+        };
+        if !Self::network_batch_has_search(execution) {
+            return Ok(());
+        }
+        if self
+            .agent
+            .agent_scheduler
+            .blocked_turns()
+            .any(|work| work.turn_id == reference.turn_id)
+            && execution.action_results.iter().any(|slot| {
+                slot.action_id == reference.action_id && slot.status == ActionStatus::Blocked
+            })
+            && let Some(action) = execution.response.action_batch.as_ref().and_then(|batch| {
+                batch
+                    .actions
+                    .iter()
+                    .find(|action| action.id == reference.action_id)
+            })
+            && (decision == ApprovalDecision::Redirect
+                || !self.approval_uses_stored_message_route(action))
         {
             self.agent
                 .agent_scheduler
@@ -226,10 +242,6 @@ impl RuntimeSessionService {
             .agent_scheduler
             .reacquiring_turns()
             .any(|work| work.turn_id == reference.turn_id)
-            || !self
-                .agent_turn_executions()
-                .get(&reference.turn_id)
-                .is_some_and(Self::network_batch_has_search)
         {
             return Ok(());
         }
@@ -1062,7 +1074,7 @@ impl RuntimeSessionService {
         policy: DeferredApprovalPolicy,
     ) -> Result<usize> {
         if self
-            .check_search_batch_decision_reacquisition(approval_id, true)
+            .check_search_batch_decision_reacquisition(approval_id, ApprovalDecision::Approve)
             .is_err()
         {
             if let Some(reference) = self.agent.blocked_agent_approval_refs.get_mut(approval_id) {
@@ -1555,9 +1567,7 @@ impl RuntimeSessionService {
             }
         }
         let macro_target = self.approved_message_macro_target(&action);
-        let stored_message_approval = action.action_type() == "send_message"
-            && macro_target.is_none()
-            && self.stored_message_actions_enabled();
+        let stored_message_approval = self.approval_uses_stored_message_route(&action);
         if self.runtime_budget_assembly_enabled()
             && (approval.action_kind == "send_message"
                 || approval_ref.message_action.is_some()

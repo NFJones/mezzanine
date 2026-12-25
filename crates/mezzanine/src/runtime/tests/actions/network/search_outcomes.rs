@@ -1685,6 +1685,125 @@ async fn approved_search_claim_keeps_one_plan_across_reload_and_audit() {
     .await;
 }
 
+/// A full ready queue must leave the original decision retryable, without
+/// dispatching either action or losing the independently allowed fetch.
+#[tokio::test]
+async fn search_decision_remains_pending_when_ready_queue_is_full() {
+    for (decision, count_limited) in [("approve", true), ("redirect", false)] {
+        Box::pin(async move {
+            let mut service = test_runtime_service();
+            let checked = AssertUnwindSafe(async {
+                let (turn, search, fetch) =
+                    Box::pin(queue_search_and_fetch(&mut service, false, true)).await;
+                let primary = service.session().layout_owner_client_id().unwrap().clone();
+                let approval = service.blocked_approvals().pending()[0].id.clone();
+                let filler = mez_agent::ScheduledWork {
+                    turn_id: "queue-filler".into(),
+                    conversation_id: "queue-filler".into(),
+                    agent_id: "queue-filler".into(),
+                    pane_id: Some("%2".into()),
+                    kind: mez_agent::ScheduledWorkKind::ShellCapable,
+                };
+                let scheduler = service.agent_scheduler_mut();
+                scheduler.enqueue(filler).unwrap();
+                let bytes = scheduler.snapshot().queued_bytes;
+                scheduler
+                    .set_queue_limits(
+                        if count_limited { 1 } else { 2 },
+                        if count_limited { usize::MAX } else { bytes },
+                    )
+                    .unwrap();
+                let body = serde_json::json!({"jsonrpc":"2.0","id":"search-under-pressure",
+                    "method":"approval/decide", "params":{"approval_id":approval,
+                    "decision":decision, "instruction":"Use the offline alternative",
+                    "idempotency_key":"search-under-pressure"}})
+                .to_string();
+                let response = service.dispatch_runtime_control_body(&body, &primary);
+                assert!(
+                    response.contains("scheduler queue admission limit exceeded"),
+                    "{response}"
+                );
+                assert_eq!(service.blocked_approvals().pending()[0].id, approval);
+                assert_eq!(service.agent_scheduler().snapshot().reacquiring, 0);
+                assert!(
+                    service
+                        .agent_scheduler()
+                        .blocked_turns()
+                        .any(|work| work.turn_id == turn.turn_id)
+                );
+                for action in [&search, &fetch] {
+                    assert!(
+                        service
+                            .claim_approved_external_action(&turn.turn_id, &action.id)
+                            .unwrap()
+                            .is_none()
+                    );
+                }
+
+                let scheduler = service.agent_scheduler_mut();
+                scheduler.cancel("queue-filler").unwrap();
+                scheduler.set_queue_limits(2, usize::MAX).unwrap();
+                let response = service.dispatch_runtime_control_body(&body, &primary);
+                assert!(
+                    serde_json::from_str::<serde_json::Value>(&response)
+                        .unwrap()
+                        .get("error")
+                        .is_none(),
+                    "{response}"
+                );
+                assert!(service.blocked_approvals().pending().is_empty());
+                for action in [&search, &fetch] {
+                    let dispatch = service
+                        .claim_approved_external_action(&turn.turn_id, &action.id)
+                        .unwrap();
+                    if decision == "redirect" && action.id == search.id {
+                        assert!(dispatch.is_none());
+                        continue;
+                    }
+                    let dispatch = dispatch.expect("original action must be claimable after retry");
+                    assert!(
+                        service
+                            .complete_approved_external_action(
+                                crate::runtime::RuntimeApprovedExternalActionOutcome {
+                                    turn_id: turn.turn_id.clone(),
+                                    action_id: action.id.clone(),
+                                    attempt: dispatch.attempt,
+                                    result: Ok(mez_agent::ActionResult::succeeded(
+                                        &turn,
+                                        action,
+                                        vec!["offline fixture result".into()],
+                                        None
+                                    )),
+                                    mcp_transport: None,
+                                }
+                            )
+                            .unwrap()
+                    );
+                    assert!(
+                        service
+                            .claim_approved_external_action(&turn.turn_id, &action.id)
+                            .unwrap()
+                            .is_none()
+                    );
+                }
+                assert_eq!(
+                    service
+                        .agent_turn_ledger()
+                        .turn(&turn.turn_id)
+                        .unwrap()
+                        .state,
+                    AgentTurnState::Completed,
+                );
+                assert!(!service.agent_provider_task_is_pending(&turn.turn_id));
+            })
+            .catch_unwind()
+            .await;
+            finish_fixture(checked, cleanup_ddg_service(&mut service));
+        })
+        .await;
+    }
+}
+
 /// A real one-shot approval can wait for scheduler capacity, but switching
 /// away from the approved registry and back must not revive its dispatch.
 #[tokio::test]

@@ -130,6 +130,16 @@ impl RuntimeSessionService {
     }
 
     /// Classify without granting authority or dispatching a child step.
+    pub(in crate::runtime::agent) fn approval_uses_stored_message_route(
+        &self,
+        action: &mez_agent::AgentAction,
+    ) -> bool {
+        action.action_type() == "send_message"
+            && self.stored_message_actions_enabled()
+            && self.approved_message_macro_target(action).is_none()
+    }
+
+    /// Classify without granting authority or dispatching a child step.
     pub(in crate::runtime::agent) fn approved_message_macro_target(
         &self,
         action: &mez_agent::AgentAction,
