@@ -25,6 +25,12 @@ use super::{
 };
 use crate::runtime::PaneCloseLifecycleOrigin;
 use crate::runtime::control::runtime_bridge_extension_fields;
+use crate::runtime::control::{RuntimeOrderedForkWork, RuntimeSubagentSpawnProgress};
+
+type OrderedSpawnRoute<'a> = (
+    &'a crate::runtime::agent_state::RuntimeProviderPersistenceIssuance,
+    Option<mez_transcript_store::SubagentForkTargetLease>,
+);
 
 /// The terminal identity and observer policy of this synchronous result publication.
 #[derive(Clone, Copy)]
@@ -888,7 +894,15 @@ impl RuntimeSessionService {
                 .ok_or_else(|| {
                     MezError::invalid_state("running spawn result does not match an action")
                 })?;
-            self.execute_spawn_action_step(turn, execution, index, &action, false, prepared_fork)?;
+            self.execute_spawn_action_step(
+                turn,
+                execution,
+                index,
+                &action,
+                false,
+                prepared_fork,
+                None,
+            )?;
             executed = executed.saturating_add(1);
         }
         self.finish_spawn_action_family(turn, execution)?;
@@ -897,6 +911,7 @@ impl RuntimeSessionService {
 
     /// Executes one original result slot, preserving any actual allocation
     /// evidence even if header publication fails after result assignment.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn execute_spawn_action_step(
         &mut self,
         turn: &AgentTurnRecord,
@@ -908,7 +923,8 @@ impl RuntimeSessionService {
             &crate::runtime::control::RuntimeSubagentForkReadWork,
             &Result<crate::runtime::control::RuntimeSubagentForkSnapshot>,
         )>,
-    ) -> Result<()> {
+        route: Option<OrderedSpawnRoute<'_>>,
+    ) -> Result<Option<Box<RuntimeOrderedForkWork>>> {
         if !self.queue_ordered_provider_header(&turn.pane_id, execution, action)? {
             self.append_agent_status_text_to_terminal_buffer(&turn.pane_id, "agent: spawn agent")?;
         }
@@ -923,11 +939,25 @@ impl RuntimeSessionService {
             _ => None,
         };
         let outcome = match prepared {
-            Some(Ok(snapshot)) => self.execute_spawn_action_for_turn_with_fork(
+            _ if route.as_ref().is_some_and(|(issuance, lease)| {
+                !budget_claimed
+                    || issuance
+                        .fork_spawn_route()
+                        .is_none_or(|route| route.action_id != action.id)
+                    || lease.is_none()
+                    || !matches!(prepared, Some(Ok(_)))
+            }) =>
+            {
+                Err(SpawnActionExecutionError::before_allocation(
+                    MezError::conflict("fork action no longer matches its ordered storage scope"),
+                ))
+            }
+            Some(Ok(snapshot)) => self.prepare_spawn_action_for_turn(
                 turn,
                 action,
                 Some(snapshot),
                 budget_claimed,
+                route.and_then(|(issuance, lease)| lease.map(|lease| (issuance, lease))),
             ),
             Some(Err(error)) => Err(SpawnActionExecutionError::before_allocation(
                 MezError::invalid_state(format!(
@@ -935,11 +965,28 @@ impl RuntimeSessionService {
                     error.message()
                 )),
             )),
-            None if budget_claimed => {
-                self.execute_spawn_action_for_turn_with_fork(turn, action, None, true)
-            }
-            None => self.execute_spawn_action_for_turn(turn, action),
+            None => self.prepare_spawn_action_for_turn(turn, action, None, budget_claimed, None),
         };
+        let outcome = match outcome {
+            Ok(RuntimeSubagentSpawnProgress::Publish(work)) => return Ok(Some(work)),
+            Ok(RuntimeSubagentSpawnProgress::Complete(json)) => {
+                self.finish_spawn_action_for_turn(turn, action, json)
+            }
+            Err(error) => Err(error),
+        };
+        self.publish_spawn_action_result(turn, execution, index, action, outcome)?;
+        Ok(None)
+    }
+
+    /// Records the original spawn occurrence after allocation or refusal.
+    pub(super) fn publish_spawn_action_result(
+        &mut self,
+        turn: &AgentTurnRecord,
+        execution: &mut AgentTurnExecution,
+        index: usize,
+        action: &AgentAction,
+        outcome: std::result::Result<ActionResult, SpawnActionExecutionError>,
+    ) -> Result<()> {
         execution.action_results[index] = match outcome {
             Ok(result) => result,
             Err(spawn_error) => {
@@ -1197,15 +1244,17 @@ impl RuntimeSessionService {
     /// control schema helper used by `agent/spawn`. Unsupported placements,
     /// invalid cooperation modes, scope inheritance errors, or audit failures are
     /// returned to the caller before child state can leak.
+    #[cfg(test)]
     pub(crate) fn execute_spawn_action_for_turn(
         &mut self,
         turn: &AgentTurnRecord,
         action: &AgentAction,
     ) -> std::result::Result<ActionResult, SpawnActionExecutionError> {
-        self.execute_spawn_action_for_turn_with_fork(turn, action, None, false)
+        self.execute_spawn_action_for_turn_with_fork(turn, action, None, false, None)
     }
 
     /// Applies a previously checked fork prefix without reading its archive on the actor.
+    #[cfg(test)]
     pub(in crate::runtime) fn execute_spawn_action_for_turn_with_fork(
         &mut self,
         turn: &AgentTurnRecord,
@@ -1215,7 +1264,40 @@ impl RuntimeSessionService {
             crate::runtime::control::RuntimeSubagentForkSnapshot,
         )>,
         budget_claimed: bool,
+        route: Option<OrderedSpawnRoute<'_>>,
     ) -> std::result::Result<ActionResult, SpawnActionExecutionError> {
+        debug_assert!(route.is_none(), "ordered work uses the metadata pass");
+        match self.prepare_spawn_action_for_turn(
+            turn,
+            action,
+            prepared_fork,
+            budget_claimed,
+            None,
+        )? {
+            RuntimeSubagentSpawnProgress::Complete(json) => {
+                self.finish_spawn_action_for_turn(turn, action, json)
+            }
+            RuntimeSubagentSpawnProgress::Publish(_) => {
+                Err(MezError::invalid_state("unexpected ordered fork").into())
+            }
+        }
+    }
+
+    /// Prepares a spawn without activating it when the writer owns the destination.
+    fn prepare_spawn_action_for_turn(
+        &mut self,
+        turn: &AgentTurnRecord,
+        action: &AgentAction,
+        prepared_fork: Option<(
+            &crate::runtime::control::RuntimeSubagentForkReadWork,
+            crate::runtime::control::RuntimeSubagentForkSnapshot,
+        )>,
+        budget_claimed: bool,
+        route: Option<(
+            &crate::runtime::agent_state::RuntimeProviderPersistenceIssuance,
+            mez_transcript_store::SubagentForkTargetLease,
+        )>,
+    ) -> std::result::Result<RuntimeSubagentSpawnProgress, SpawnActionExecutionError> {
         if prepared_fork.is_some()
             && (!self
                 .agent_turn_ledger()
@@ -1308,7 +1390,7 @@ impl RuntimeSessionService {
             mez_agent::SubagentApprovalProvenance::Requested,
         )?;
         let placement_mode = runtime_subagent_placement_mode(&params)?;
-        let spawn_json = if let Some((read, snapshot)) = prepared_fork {
+        if let Some((read, snapshot)) = prepared_fork {
             let persistent = if *lifetime == mez_agent::SubagentLifetime::Persistent {
                 Some((
                     turn.conversation_id.clone(),
@@ -1331,6 +1413,7 @@ impl RuntimeSessionService {
                 snapshot,
                 persistent,
                 budget_claimed,
+                route.map(|(issuance, lease)| (turn.turn_id.as_str(), issuance, lease)),
             )
         } else if *lifetime == mez_agent::SubagentLifetime::Persistent {
             self.spawn_runtime_persistent_subagent_session_owned_with_claim(
@@ -1344,14 +1427,37 @@ impl RuntimeSessionService {
                 })?,
                 budget_claimed,
             )
+            .map(RuntimeSubagentSpawnProgress::Complete)
         } else {
             self.spawn_runtime_subagent_session_owned_with_claim(
                 spawn,
                 placement_mode,
                 budget_claimed,
             )
+            .map(RuntimeSubagentSpawnProgress::Complete)
         }
-        .map_err(SpawnActionExecutionError::before_allocation)?;
+        .map_err(SpawnActionExecutionError::before_allocation)
+    }
+
+    /// Derives delivery/join evidence only after live child activation succeeds.
+    pub(super) fn finish_spawn_action_for_turn(
+        &mut self,
+        turn: &AgentTurnRecord,
+        action: &AgentAction,
+        spawn_json: String,
+    ) -> std::result::Result<ActionResult, SpawnActionExecutionError> {
+        let AgentActionPayload::SpawnAgent {
+            lifetime,
+            placement,
+            session_mode,
+            objective,
+            task_prompt,
+            ..
+        } = &action.payload
+        else {
+            return Err(MezError::invalid_args("spawn result must match a spawn action").into());
+        };
+        let effective_session_mode = session_mode.map_or("new", |mode| mode.as_str());
         // The child pane, scope declaration, and conversation exist from this
         // point, so a later failure must report the allocated child instead of
         // the contradicting no-child-created evidence.

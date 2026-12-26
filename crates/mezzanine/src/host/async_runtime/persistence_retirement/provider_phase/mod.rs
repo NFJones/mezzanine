@@ -5,6 +5,7 @@
 //! but never retries either execution or an ambiguously applied actor request.
 
 use super::*;
+use crate::host::async_runtime::actor_types::BudgetPersistenceDispatch;
 use crate::runtime::{RuntimeAgentProviderPersistenceWork, RuntimeEvent};
 
 #[cfg(test)]
@@ -34,6 +35,7 @@ struct Phase {
     _evidence: Arc<Mutex<Option<RuntimeEvent>>>,
     executor: Arc<ExecutorCustody>,
     reader: Arc<ReaderCustody>,
+    fork: Arc<ForkCustody>,
     #[cfg(test)]
     abort: tokio::task::AbortHandle,
     state: tokio::sync::Mutex<State>,
@@ -56,8 +58,11 @@ impl Phase {
         // original owner independently, preserving the initiating phase error.
         self.reader.retire().await;
         let executor = self.executor.retire().await;
+        let fork = self.fork.join().await;
         match &*state {
-            State::Joined(result) => result.clone().and_then(|report| executor.map(|()| report)),
+            State::Joined(result) => result
+                .clone()
+                .and_then(|report| executor.and(fork).map(|()| report)),
             State::Running(_) => Err(MezError::invalid_state("persistence phase join missing")),
         }
     }
@@ -147,6 +152,8 @@ impl ProviderPhaseCustody {
             let worker = executor.clone();
             let reader = Arc::new(ReaderCustody::default());
             let observer = reader.clone();
+            let fork = Arc::new(ForkCustody::default());
+            let fork_worker = fork.clone();
             #[cfg(test)]
             let fail_publication = self.4.swap(false, Ordering::AcqRel);
             let task = tokio::spawn(async move {
@@ -156,6 +163,7 @@ impl ProviderPhaseCustody {
                     retained,
                     worker,
                     observer,
+                    fork_worker,
                     #[cfg(test)]
                     fail_publication,
                 )
@@ -166,6 +174,7 @@ impl ProviderPhaseCustody {
                 _evidence: evidence,
                 executor,
                 reader,
+                fork,
                 #[cfg(test)]
                 abort: task.abort_handle(),
                 state: tokio::sync::Mutex::new(State::Running(task)),
@@ -355,12 +364,13 @@ async fn execute_and_publish(
     retained: Arc<Mutex<Option<RuntimeEvent>>>,
     executor: Arc<ExecutorCustody>,
     reader: Arc<ReaderCustody>,
+    fork: Arc<ForkCustody>,
     #[cfg(test)] fail_publication: bool,
 ) -> Result<PhaseReport> {
     let turn_id = work.turn.turn_id.clone();
     let generation = work.generation;
     let provider_id = work.provider_id.clone();
-    let claimed = claim_budget_work(&handle, work, &reader).await;
+    let claimed = claim_budget_work(&handle, work, &reader, &fork).await;
     let settled = match claimed {
         Ok(Some(work)) => executor.execute(work).await,
         Ok(None) => Ok(None),
@@ -416,20 +426,102 @@ async fn claim_budget_work(
     handle: &AsyncRuntimeSessionHandle,
     work: Box<RuntimeAgentProviderPersistenceWork>,
     reader: &ReaderCustody,
+    fork: &ForkCustody,
 ) -> Result<Option<Box<RuntimeAgentProviderPersistenceWork>>> {
     if work.budget_claim.is_none() {
         return Ok(Some(work));
     }
+    let ordered_fork = work.issuance.fork_spawn_route().is_some();
     let preparation = handle.prepare_budget_persistence_work(work).await?;
     let crate::runtime::RuntimeBudgetNativeClaimPreparation::Work(work) = preparation else {
         return Ok(None);
     };
     let failure = work.failure_capture();
     match reader.execute(work).await {
+        Ok(claim) if ordered_fork => {
+            fork.execute(handle.clone(), claim).await?;
+            Ok(None)
+        }
         Ok(claim) => handle.finish_budget_persistence_work(claim).await,
         Err(_) => {
             handle.fail_budget_persistence_reader(failure).await?;
             Ok(None)
         }
     }
+}
+
+/// The fork task owns its blocking publication, adoption and compensation as
+/// one ordered unit. Joining the outer phase cannot detach this original task.
+#[derive(Default)]
+struct ForkCustody(tokio::sync::Mutex<Option<tokio::task::JoinHandle<Result<()>>>>);
+
+impl ForkCustody {
+    /// Install custody before sending the allocating actor request. Losing
+    /// the phase observer cannot drop a pending or buffered transfer reply.
+    async fn execute(
+        &self,
+        handle: AsyncRuntimeSessionHandle,
+        claim: Box<crate::runtime::RuntimeBudgetNativeClaim>,
+    ) -> Result<()> {
+        let mut slot = self.0.lock().await;
+        if slot.is_some() {
+            return Err(MezError::invalid_state("original fork task already exists"));
+        }
+        *slot = Some(tokio::spawn(async move {
+            match handle.transfer_budget_persistence_work(claim).await? {
+                Some(BudgetPersistenceDispatch::Fork(work)) => {
+                    execute_ordered_fork(&handle, work).await
+                }
+                None => Ok(()),
+                Some(BudgetPersistenceDispatch::Provider(_)) => Err(MezError::invalid_state(
+                    "fork transfer returned provider work",
+                )),
+            }
+        }));
+        Self::join_slot(&mut slot).await
+    }
+
+    /// Join only previously issued work, never retry an actor request.
+    async fn join(&self) -> Result<()> {
+        let mut slot = self.0.lock().await;
+        Self::join_slot(&mut slot).await
+    }
+
+    async fn join_slot(slot: &mut Option<tokio::task::JoinHandle<Result<()>>>) -> Result<()> {
+        let Some(task) = slot.as_mut() else {
+            return Ok(());
+        };
+        let result = task.await;
+        *slot = None;
+        result.map_err(|_| MezError::invalid_state("ordered fork task failed; replay disabled"))?
+    }
+}
+
+/// Executes and, on an explicit refusal, compensates using the same lease.
+/// An ambiguous actor delivery must not delete a potentially adopted child.
+pub(in crate::host::async_runtime) async fn execute_ordered_fork(
+    handle: &AsyncRuntimeSessionHandle,
+    work: Box<crate::runtime::RuntimeOrderedForkWork>,
+) -> Result<()> {
+    let mut publication = tokio::task::spawn_blocking(move || work.publish())
+        .await
+        .map_err(|_| {
+            MezError::invalid_state("ordered fork publication worker failed; replay disabled")
+        })?;
+    let decision = handle.adopt_ordered_fork(&mut publication).await?;
+    if decision == crate::runtime::RuntimeOrderedForkDecision::Compensate {
+        // Failure to compensate is local: preserve the original storage
+        // evidence rather than stopping the serial writer or retrying deletion.
+        let conversation = publication
+            .issuance
+            .fork_spawn_route()
+            .map(|route| route.child.clone());
+        if !matches!(
+            tokio::task::spawn_blocking(move || publication.compensate()).await,
+            Ok(Ok(()))
+        ) {
+            eprintln!("failed fork history retained for checked recovery: {conversation:?}");
+        }
+    }
+    Ok(())
 }

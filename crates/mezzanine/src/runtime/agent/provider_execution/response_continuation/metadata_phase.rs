@@ -8,6 +8,10 @@ use crate::runtime::agent::metadata_effects::{
     ApprovedInlineMessage, RetainedMacroJudge, RuntimeMetadataEffectExecution,
 };
 use crate::runtime::agent::{RuntimeSessionService, metadata_effects::RuntimeMetadataEffectFamily};
+use crate::runtime::agent_state::RuntimeProviderPersistenceIssuance;
+use crate::runtime::control::{
+    RuntimeOrderedForkDecision, RuntimeOrderedForkWork, RuntimePreparedOrderedFork,
+};
 use crate::runtime::{
     BlockedAgentApprovalRef, RuntimeAgentProviderPersistenceWork, RuntimeBudgetNativeClaim,
     RuntimeBudgetNativeClaimPreparation,
@@ -538,7 +542,15 @@ impl RuntimeSessionService {
         let actions_executed_before_persistence = source.actions_before_metadata;
         let settled_action_results_before_persistence =
             source.response.observations.results().to_vec();
+        let fork_spawn_route = source.metadata.next_fork_spawn_route()?;
+        let local_metadata_route = source.metadata.next_local_metadata_route()?;
         let (generation, issuance) = self.mark_agent_provider_persistence_phase(id);
+        if let Some(route) = fork_spawn_route {
+            issuance.bind_fork_spawn_route(route);
+        }
+        if let Some(route) = local_metadata_route {
+            issuance.bind_local_metadata_route(route);
+        }
         let work = RuntimeAgentProviderPersistenceWork {
             issuance,
             phase: crate::runtime::agent_state::RuntimeProviderPersistencePhase::Metadata,
@@ -646,19 +658,35 @@ impl RuntimeSessionService {
         prepared
     }
 
+    #[cfg(test)]
     pub(crate) async fn finish_budget_inline_phase(
         &mut self,
         claim: RuntimeBudgetNativeClaim,
     ) -> Result<bool> {
+        self.finish_budget_inline_phase_ordered(claim)
+            .await
+            .map(|(accepted, work)| {
+                assert!(work.is_none(), "ordered forks require the writer transport");
+                accepted
+            })
+    }
+
+    /// Transfers a fresh fork offer to the writer without completing its action.
+    pub(crate) async fn finish_budget_inline_phase_ordered(
+        &mut self,
+        claim: RuntimeBudgetNativeClaim,
+    ) -> Result<(bool, Option<Box<RuntimeOrderedForkWork>>)> {
         if !claim.is_metadata_effect() {
-            return Box::pin(self.finish_budget_config_phase(claim)).await;
+            return Box::pin(self.finish_budget_config_phase(claim))
+                .await
+                .map(|accepted| (accepted, None));
         }
         let id = claim.subject().0.to_owned();
         let Some(source) = self.agent.retained_metadata_continuations.get(&id) else {
-            return Ok(false);
+            return Ok((false, None));
         };
         if !claim.matches_metadata_source(&source.metadata) {
-            return Ok(false);
+            return Ok((false, None));
         }
         if !self
             .agent
@@ -670,7 +698,7 @@ impl RuntimeSessionService {
                     && owner.budget_claim.as_ref() == Some(&source.metadata.budget_claim)
             })
         {
-            return Ok(false);
+            return Ok((false, None));
         }
         if let Err(error) = self.validate_metadata_phase(source) {
             self.refuse_metadata_phase(&id, &error);
@@ -683,13 +711,19 @@ impl RuntimeSessionService {
             .remove(&id)
             .ok_or_else(|| MezError::invalid_state("original metadata phase disappeared"))?;
         let result = self.apply_budget_metadata_effect_claim(&mut source.metadata, claim);
+        if let Some(work) = source.metadata.ordered_fork_work.take() {
+            self.agent
+                .retained_metadata_continuations
+                .insert(id, source);
+            return Ok((false, Some(work)));
+        }
         if source.metadata.macro_judge.is_some() {
             match result {
                 Ok(Some(_)) => {
                     if let Some(generation) = generation {
                         self.clear_agent_provider_persistence_generation(&id, generation);
                     }
-                    return Ok(true);
+                    return Ok((true, None));
                 }
                 Err(error) => {
                     // A child/join may already exist. Do not feed the pre-handoff
@@ -715,6 +749,90 @@ impl RuntimeSessionService {
                 Ok(None) => {}
             }
         }
+        Box::pin(self.settle_metadata_phase_step(id, source, result))
+            .await
+            .map(|accepted| (accepted, None))
+    }
+
+    /// The writer retains destructive custody. An expired, retired or changed
+    /// source may only discard its still-unbound pane, not advance any action.
+    pub(crate) async fn finish_ordered_fork_publication(
+        &mut self,
+        id: String,
+        issuance: RuntimeProviderPersistenceIssuance,
+        child: RuntimePreparedOrderedFork,
+        result: Result<()>,
+        allow_adoption: bool,
+    ) -> RuntimeOrderedForkDecision {
+        let refusal = |service: &Self| {
+            if service.ordered_fork_target_is_live(&issuance) {
+                RuntimeOrderedForkDecision::Retain
+            } else {
+                RuntimeOrderedForkDecision::Compensate
+            }
+        };
+        let next = self
+            .agent
+            .retained_metadata_continuations
+            .get(&id)
+            .and_then(|source| {
+                let route = issuance.fork_spawn_route()?;
+                let owner = self.agent.agent_provider_persistence_generations.get(&id)?;
+                if !allow_adoption
+                    || issuance.withdrawn()
+                    || owner.issuance != issuance
+                    || !owner.matches_turn(&source.response.turn)
+                    || owner.budget_claim.as_ref() != Some(&source.metadata.budget_claim)
+                    || !source.metadata.budget_claim.transferred()
+                    || !self.persistence_budget_subject_is_current(&source.response.turn)
+                    || self.agent_provider_failure_is_refused(&id)
+                    || self.ensure_completion_admission_open().is_err()
+                    || self.validate_metadata_phase(source).is_err()
+                {
+                    return None;
+                }
+                source
+                    .metadata
+                    .next_budget_effect()
+                    .ok()
+                    .flatten()
+                    .filter(|(_, action)| action.id == route.action_id)
+            });
+        let Some((index, action)) = next else {
+            self.discard_ordered_fork_pane(child);
+            return refusal(self);
+        };
+        let Some(mut source) = self.agent.retained_metadata_continuations.remove(&id) else {
+            self.discard_ordered_fork_pane(child);
+            return refusal(self);
+        };
+        let spawn =
+            match result.and_then(|()| self.validate_ordered_fork_adoption(&child, &issuance)) {
+                Ok(()) => self.adopt_ordered_fork_pane(child),
+                Err(error) => {
+                    self.discard_ordered_fork_pane(child);
+                    Err(error)
+                }
+            };
+        let decision = if spawn.is_ok() {
+            RuntimeOrderedForkDecision::Adopted
+        } else {
+            refusal(self)
+        };
+        let step = self
+            .finish_ordered_fork_metadata_step(&mut source.metadata, index, &action, spawn)
+            .map(Some);
+        let _ = Box::pin(self.settle_metadata_phase_step(id, source, step)).await;
+        decision
+    }
+
+    /// Common retirement and suffix scheduling for an original metadata effect.
+    async fn settle_metadata_phase_step(
+        &mut self,
+        id: String,
+        mut source: MetadataContinuation,
+        result: Result<Option<usize>>,
+    ) -> Result<bool> {
         source.response.execution = source.metadata.execution().clone();
         source
             .response

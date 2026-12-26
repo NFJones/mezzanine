@@ -212,6 +212,18 @@ impl AgentTranscriptStore {
         Ok(file)
     }
 
+    /// Tries the original lock once for a read-only receipt check. Contention
+    /// does not authorize recovery, a write, or waiting on the writer lane.
+    pub(super) fn try_acquire_conversation_lock_without_recovery(
+        &self,
+        conversation_id: &str,
+    ) -> Result<File> {
+        let file = self.open_conversation_lock(conversation_id)?;
+        flock(&file, FlockOperation::NonBlockingLockExclusive).map_err(std::io::Error::from)?;
+        self.check_acquired_conversation_lock(conversation_id, &file)?;
+        Ok(file)
+    }
+
     /// Observes the first kernel-refused fork lock acquisition for this source.
     #[cfg(any(test, feature = "test-support"))]
     pub fn observe_fork_lock_contention_for_tests(

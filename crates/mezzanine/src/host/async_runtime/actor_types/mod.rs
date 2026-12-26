@@ -31,6 +31,7 @@ mod control;
 mod message;
 mod render;
 mod request;
+pub(in crate::host::async_runtime) use request::BudgetPersistenceDispatch;
 
 pub(in crate::host::async_runtime) use request::{
     ExternalActionCompletion, LiveTranscriptReceipt, TranscriptReceiptAcceptance,

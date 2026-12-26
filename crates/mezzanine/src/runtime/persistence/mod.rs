@@ -121,6 +121,10 @@ pub(crate) struct RuntimePersistenceComponent {
     queued_transcript_effects: Vec<RuntimeSideEffect>,
     /// Unchecked chronology candidates; never exposed as accepted transcript rows.
     bookkeeping_candidates: Vec<crate::runtime::RuntimeBookkeepingCandidate>,
+    /// Unproven reuse settlement denies history admission without issuing I/O.
+    reuse_history_quarantine: BTreeMap<String, crate::MezError>,
+    /// Receipt workers check this deny-only mirror at the storage entry boundary.
+    reuse_receipt_fences: std::sync::Arc<std::sync::RwLock<BTreeSet<String>>>,
     /// Ordinary completion appends with optional budget attribution.
     completion_appends: Vec<bookkeeping::CompletionAppend>,
     /// Exact worker generations currently checking candidates.

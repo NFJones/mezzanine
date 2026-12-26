@@ -8809,6 +8809,16 @@ new turn, or replay of predecessor effects. Existing settlement notifications
 MUST reconcile that wait exactly once against current pane, configuration,
 process and controller ownership. A failed archive check MUST fail locally and
 remain fail-closed rather than repeatedly checking the same failed source.
+An expired reuse iteration's terminal bookkeeping read MAY transfer its original
+archive obligation after atomic withdrawal proves that it was not issued. The
+transfer MUST preserve the terminal execution and its loop decision. Withdrawal
+of an unissued action phase instead MUST stop the unfinished iteration without
+running that action or publishing a synthetic history record. An issued phase
+without usable settlement evidence MUST fail locally and fence that history.
+A reuse successor MUST NOT treat a pending first archive as committed history. After
+physical append retirement a lost acknowledgement MAY be reconciled by checking
+the original receipt selection, durable rows, and row accounting, without
+entering a write-capable recovery path.
 Cancellation, replacement, duplicate callbacks, or source failure MUST NOT
 replay the settled iteration or submit a new user `/loop` command. A failed
 continuation MUST remain local to its controller; independently replaced pane
@@ -17647,6 +17657,12 @@ before allocating a child. A checked fork history read is input to that spawn,
 not a claim. The claim preserves the pane and window creation records and
 allocation-induced resize records, but MUST NOT start their program or
 focused-shell observers. Ordinary human creation retains its hook behavior.
+For an ordered budgeted fork, the worker MUST publish the restrictive child
+contract, exact initial history, and model identity under the original fresh
+destination lease. The actor MUST validate the original turn and child before
+enrolling it. The ordered worker MAY compensate a refused, still-owned target
+under the same lease, but MUST NOT remove an adopted target or discard an
+unsettled receipt. Losing the observer MUST NOT replay the publication.
 An initial child prompt MUST NOT borrow the spawn claim to run executable
 submit hooks. An unavailable required or blocking submit hook MUST refuse
 prompt admission; unavailable optional submit hooks are diagnosed without running.

@@ -26,9 +26,17 @@ pub(in crate::runtime::agent) struct RuntimeBudgetMetadataEffectPermit {
     claim: RuntimeBudgetEffectClaim,
     turn: mez_agent::AgentTurnRecord,
     target: MetadataClaimTarget,
+    fork_target: Option<mez_transcript_store::SubagentForkTargetLease>,
 }
 
 impl RuntimeBudgetMetadataEffectPermit {
+    /// Moves the original destination lease out of the spent effect permit.
+    pub(in crate::runtime::agent) fn into_fork_target(
+        self,
+    ) -> Option<mez_transcript_store::SubagentForkTargetLease> {
+        self.fork_target
+    }
+
     pub(in crate::runtime::agent) fn allows(
         &self,
         source: &RuntimeMetadataEffectExecution,
@@ -60,11 +68,20 @@ impl RuntimeSessionService {
         let Some(reservation) = source.budget_claim.reserve() else {
             return RuntimeBudgetNativeClaimPreparation::Refused;
         };
-        let observation_only = self
+        let owner = self
             .agent
             .agent_provider_persistence_generations
-            .get(&source.turn.turn_id)
-            .is_some_and(|owner| owner.budget_capacity_parked);
+            .get(&source.turn.turn_id);
+        let observation_only = owner.is_some_and(|owner| owner.budget_capacity_parked);
+        let fork_probe = owner
+            .filter(|owner| owner.budget_claim.as_ref() == Some(&source.budget_claim))
+            .filter(|owner| owner.issuance.fork_spawn_route().is_some())
+            .map(|owner| {
+                Box::new(ForkTargetProbe {
+                    issuance: owner.issuance.clone(),
+                    result: None,
+                })
+            });
         match self.prepare_budget_activity_claim(&source.turn.turn_id) {
             RuntimeBudgetActivityPreparation::Read(work) => {
                 RuntimeBudgetNativeClaimPreparation::Work(Box::new(RuntimeBudgetNativeClaimWork {
@@ -78,6 +95,7 @@ impl RuntimeSessionService {
                         offer: Arc::downgrade(&source.budget_offer),
                         target,
                         observation_only,
+                        fork_probe,
                     },
                     #[cfg(test)]
                     writer_gate: None,
@@ -105,6 +123,7 @@ impl RuntimeSessionService {
             offer,
             target,
             observation_only,
+            fork_probe,
         } = origin
         else {
             return Ok(None);
@@ -165,12 +184,40 @@ impl RuntimeSessionService {
             return Ok(None);
         }
         let next = source.next_claim_target()?;
-        if next.as_ref() != Some(&target)
-            || reservation
-                .intent
-                .0
-                .compare_exchange(2, 3, Ordering::SeqCst, Ordering::SeqCst)
-                .is_err()
+        if next.as_ref() != Some(&target) || reservation.intent.0.load(Ordering::SeqCst) != 2 {
+            return Ok(None);
+        }
+        let current_route = self
+            .agent
+            .agent_provider_persistence_generations
+            .get(&source.turn.turn_id)
+            .filter(|owner| owner.issuance.fork_spawn_route().is_some());
+        let fork_target = match (current_route, fork_probe) {
+            (None, None) => None,
+            (Some(owner), Some(probe))
+                if owner.issuance == probe.issuance && !owner.issuance.withdrawn() =>
+            {
+                let lease = probe.result.ok_or_else(|| {
+                    MezError::conflict("original fork target lease unavailable")
+                })??;
+                let route = owner
+                    .issuance
+                    .fork_spawn_route()
+                    .ok_or_else(|| MezError::conflict("original fork route unavailable"))?;
+                if !lease.matches_target(&route.store, &route.child) {
+                    return Err(MezError::conflict(
+                        "ordered fork lease differs from its route",
+                    ));
+                }
+                Some(lease)
+            }
+            _ => return Ok(None),
+        };
+        if reservation
+            .intent
+            .0
+            .compare_exchange(2, 3, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
         {
             return Ok(None);
         }
@@ -180,6 +227,7 @@ impl RuntimeSessionService {
             claim: reservation.intent.clone(),
             turn: source.turn.clone(),
             target,
+            fork_target,
         };
         self.execute_admitted_metadata_effect(source, permit)
             .map(Some)

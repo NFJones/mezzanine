@@ -4677,6 +4677,7 @@ impl RuntimeSessionService {
                         .runtime_budget_assembly_enabled()
                         .then(token_budget::activity::RuntimeBudgetEffectClaim::new),
                     budget_work: None,
+                    reuse_settlement_work: None,
                     budget_reoffer_queued: false,
                     budget_retry_after: None,
                     budget_held: false,
@@ -4723,6 +4724,21 @@ impl RuntimeSessionService {
                 owner.budget_reoffer_queued = true;
             }
         }
+        // These metadata routes have no asynchronous actor effect outside the
+        // issuance cell. Other actor phases retain their own failure custody.
+        if (!work.is_actor_phase()
+            || work.issuance.fork_spawn_route().is_some()
+            || work.issuance.local_metadata_route().is_some())
+            && self.reuse_loop_owns_bookkeeping(&work.turn)
+            && let Some(owner) = self
+                .agent
+                .agent_provider_persistence_generations
+                .get_mut(&work.turn.turn_id)
+            && owner.generation == work.generation
+            && owner.issuance == work.issuance
+        {
+            owner.reuse_settlement_work = Some(Box::new(work.clone()));
+        }
         self.persistence.queue_provider_settlement(
             crate::runtime::RuntimeSideEffect::SettleAgentProviderPersistence {
                 work: Box::new(work),
@@ -4752,6 +4768,18 @@ impl RuntimeSessionService {
             .agent_provider_persistence_generations
             .get(turn_id)
             .map(|owner| owner.generation)
+    }
+
+    /// Late fork replies may not reconcile a replacement generation's clock.
+    pub(crate) fn owns_provider_persistence_issuance(
+        &self,
+        turn_id: &str,
+        issuance: &crate::runtime::RuntimeProviderPersistenceIssuance,
+    ) -> bool {
+        self.agent
+            .agent_provider_persistence_generations
+            .get(turn_id)
+            .is_some_and(|owner| &owner.issuance == issuance)
     }
 
     /// Reports diagnostic-only progress for the exact phase being expired.

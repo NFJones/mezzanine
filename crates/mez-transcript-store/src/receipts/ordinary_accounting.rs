@@ -555,6 +555,89 @@ impl AgentTranscriptStore {
         self.commit_accounted_transcript_batch_inner(batch, generation, Some(selection))
     }
 
+    /// Verifies an already retired live receipt without entering append or
+    /// recovery. A live receipt is not proof, even if some rows are present.
+    pub fn verify_retired_ordinary_receipt(
+        &self,
+        batch: &TranscriptAppendBatch,
+        generation: u64,
+        selection: &super::OrdinaryReceiptSelection,
+    ) -> Result<()> {
+        let receipt = AppendReceipt::from_batch(batch, generation)?;
+        self.verify_retired_ordinary_receipt_inner(batch, &receipt, selection, true)
+    }
+
+    fn verify_retired_ordinary_receipt_inner(
+        &self,
+        batch: &TranscriptAppendBatch,
+        receipt: &AppendReceipt,
+        selection: &super::OrdinaryReceiptSelection,
+        bounded: bool,
+    ) -> Result<()> {
+        if !selection
+            .admitted
+            .settled
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(TranscriptStoreError::conflict(
+                "original transcript receipt was not retired",
+            ));
+        }
+        self.check_retired_ordinary_receipt(selection, receipt)?;
+        let lease = if bounded {
+            self.try_acquire_conversation_lock_without_recovery(batch.conversation_id())?
+        } else {
+            self.acquire_conversation_lock_without_recovery(batch.conversation_id())?
+        };
+        let verify = || {
+            self.check_retired_ordinary_receipt(selection, receipt)?;
+            self.check_acquired_conversation_lock(batch.conversation_id(), &lease)
+        };
+        verify()?;
+        // Ordinary commit callers retain their established settlement contract.
+        // Only detached reuse verification must avoid all accounting writes.
+        if !bounded {
+            self.verify_missing_append_receipt(batch)?;
+            return verify();
+        }
+        let conversation = batch.conversation_id();
+        let directory = self.root.join(conversation);
+        crate::row_origins::check_ordinary_placement_destination(&directory)?;
+        let path = directory.join("row-origins.sqlite3");
+        use rustix::fs::{Mode, OFlags};
+        let file = File::from(
+            rustix::fs::open(
+                &path,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(std::io::Error::from)?,
+        );
+        let placement = PlacementSelection { path, file };
+        placement.check()?;
+        use rusqlite::OpenFlags;
+        let connection = Connection::open_with_flags(
+            &placement.path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        placement.check()?;
+        Self::validate_placement_schema(&connection)?;
+        let (count, exact) = self.inspect_receipt_overlap_locked(conversation, batch.entries())?;
+        if !exact
+            || batch
+                .entries()
+                .last()
+                .is_some_and(|row| row.sequence > count)
+        {
+            return Err(TranscriptStoreError::conflict(
+                "retired transcript receipt does not match the committed archive",
+            ));
+        }
+        self.verify_ordinary_accounting_on_connection(batch, &connection)?;
+        placement.check()?;
+        verify()
+    }
+
     fn commit_accounted_transcript_batch_inner(
         &self,
         batch: &TranscriptAppendBatch,
@@ -574,22 +657,8 @@ impl AgentTranscriptStore {
                 .settled
                 .load(std::sync::atomic::Ordering::Acquire)
         {
-            self.check_retired_ordinary_receipt(selection, &receipt)
-                .map_err(prepare)?;
-            let lease = self
-                .acquire_conversation_lock_without_recovery(batch.conversation_id())
-                .map_err(prepare)?;
-            let verify = || {
-                self.check_retired_ordinary_receipt(selection, &receipt)?;
-                self.check_acquired_conversation_lock(batch.conversation_id(), &lease)
-            };
-            let settlement = |error: TranscriptStoreError| {
-                error.at_ordinary_append_stage(Stage::ReceiptSettlement)
-            };
-            verify().map_err(settlement)?;
-            self.verify_missing_append_receipt(batch)
-                .map_err(settlement)?;
-            verify().map_err(settlement)?;
+            self.verify_retired_ordinary_receipt_inner(batch, &receipt, selection, false)
+                .map_err(|error| error.at_ordinary_append_stage(Stage::ReceiptSettlement))?;
             return Ok(0);
         }
         let check_selection = || {

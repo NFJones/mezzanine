@@ -396,6 +396,8 @@ impl AsyncRuntimeSessionActor {
                 "async runtime persistence side-effect drain limit must be greater than zero",
             ));
         }
+        self.side_effect_routes
+            .refresh_reuse_quarantine(&self.service);
         let mut drained = self.side_effect_routes.drain_persistence_attempts_observed(
             limit,
             separate_bookkeeping.then_some(&self.service),
@@ -403,6 +405,7 @@ impl AsyncRuntimeSessionActor {
             audit_batch_finished,
         );
         for (effect, attempt) in &mut drained {
+            self.protect_reuse_append(effect, attempt.as_mut());
             if let RuntimeSideEffect::PersistPresentationEntries {
                 store,
                 path,
@@ -430,9 +433,28 @@ impl AsyncRuntimeSessionActor {
     pub(super) fn drain_parallel_append(
         &mut self,
     ) -> Result<Vec<super::routes::PersistenceAttempt>> {
-        let attempt = self.side_effect_routes.drain_parallel_append();
+        self.side_effect_routes
+            .refresh_reuse_quarantine(&self.service);
+        let mut attempt = self.side_effect_routes.drain_parallel_append();
+        if let Some((effect, token)) = &mut attempt {
+            self.protect_reuse_append(effect, token.as_mut());
+        }
         self.record_side_effect_drain(usize::from(attempt.is_some()))?;
         Ok(attempt.into_iter().collect())
+    }
+
+    /// Reuse archives require checked receipt verification, not a second write.
+    fn protect_reuse_append(
+        &mut self,
+        effect: &RuntimeSideEffect,
+        attempt: Option<&mut super::routes::TranscriptWriteAttempt>,
+    ) {
+        if let RuntimeSideEffect::PersistTranscriptEntries { store, path, batch } = effect
+            && self.service.is_reuse_archive_append(store, path, batch)
+            && let Some(attempt) = attempt
+        {
+            self.side_effect_routes.prohibit_append_replay(attempt);
+        }
     }
 
     /// Test-only observation of queued hooks, not a production execution offer.

@@ -130,6 +130,9 @@ pub(crate) fn execute_agent_provider_persistence_work(
     if let Some(read) = bookkeeping_read {
         let (history, sequence) =
             read.execute_provider_read(|| issuance.bookkeeping_lock_cancelled())?;
+        if read.reuse_terminal {
+            issuance.retain_terminal_read(&history, sequence);
+        }
         return Ok(RuntimeAgentProviderPersistenceOutcome {
             issuance,
             duplicate_delivery: false,

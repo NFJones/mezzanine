@@ -1128,13 +1128,21 @@ impl AsyncRuntimeSessionActor {
                     .retire_queued_provider_settlement(&timer.key.owner_id, timer.key.generation);
                 self.side_effect_routes
                     .retire_queued_provider_settlement(&timer.key.owner_id, timer.key.generation);
-                let mut transition = self.service.apply_agent_provider_persistence_failed_transition(
+                let recovered = self.service.expire_reuse_terminal_persistence(
                     &timer.key.owner_id,
                     timer.key.generation,
-                    "persistence_timeout",
-                    "persistence_timeout",
-                    &format!("persistence worker result was not delivered before its deadline ({progress}); writes may have committed and must not be replayed"),
+                    &progress,
                 )?;
+                let mut transition = match recovered {
+                    Some(transition) => transition,
+                    None => self.service.apply_agent_provider_persistence_failed_transition(
+                        &timer.key.owner_id,
+                        timer.key.generation,
+                        "persistence_timeout",
+                        "persistence_timeout",
+                        &format!("persistence worker result was not delivered before its deadline ({progress}); writes may have committed and must not be replayed"),
+                    )?,
+                };
                 if transition.applied {
                     transition
                         .side_effects
@@ -2307,6 +2315,20 @@ impl AsyncRuntimeSessionActor {
             retryable,
             ..
         } = &mut persistence_event
+            && let Some(store) = transcript_store.as_ref()
+            && self.service.is_reuse_archive_append(store, path, batch)
+        {
+            *retryable = false;
+            *error =
+                "original reuse archive append did not settle; start a fresh conversation".into();
+        }
+        if let PersistenceEvent::TranscriptFailed {
+            batch,
+            path,
+            error,
+            retryable,
+            ..
+        } = &mut persistence_event
             && *retryable
             && let (Some(id), Some(store)) = (claim_id, transcript_store.as_ref())
         {
@@ -2350,8 +2372,14 @@ impl AsyncRuntimeSessionActor {
                 ..
             } => {
                 if let Some(id) = claim_id {
-                    self.side_effect_routes
-                        .block_claimed_transcript_id(id, entries, path);
+                    if transcript_store.as_ref().is_some_and(|store| {
+                        self.service.is_reuse_archive_append(store, path, entries)
+                    }) {
+                        self.side_effect_routes.quarantine_reuse_archive_claim(id);
+                    } else {
+                        self.side_effect_routes
+                            .block_claimed_transcript_id(id, entries, path);
+                    }
                 } else {
                     self.side_effect_routes
                         .block_claimed_transcript(entries, path);
@@ -2949,10 +2977,17 @@ impl AsyncRuntimeSessionActor {
                 !matches!(effect, RuntimeSideEffect::SettleAgentProviderPersistence { work }
                     if work.turn.turn_id == turn_id && work.generation == generation)
             });
-            let failure = self.service.apply_agent_provider_persistence_failed_transition(
-                turn_id, generation, "persistence_timeout", "persistence_timeout",
-                "original persistence deadline elapsed (stage=before_continuation_admission); earlier writes may have committed and must not be replayed",
-            )?;
+            let failure = match self.service.expire_reuse_terminal_persistence(
+                turn_id,
+                generation,
+                "stage=before_continuation_admission",
+            )? {
+                Some(transition) => transition,
+                None => self.service.apply_agent_provider_persistence_failed_transition(
+                    turn_id, generation, "persistence_timeout", "persistence_timeout",
+                    "original persistence deadline elapsed (stage=before_continuation_admission); earlier writes may have committed and must not be replayed",
+                )?,
+            };
             transition.applied |= failure.applied;
             transition.side_effects.extend(failure.side_effects);
             return Ok(());

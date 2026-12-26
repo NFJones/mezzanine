@@ -68,6 +68,33 @@ fn select_subagent_display_name_from_corpus<R: rand::Rng + ?Sized>(
 /// Immutable worker-owned fork source and actor freshness fences.
 mod fork_source;
 pub(crate) use fork_source::{RuntimeSubagentForkReadWork, RuntimeSubagentForkSnapshot};
+mod ordered_fork;
+#[cfg(test)]
+pub(crate) use ordered_fork::OrderedForkTestGate;
+pub(crate) use ordered_fork::{
+    RuntimeOrderedForkDecision, RuntimeOrderedForkPublication, RuntimeOrderedForkWork,
+    RuntimePreparedOrderedFork, RuntimeSubagentSpawnProgress,
+};
+
+/// Validated setup not yet enrolled as a live child conversation.
+#[derive(Debug)]
+struct PreparedSubagentSpawn {
+    spawn: SubagentSpawnRequest,
+    started: PaneProcessStart,
+    child_lineage: RuntimeSubagentLineage,
+    child_scope: SubagentScopeDeclaration,
+    child_allowed_actions: AllowedActionSet,
+    cleanup_parent: crate::runtime::agent::RuntimePreparedCleanupParent,
+    initial_selection: Option<mez_agent::AutoSizingSelection>,
+    parent_project_scope: Option<mez_agent::messaging::ProjectMembership>,
+    inherited_sandbox_override: Option<SandboxConfig>,
+    inherited_shell_mode: Option<crate::runtime::config::ShellMode>,
+    persistent: Option<(String, String)>,
+    fork_snapshot: Option<RuntimeSubagentForkSnapshot>,
+    role_model_profile: Option<String>,
+    budget_claimed: bool,
+    routed_root: bool,
+}
 
 /// Layout choice for adding one pane to a dedicated subagent bucket window.
 #[derive(Debug, Clone, Copy)]
@@ -439,6 +466,7 @@ impl RuntimeSessionService {
             None,
             None,
             false,
+            None,
         )
     }
 
@@ -460,6 +488,7 @@ impl RuntimeSessionService {
             None,
             Some(snapshot),
             false,
+            None,
         )
     }
 
@@ -487,10 +516,12 @@ impl RuntimeSessionService {
             None,
             None,
             budget_claimed,
+            None,
         )
     }
 
     /// Creates a session-owned child from a worker-checked parent history prefix.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_runtime_subagent_session_owned_with_fork_snapshot(
         &mut self,
         spawn: SubagentSpawnRequest,
@@ -499,7 +530,12 @@ impl RuntimeSessionService {
         snapshot: RuntimeSubagentForkSnapshot,
         persistent: Option<(String, String)>,
         budget_claimed: bool,
-    ) -> Result<String> {
+        route: Option<(
+            &str,
+            &crate::runtime::agent_state::RuntimeProviderPersistenceIssuance,
+            mez_transcript_store::SubagentForkTargetLease,
+        )>,
+    ) -> Result<RuntimeSubagentSpawnProgress> {
         if pane_id_from_runtime_agent_id(&spawn.parent_agent_id)
             .is_none_or(|pane| pane.to_string() != work.parent_pane_id)
             || spawn.session_mode != mez_agent::SubagentSessionMode::Fork
@@ -509,6 +545,53 @@ impl RuntimeSessionService {
             ));
         }
         work.check_owner(self)?;
+        if let Some((turn_id, issuance, lease)) = route {
+            let route = issuance
+                .fork_spawn_route()
+                .ok_or_else(|| MezError::conflict("ordered fork route is unavailable"))?;
+            let source_matches = work
+                .destination_store()
+                .shares_handle_identity(&route.store)
+                && work.storage_source().map(|(_, source)| source) == route.source.as_deref();
+            let store_matches = self
+                .agent_transcript_store()
+                .is_some_and(|store| store.shares_handle_identity(&route.store));
+            if !budget_claimed
+                || !source_matches
+                || !store_matches
+                || route.source.as_deref().is_some_and(|source| {
+                    self.persistence.bookkeeping_pending(source)
+                        || self.persistence.bookkeeping_failure(source).is_some()
+                })
+                || self
+                    .persistence
+                    .bookkeeping_failure(work.parent_conversation())
+                    .is_some()
+                || route.store.conversation_uses_shared_namespace(&route.child)
+                || self
+                    .agent_shell_store()
+                    .sessions()
+                    .any(|session| session.session_id.eq_ignore_ascii_case(&route.child))
+                || self.persistence.bookkeeping_failure(&route.child).is_some()
+                || self
+                    .persistence
+                    .has_pending_transcript_entries(&route.child)
+            {
+                return Err(MezError::conflict(
+                    "ordered fork child destination is not fresh",
+                ));
+            }
+            let child = self.prepare_runtime_subagent_spawn(
+                None,
+                spawn,
+                placement,
+                false,
+                persistent,
+                Some(snapshot),
+                budget_claimed,
+            )?;
+            return self.prepare_ordered_subagent_fork(child, turn_id, issuance, work, lease);
+        }
         self.spawn_runtime_subagent_internal(
             None,
             spawn,
@@ -517,7 +600,9 @@ impl RuntimeSessionService {
             persistent,
             Some(snapshot),
             budget_claimed,
+            None,
         )
+        .map(RuntimeSubagentSpawnProgress::Complete)
     }
 
     /// Creates a reusable child owned by one durable parent conversation.
@@ -555,6 +640,7 @@ impl RuntimeSessionService {
             Some((parent_conversation_id.to_string(), objective)),
             None,
             budget_claimed,
+            None,
         )
     }
 
@@ -564,12 +650,37 @@ impl RuntimeSessionService {
         spawn: SubagentSpawnRequest,
         placement: RuntimeSubagentPlacement,
     ) -> Result<String> {
-        self.spawn_runtime_subagent_internal(None, spawn, placement, true, None, None, false)
+        self.spawn_runtime_subagent_internal(None, spawn, placement, true, None, None, false, None)
     }
 
     /// Implements client-authenticated and session-owned subagent creation.
     #[allow(clippy::too_many_arguments)]
     fn spawn_runtime_subagent_internal(
+        &mut self,
+        controller: Option<&mez_core::ids::ClientId>,
+        spawn: SubagentSpawnRequest,
+        placement: RuntimeSubagentPlacement,
+        routed_root: bool,
+        persistent: Option<(String, String)>,
+        prepared_fork_snapshot: Option<RuntimeSubagentForkSnapshot>,
+        budget_claimed: bool,
+        _ordinary: Option<()>,
+    ) -> Result<String> {
+        let child = self.prepare_runtime_subagent_spawn(
+            controller,
+            spawn,
+            placement,
+            routed_root,
+            persistent,
+            prepared_fork_snapshot,
+            budget_claimed,
+        )?;
+        self.finish_runtime_subagent_spawn(controller, child, None)
+    }
+
+    /// Checks delegation authority and allocates a pane, without binding a conversation.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_runtime_subagent_spawn(
         &mut self,
         controller: Option<&mez_core::ids::ClientId>,
         mut spawn: SubagentSpawnRequest,
@@ -578,7 +689,7 @@ impl RuntimeSessionService {
         persistent: Option<(String, String)>,
         prepared_fork_snapshot: Option<RuntimeSubagentForkSnapshot>,
         budget_claimed: bool,
-    ) -> Result<String> {
+    ) -> Result<PreparedSubagentSpawn> {
         let profile = self
             .integration
             .subagent_profiles()
@@ -833,32 +944,12 @@ impl RuntimeSessionService {
             budget_claimed,
         )?;
         let child_agent_id = format!("agent-{}", started.pane_id);
-        let origin = crate::runtime::PaneCloseLifecycleOrigin::for_spawn(budget_claimed);
-        let cleanup = |service: &mut Self, turn_id: Option<&str>| {
-            service.cleanup_failed_subagent_spawn_with_origin(
-                controller,
-                &started.pane_id,
-                &child_agent_id,
-                turn_id,
-                origin,
-            )
-        };
         let child_display_name = self.resolve_subagent_display_name(&child_agent_id);
         child_lineage.display_name = child_display_name.clone();
         child_lineage.terminal = profile.terminal;
         if routed_root {
             child_lineage.root_agent_id = child_agent_id.clone();
         }
-        if let Err(error) = self.apply_subagent_display_titles(
-            controller,
-            &started.window_id,
-            &started.pane_id,
-            &child_display_name,
-        ) {
-            cleanup(self, None);
-            return Err(error);
-        }
-        self.set_subagent_lineage(child_agent_id.clone(), child_lineage);
         let current_directory = child_start_directory
             .or_else(|| self.pane_current_working_directory(&started.pane_id))
             .map(|path| path.to_string_lossy().to_string())
@@ -881,6 +972,73 @@ impl RuntimeSessionService {
                     .and_then(|declaration| declaration.permission_preset)
             }),
         };
+        Ok(PreparedSubagentSpawn {
+            spawn,
+            started,
+            child_lineage,
+            child_scope,
+            child_allowed_actions,
+            cleanup_parent,
+            initial_selection,
+            parent_project_scope,
+            inherited_sandbox_override,
+            inherited_shell_mode,
+            persistent,
+            fork_snapshot,
+            role_model_profile: profile.model_profile,
+            budget_claimed,
+            routed_root,
+        })
+    }
+
+    /// Installs the child binding and activates it only after ordered publication.
+    fn finish_runtime_subagent_spawn(
+        &mut self,
+        controller: Option<&mez_core::ids::ClientId>,
+        child: PreparedSubagentSpawn,
+        published: Option<ordered_fork::PublishedForkChild>,
+    ) -> Result<String> {
+        let PreparedSubagentSpawn {
+            spawn,
+            started,
+            child_lineage,
+            child_scope,
+            child_allowed_actions,
+            cleanup_parent,
+            initial_selection,
+            parent_project_scope,
+            inherited_sandbox_override,
+            inherited_shell_mode,
+            persistent,
+            fork_snapshot,
+            role_model_profile,
+            budget_claimed,
+            routed_root,
+        } = child;
+        let child_agent_id = format!("agent-{}", started.pane_id);
+        let child_display_name = child_lineage.display_name.clone();
+        let origin = crate::runtime::PaneCloseLifecycleOrigin::for_spawn(budget_claimed);
+        let ordered = published.is_some();
+        let cleanup = |service: &mut Self, turn_id: Option<&str>| {
+            service.cleanup_failed_subagent_spawn_with_origin(
+                controller,
+                &started.pane_id,
+                &child_agent_id,
+                turn_id,
+                origin,
+                !ordered,
+            )
+        };
+        if let Err(error) = self.apply_subagent_display_titles(
+            controller,
+            &started.window_id,
+            &started.pane_id,
+            &child_display_name,
+        ) {
+            cleanup(self, None);
+            return Err(error);
+        }
+        self.set_subagent_lineage(child_agent_id.clone(), child_lineage);
         self.set_subagent_scope_declaration(child_agent_id.clone(), child_scope.clone());
         if let Some(sandbox_config) = inherited_sandbox_override {
             self.integration
@@ -898,14 +1056,31 @@ impl RuntimeSessionService {
                     .unwrap_or(&spawn.parent_agent_id),
             ),
         );
-        let child_conversation_id = self
-            .agent_shell_store_mut()
-            .enter_or_resume(&started.pane_id)?
-            .session_id
-            .clone();
-        if let Some(project_scope) = parent_project_scope {
-            self.agent_shell_store_mut()
-                .install_project_scope(&started.pane_id, project_scope)?;
+        let child_conversation_id = (|| -> Result<String> {
+            let shell = self.agent_shell_store_mut();
+            let default = shell.enter_or_resume(&started.pane_id)?.session_id.clone();
+            if let Some(child) = &published {
+                shell.bind_subagent_conversation_with_lineage(
+                    &started.pane_id,
+                    &child.conversation,
+                    child.entries,
+                    child.prompt_cache_lineage.clone(),
+                )?;
+                Ok(child.conversation.clone())
+            } else {
+                Ok(default)
+            }
+        })()
+        .inspect_err(|_| {
+            cleanup(self, None);
+        })?;
+        if let Some(project_scope) = parent_project_scope
+            && let Err(error) = self
+                .agent_shell_store_mut()
+                .install_project_scope(&started.pane_id, project_scope)
+        {
+            cleanup(self, None);
+            return Err(error.into());
         }
         let now_ms = current_unix_seconds().saturating_mul(1000);
         let child_identity = match self.ensure_runtime_message_identity(
@@ -927,6 +1102,7 @@ impl RuntimeSessionService {
         };
         let child_batch = match fork_snapshot
             .as_ref()
+            .filter(|_| !ordered)
             .map(|snapshot| {
                 snapshot.child_batch(
                     &child_conversation_id,
@@ -957,18 +1133,26 @@ impl RuntimeSessionService {
                     self.persistence.cloned_transcript_store(),
                 )
             })
-            .transpose()?;
+            .transpose()
+            .inspect_err(|_| {
+                cleanup(self, None);
+            })?;
+        let captured_history = published
+            .as_ref()
+            .and_then(|child| child.history.clone())
+            .or(captured_history);
         let child_prompt_cache_lineage_id = fork_snapshot
             .as_ref()
             .map(|snapshot| snapshot.prompt_cache_lineage_id.clone());
-        if let Err(error) = self
-            .agent_shell_store_mut()
-            .bind_subagent_conversation_with_lineage(
-                &started.pane_id,
-                child_conversation_id.clone(),
-                child_transcript_entries,
-                child_prompt_cache_lineage_id,
-            )
+        if !ordered
+            && let Err(error) = self
+                .agent_shell_store_mut()
+                .bind_subagent_conversation_with_lineage(
+                    &started.pane_id,
+                    child_conversation_id.clone(),
+                    child_transcript_entries,
+                    child_prompt_cache_lineage_id,
+                )
         {
             cleanup(self, None);
             return Err(error.into());
@@ -990,7 +1174,7 @@ impl RuntimeSessionService {
         // workflow controller. Their depth-zero runtime lineage is transient,
         // so it must not become a durable child contract that restore could
         // later treat as an ordinary delegated authority edge.
-        if !routed_root {
+        if !routed_root && !ordered {
             let lineage = mez_agent::SubagentSessionLineage {
                 parent_agent_id: spawn.parent_agent_id.clone(),
                 root_agent_id: self
@@ -1002,7 +1186,9 @@ impl RuntimeSessionService {
                     .map(|lineage| lineage.depth)
                     .unwrap_or(0),
                 display_name: child_display_name.clone(),
-                terminal: profile.terminal,
+                terminal: self
+                    .subagent_lineage(&child_agent_id)
+                    .is_some_and(|lineage| lineage.terminal),
             };
             let contract_result = match (self.persistence.cloned_transcript_store(), &persistent) {
                 (Some(store), Some((parent_conversation_id, objective))) => store
@@ -1035,9 +1221,10 @@ impl RuntimeSessionService {
         // Restrictive child identity is durable before any initial journal or
         // history can survive failure. Uncertain recovery must never expose an
         // unclassified root conversation with broader default authority.
-        if let Some(batch) = child_batch.as_ref()
-            && let Err(error) = self.persist_subagent_fork_snapshot(batch)
-        {
+        let history_result = child_batch
+            .as_ref()
+            .map_or(Ok(()), |batch| self.persist_subagent_fork_snapshot(batch));
+        if let Err(error) = history_result {
             let retained = cleanup(self, None);
             if retained {
                 return Err(MezError::new(
@@ -1097,23 +1284,74 @@ impl RuntimeSessionService {
         // reasoning level together, so both survive beyond the initial turn.
         // Without an explicit pair, the previous role-then-parent inheritance
         // order still applies.
-        let child_model_profile = match initial_selection.as_ref() {
-            Some(selection) => match self.insert_runtime_generated_model_profile(
+        let child_model = match published {
+            Some(child) => child.model.map(|name| (name, None)),
+            None => self
+                .prepare_subagent_model_identity(
+                    &spawn.parent_agent_id,
+                    initial_selection.as_ref(),
+                    role_model_profile,
+                )
+                .inspect_err(|_| {
+                    cleanup(self, None);
+                })?,
+        };
+        if let Some((profile_name, selection)) = child_model {
+            if !ordered
+                && let Some(store) = self.persistence.cloned_transcript_store()
+                && let Err(error) = store.save_conversation_model_identity(
+                    &child_conversation_id,
+                    &profile_name,
+                    selection.as_ref(),
+                )
+            {
+                cleanup(self, None);
+                return Err(error.into());
+            }
+            self.integration
+                .model_profile_overrides_mut()
+                .agent_profiles
+                .insert(child_agent_id.clone(), profile_name);
+        }
+        if let Some(enabled) = self.inherited_routing_for_child_agent(&spawn.parent_agent_id) {
+            self.set_agent_routing_override(&started.pane_id, Some(enabled));
+        }
+        if let Some(auto_sizing) =
+            self.inherited_auto_sizing_for_child_agent(&spawn.parent_agent_id)
+        {
+            self.set_agent_auto_sizing_override(&started.pane_id, Some(auto_sizing));
+        }
+        self.activate_spawned_subagent(
+            controller,
+            spawn,
+            started,
+            child_display_name,
+            child_allowed_actions,
+            cleanup_parent,
+            initial_selection,
+            captured_history,
+            budget_claimed,
+            ordered,
+        )
+    }
+
+    /// Captures the durable model identity without writing conversation metadata.
+    fn prepare_subagent_model_identity(
+        &mut self,
+        parent: &str,
+        initial_selection: Option<&mez_agent::AutoSizingSelection>,
+        role_model_profile: Option<String>,
+    ) -> Result<Option<ordered_fork::ForkModelIdentity>> {
+        let profile_name = match initial_selection {
+            Some(selection) => Some(self.insert_runtime_generated_model_profile(
                 &selection.selected_profile_name,
                 selection.selected_profile.clone(),
-            ) {
-                Ok(profile_name) => Some(profile_name),
-                Err(error) => {
-                    cleanup(self, None);
-                    return Err(error);
-                }
-            },
-            None => profile
-                .model_profile
-                .clone()
-                .or_else(|| self.inherited_model_profile_for_child_agent(&spawn.parent_agent_id)),
+            )?),
+            None => {
+                role_model_profile.or_else(|| self.inherited_model_profile_for_child_agent(parent))
+            }
         };
-        if let Some(profile_name) = child_model_profile {
+        Ok(profile_name.map(|profile_name| {
             // Only a name this process registered from a runtime selection carries
             // a selection. A configured profile must keep resolving from
             // configuration, so removing it later degrades to the documented
@@ -1147,31 +1385,37 @@ impl RuntimeSessionService {
             } else {
                 None
             };
-            if let Some(store) = self.persistence.cloned_transcript_store()
-                && let Err(error) = store
-                    .save_conversation_model_identity(
-                        &child_conversation_id,
-                        &profile_name,
-                        selection.as_ref(),
-                    )
-                    .map_err(MezError::from)
-            {
-                cleanup(self, None);
-                return Err(error);
-            }
-            self.integration
-                .model_profile_overrides_mut()
-                .agent_profiles
-                .insert(child_agent_id.clone(), profile_name);
-        }
-        if let Some(enabled) = self.inherited_routing_for_child_agent(&spawn.parent_agent_id) {
-            self.set_agent_routing_override(&started.pane_id, Some(enabled));
-        }
-        if let Some(auto_sizing) =
-            self.inherited_auto_sizing_for_child_agent(&spawn.parent_agent_id)
-        {
-            self.set_agent_auto_sizing_override(&started.pane_id, Some(auto_sizing));
-        }
+            (profile_name, selection)
+        }))
+    }
+
+    /// Starts presentation and the optional initial task for the admitted child.
+    #[allow(clippy::too_many_arguments)]
+    fn activate_spawned_subagent(
+        &mut self,
+        controller: Option<&mez_core::ids::ClientId>,
+        spawn: SubagentSpawnRequest,
+        started: PaneProcessStart,
+        child_display_name: String,
+        child_allowed_actions: AllowedActionSet,
+        cleanup_parent: crate::runtime::agent::RuntimePreparedCleanupParent,
+        initial_selection: Option<mez_agent::AutoSizingSelection>,
+        captured_history: Option<super::RuntimeAgentTranscriptContext>,
+        budget_claimed: bool,
+        ordered: bool,
+    ) -> Result<String> {
+        let child_agent_id = format!("agent-{}", started.pane_id);
+        let origin = crate::runtime::PaneCloseLifecycleOrigin::for_spawn(budget_claimed);
+        let cleanup = |service: &mut Self, turn_id: Option<&str>| {
+            service.cleanup_failed_subagent_spawn_with_origin(
+                controller,
+                &started.pane_id,
+                &child_agent_id,
+                turn_id,
+                origin,
+                !ordered,
+            )
+        };
         if let Err(error) = self.enter_runtime_owned_agent_mode_for_pane(&started.pane_id, origin) {
             cleanup(self, None);
             return Err(error);
@@ -1860,6 +2104,7 @@ impl RuntimeSessionService {
             child_agent_id,
             turn_id,
             crate::runtime::PaneCloseLifecycleOrigin::Ordinary,
+            true,
         )
     }
 
@@ -1871,6 +2116,7 @@ impl RuntimeSessionService {
         child_agent_id: &str,
         turn_id: Option<&str>,
         origin: crate::runtime::PaneCloseLifecycleOrigin,
+        delete_by_binding: bool,
     ) -> bool {
         let pane_ids = vec![pane_id.to_string()];
         let _ = self.fail_agent_turns_for_close(&pane_ids, "subagent spawn setup failed", origin);
@@ -1909,20 +2155,19 @@ impl RuntimeSessionService {
                 .cancel_queued_transcript_entries_for_conversation(conversation_id);
         }
         let mut retained_history = false;
-        if let (Some(store), Some(conversation_id)) = (
-            self.persistence.cloned_transcript_store(),
-            child_conversation_id,
-        ) {
+        if delete_by_binding
+            && let (Some(store), Some(conversation_id)) = (
+                self.persistence.cloned_transcript_store(),
+                child_conversation_id,
+            )
+        {
             match store.has_unsettled_append_receipts(&conversation_id) {
                 Ok(false) => {
                     let _ = store.delete(&conversation_id);
                 }
                 Ok(true) | Err(_) => {
                     retained_history = true;
-                    let _ = self.append_runtime_diagnostic_event(serde_json::json!({
-                        "operation":"failed-subagent-history-cleanup","conversation_id":conversation_id,
-                        "state":"retained-for-checked-recovery",
-                    }).to_string());
+                    self.report_retained_failed_subagent_history(&conversation_id);
                 }
             }
         }
@@ -1948,6 +2193,17 @@ impl RuntimeSessionService {
             self.reconcile_zen_focus_snapshots(focus_before);
         }
         retained_history
+    }
+
+    /// Reports retention without implying that uncertain history committed.
+    fn report_retained_failed_subagent_history(&mut self, conversation_id: &str) {
+        let _ = self.append_runtime_diagnostic_event(
+            serde_json::json!({
+                "operation":"failed-subagent-history-cleanup","conversation_id":conversation_id,
+                "state":"retained-for-checked-recovery",
+            })
+            .to_string(),
+        );
     }
 
     /// Persists one independently owned child archive and optional initial

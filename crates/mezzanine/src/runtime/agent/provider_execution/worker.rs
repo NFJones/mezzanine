@@ -326,6 +326,142 @@ impl RuntimeSessionService {
         ))
     }
 
+    /// Retires an expired terminal history ticket and transfers the original
+    /// execution to the independent checked archive path. This phase only
+    /// reads history; no provider, action, or transcript write is reoffered.
+    pub(crate) fn expire_reuse_terminal_persistence(
+        &mut self,
+        turn_id: &str,
+        generation: u64,
+        progress: &str,
+    ) -> Result<Option<crate::runtime::RuntimeTransition>> {
+        let Some(owner) = self
+            .agent
+            .agent_provider_persistence_generations
+            .get(turn_id)
+            .filter(|owner| {
+                owner.generation == generation && owner.reuse_settlement_work.is_some()
+            })
+        else {
+            return Ok(None);
+        };
+        let withdrawn = owner.issuance.withdraw();
+        let Some(work) = owner.reuse_settlement_work.clone() else {
+            return Ok(None);
+        };
+        let terminal_read = work
+            .bookkeeping_read
+            .as_ref()
+            .is_some_and(|read| read.reuse_terminal);
+        let retained = (!withdrawn)
+            .then(|| owner.issuance.retained_terminal_read())
+            .flatten()
+            .filter(|_| {
+                owner.issuance.independent_read_invalidated() != Some(true)
+                    && work.bookkeeping_read.as_ref().is_some_and(|read| {
+                        self.provider_bookkeeping_read_is_clear(&work.turn, read)
+                    })
+            });
+        // Physical issuance and shell authority are separate. Replacement can
+        // retire the old turn without permitting reuse of its unproven history.
+        let unproven = (!withdrawn && retained.is_none()).then(|| {
+            MezError::invalid_state(format!(
+                "persistence_timeout: original reuse history could not be verified ({progress}); start a fresh conversation"
+            ))
+        });
+        if let Some(error) = &unproven {
+            self.persistence
+                .quarantine_reuse_history(&work.turn.conversation_id, error.clone());
+        }
+        let Some(turn) =
+            self.accept_provider_persistence_owner(turn_id, generation, Some(&work.turn))?
+        else {
+            return Ok(Some(crate::runtime::RuntimeTransition::default()));
+        };
+        if (withdrawn && !terminal_read) || unproven.is_some() {
+            let (error, reason) = if let Some(error) = unproven {
+                (error, "reuse_terminal_persistence_unproven")
+            } else {
+                (
+                    MezError::invalid_state(format!(
+                        "persistence_timeout: pending reuse action phase withdrew without issuing ({progress}); loop stopped"
+                    )),
+                    "reuse_persistence_withdrawn",
+                )
+            };
+            // Report the failed settlement, not the successful execution whose
+            // archive could not be verified. Do not publish this copy as history.
+            self.finish_expired_reuse_persistence(
+                &turn,
+                generation,
+                work.execution,
+                reason,
+                &error,
+            )?;
+            let _ =
+                self.append_agent_status_text_to_terminal_buffer(&turn.pane_id, error.message());
+            return Ok(Some(self.runtime_pane_transition_with_render(
+                &turn.pane_id,
+                true,
+                Some(crate::runtime::RenderInvalidationReason::FullRedraw),
+            )));
+        }
+        let disposition = if withdrawn {
+            "withdrawn before claim"
+        } else {
+            "recovered original terminal read"
+        };
+        let status = format!(
+            "persistence_timeout: {disposition} ({progress}); checking original transcript history"
+        );
+        let _ = self.append_agent_status_text_to_terminal_buffer(&turn.pane_id, &status);
+        let crate::runtime::RuntimeAgentProviderPersistenceWork {
+            bookkeeping_read,
+            execution,
+            model_profile,
+            provider_id,
+            actions_executed_before_persistence,
+            ..
+        } = *work;
+        let result = bookkeeping_read
+            .ok_or_else(|| {
+                MezError::invalid_state("withdrawn reuse phase has no original archive source")
+            })
+            .and_then(|read| match retained {
+                Some((history, sequence)) => self
+                    .persist_runtime_agent_turn_execution_transcript_with_read(
+                        &turn,
+                        &execution,
+                        Some((read, history, sequence)),
+                    ),
+                None => self.queue_withdrawn_reuse_transcript(&turn, &execution, read),
+            });
+        let result = result.and_then(|entries| {
+            self.finish_agent_provider_execution_state(
+                &turn,
+                &model_profile,
+                &provider_id,
+                execution,
+                actions_executed_before_persistence,
+                entries,
+                super::super::CompletionSettlementDisposition::Declined,
+            )
+        });
+        if let Err(error) = result {
+            self.fail_agent_turn_after_provider_completion_application_error(
+                &turn,
+                &provider_id,
+                Some(&model_profile),
+                &error,
+            );
+        }
+        Ok(Some(self.runtime_pane_transition_with_render(
+            &turn.pane_id,
+            true,
+            Some(crate::runtime::RenderInvalidationReason::FullRedraw),
+        )))
+    }
+
     /// Contains a provider-persistence worker failure to the affected turn.
     pub(crate) fn apply_agent_provider_persistence_failed_transition(
         &mut self,

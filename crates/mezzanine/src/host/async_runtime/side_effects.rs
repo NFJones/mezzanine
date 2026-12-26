@@ -1919,6 +1919,7 @@ where
                         mezzanine_session_id.clone(),
                         records.clone(),
                         attempt.physical,
+                        attempt.history,
                     )
                     .await
                     {
@@ -2009,6 +2010,26 @@ where
                             ));
                         }
                     };
+                    if let Some(outcome) = refuse_quarantined_presentation(
+                        custody.as_deref(),
+                        &conversation_id,
+                        &path,
+                        &attempts,
+                        entry_count,
+                    ) {
+                        drop(physical);
+                        let (claim_id, occurrence) =
+                            witness.expect("quarantine refusal has a witness");
+                        report.failed = report.failed.saturating_add(1);
+                        batch.push(RuntimeEvent::Persistence(
+                            PersistenceEvent::TranscriptClaim {
+                                claim_id,
+                                attempt: Some(occurrence),
+                                outcome: Box::new(outcome),
+                            },
+                        ));
+                        continue;
+                    }
                     let receipt = if custody.as_ref().is_some_and(|owner| {
                         owner.parked.load(std::sync::atomic::Ordering::Acquire)
                     }) {
@@ -2145,11 +2166,23 @@ where
                     let source = crate::storage::transcript::steering::Source::decode(
                         entry.source_text.as_deref().unwrap_or_default(),
                     )?;
-                    let result = store
-                        .append_presentation_many_guarded_async(&[*entry], Some(attempt.physical))
-                        .await;
-                    let success = result.is_ok();
-                    if let Ok(bytes) = result {
+                    let written = if attempt.history.as_ref().is_some_and(|owner| {
+                        owner
+                            .reuse_presentation_refused
+                            .load(std::sync::atomic::Ordering::Acquire)
+                    }) {
+                        None
+                    } else {
+                        store
+                            .append_presentation_many_guarded_async(
+                                &[*entry],
+                                Some(attempt.physical),
+                            )
+                            .await
+                            .ok()
+                    };
+                    let success = written.is_some();
+                    if let Some(bytes) = written {
                         report.completed = report.completed.saturating_add(1);
                         report.bytes_written = report.bytes_written.saturating_add(bytes);
                     } else {
@@ -2177,6 +2210,28 @@ where
                     let attempt = attempt.ok_or_else(|| {
                         MezError::invalid_state("archive worker received an unclaimed operation")
                     })?;
+                    if let Some(owner) = attempt
+                        .history
+                        .as_ref()
+                        .filter(|owner| owner.reuse_archive_refused)
+                    {
+                        let outcome = PersistenceEvent::SessionArchiveFailed {
+                            conversation_id,
+                            operation,
+                            error: "original reuse history is quarantined; archive operation not issued".into(),
+                        };
+                        let _ = owner.outcome.set(outcome.clone());
+                        drop(attempt.physical);
+                        report.failed = report.failed.saturating_add(1);
+                        batch.push(RuntimeEvent::Persistence(
+                            PersistenceEvent::TranscriptClaim {
+                                claim_id: attempt.claim_id,
+                                attempt: Some(attempt.occurrence),
+                                outcome: Box::new(outcome),
+                            },
+                        ));
+                        continue;
+                    }
                     let result = persist_session_archive_operation(
                         store,
                         conversation_id.clone(),
@@ -2551,6 +2606,7 @@ pub(super) async fn execute_ordinary_append(
                 attempt.claim_id,
                 attempt.physical.clone(),
                 attempt.receipt.clone().expect("matched a live receipt"),
+                attempt.no_replay,
             )
             .await
         }
@@ -3350,6 +3406,7 @@ async fn persist_transcript_batch_with_generation(
     generation: u64,
     reservation: std::sync::Arc<()>,
     receipt: std::sync::Arc<super::actor_types::LiveTranscriptReceipt>,
+    no_replay: bool,
 ) -> std::result::Result<usize, (MezError, TranscriptWriteFailureEvidence)> {
     tokio::task::spawn_blocking(move || {
         let _reservation = reservation;
@@ -3373,11 +3430,13 @@ async fn persist_transcript_batch_with_generation(
                 TranscriptWriteFailureEvidence::VerifiedReceiptOverlapMismatch,
             ));
         }
-        if matches!(
-            first_error.kind(),
-            mez_transcript_store::TranscriptStoreErrorKind::Conflict
-                | mez_transcript_store::TranscriptStoreErrorKind::InvalidArgs
-        ) {
+        if no_replay
+            || matches!(
+                first_error.kind(),
+                mez_transcript_store::TranscriptStoreErrorKind::Conflict
+                    | mez_transcript_store::TranscriptStoreErrorKind::InvalidArgs
+            )
+        {
             return Err((
                 MezError::from(first_error),
                 TranscriptWriteFailureEvidence::Store {
@@ -3466,16 +3525,52 @@ async fn persist_transcript_entries_with_generation(
     result.map_err(MezError::from)
 }
 
+/// Refuses the original queued presentation before acquiring any store lease.
+/// Retains the exact negative result before the caller releases its witness.
+pub(super) fn refuse_quarantined_presentation(
+    custody: Option<&super::actor::routes::HistoryWriteCustody>,
+    conversation: &str,
+    path: &Path,
+    attempts: &[u64],
+    entries: usize,
+) -> Option<PersistenceEvent> {
+    let owner = custody.filter(|owner| {
+        owner
+            .reuse_presentation_refused
+            .load(std::sync::atomic::Ordering::Acquire)
+    })?;
+    let outcome = PersistenceEvent::PresentationFailed {
+        conversation_id: conversation.to_owned(),
+        path: path.to_owned(),
+        attempts: attempts.to_vec(),
+        entries,
+        stage: crate::runtime::PresentationAppendFailureStage::NotIssued,
+        evidence: None,
+        error: "presentation not written: original reuse history is quarantined".into(),
+    };
+    let _ = owner.outcome.set(outcome.clone());
+    Some(outcome)
+}
+
 /// Persists an immutable active-session metadata snapshot on the blocking pool.
-async fn persist_agent_session_metadata(
+pub(super) async fn persist_agent_session_metadata(
     store: AgentTranscriptStore,
     mezzanine_session_id: String,
     records: Vec<mez_agent::transcript::AgentSessionMetadata>,
     physical: std::sync::Arc<()>,
+    custody: Option<std::sync::Arc<super::actor::routes::HistoryWriteCustody>>,
 ) -> Result<usize> {
     tokio::task::spawn_blocking(move || {
         let _physical = physical;
-        store.save_agent_session_metadata_checkpoint(&mezzanine_session_id, &records)
+        match custody.as_ref() {
+            Some(custody) if !custody.checkpoint_protected.is_empty() => store
+                .save_agent_session_metadata_checkpoint_preserving_history(
+                    &mezzanine_session_id,
+                    &records,
+                    &custody.checkpoint_protected,
+                ),
+            _ => store.save_agent_session_metadata_checkpoint(&mezzanine_session_id, &records),
+        }
     })
     .await
     .map_err(|error| {

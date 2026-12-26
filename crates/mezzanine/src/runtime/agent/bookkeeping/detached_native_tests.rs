@@ -50,12 +50,14 @@ fn late_native_inline_append_refusal_does_not_inhibit_independent_admission() {
             pane_id: turn.pane_id.clone(),
             turn_id: turn.turn_id.clone(),
             transcript_entries: 0,
+            transcript_high_water: 0,
             compaction_epoch: 0,
             committed_prefix_required: false,
             pending: Vec::new(),
             occurrences: BTreeSet::new(),
             budget_root: None,
             joined_terminal: false,
+            reuse_terminal: false,
             frozen_completion: true,
         };
         let outcome = RuntimeNativeShellOutcome {

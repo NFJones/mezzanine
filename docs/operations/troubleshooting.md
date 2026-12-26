@@ -148,6 +148,16 @@ Do not replay the failed action batch. Earlier effects may have committed. If
 investigating a recurrence, preserve the diagnostic and compare session-local
 `show-metrics` snapshots without sharing private transcripts.
 
+For a reuse `/loop`, an unclaimed action phase is withdrawn without executing
+it. The loop stops rather than retry the unfinished iteration. An unclaimed
+terminal history read is different: the loop can still continue as new work once
+the original archive settles. A lost append acknowledgement does not require a
+second write: Mezzanine can check the original retired receipt against committed
+history. If an issued phase or the archive cannot be verified, start a fresh
+conversation instead of retrying the affected history. Preserve the original
+archive and its receipts for diagnosis; do not delete or edit them to clear the
+fence.
+
 ## Project behavior is missing or blocked
 
 Check `mez sandbox trust list` and inspect the project's `.mezzanine` overlay

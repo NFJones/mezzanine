@@ -21,6 +21,13 @@ use crate::runtime::{PaneInputDispatch, RuntimeEventConnectionTable};
 use crate::runtime::{RuntimeAgentProviderPreparationOutcome, RuntimeAgentProviderPreparationWork};
 use std::time::Instant;
 
+/// Exact post-claim dispatch, never an instruction to reacquire a lease.
+#[derive(Debug)]
+pub(in crate::host::async_runtime) enum BudgetPersistenceDispatch {
+    Provider(Box<crate::runtime::RuntimeAgentProviderPersistenceWork>),
+    Fork(Box<crate::runtime::RuntimeOrderedForkWork>),
+}
+
 /// Actor disposition for external delivery, independent of storage.
 pub(in crate::host::async_runtime) enum ExternalActionCompletion {
     Applied(bool),
@@ -1280,9 +1287,15 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
     /// Returns only the original retained work after sealed writer admission.
     FinishBudgetPersistenceClaim {
         claim: Box<crate::runtime::RuntimeBudgetNativeClaim>,
-        reply: oneshot::Sender<
-            Result<Option<Box<crate::runtime::RuntimeAgentProviderPersistenceWork>>>,
-        >,
+        reply: oneshot::Sender<Result<Option<BudgetPersistenceDispatch>>>,
+    },
+    /// Acknowledges exact publication while destructive custody stays with the writer.
+    AdoptOrderedFork {
+        turn: String,
+        issuance: crate::runtime::RuntimeProviderPersistenceIssuance,
+        child: Box<crate::runtime::RuntimePreparedOrderedFork>,
+        result: Result<()>,
+        reply: oneshot::Sender<crate::runtime::RuntimeOrderedForkDecision>,
     },
     /// Captures one exact native offer without doing actor storage I/O.
     PrepareBudgetNativeClaim {
@@ -2276,6 +2289,7 @@ impl AsyncRuntimeRequest {
             | Self::FailBudgetActivityRead { .. }
             | Self::PrepareBudgetPersistenceClaim { .. }
             | Self::FinishBudgetPersistenceClaim { .. }
+            | Self::AdoptOrderedFork { .. }
             | Self::PrepareBudgetNativeClaim { .. }
             | Self::FinishBudgetNativeClaim { .. }
             | Self::PrepareBudgetExternalClaim { .. }

@@ -688,7 +688,12 @@ impl AsyncRuntimeSessionActor {
                 return adoption_reply;
             }
         }
-        if blocked || self.side_effect_routes.can_split_receipt_group(&receipts) {
+        if blocked
+            || receipts
+                .iter()
+                .any(|(_, effect)| self.receipt_target_quarantined(effect))
+            || self.side_effect_routes.can_split_receipt_group(&receipts)
+        {
             let group = (!matches!(reply, TranscriptReceiptReply::Startup)).then(|| {
                 std::sync::Arc::new(std::sync::Mutex::new(
                     super::super::actor_types::TranscriptReceiptGroup {
@@ -757,7 +762,9 @@ impl AsyncRuntimeSessionActor {
         {
             let id = *id;
             cursor = id;
-            if !self.receipt_admission_blocked(id, effect) {
+            if self.receipt_target_quarantined(effect)
+                || !self.receipt_admission_blocked(id, effect)
+            {
                 let (effect, reply) = self
                     .deferred_transcript_receipts
                     .remove(&id)
@@ -772,12 +779,38 @@ impl AsyncRuntimeSessionActor {
         receipts: Vec<(u64, RuntimeSideEffect)>,
         reply: TranscriptReceiptReply,
     ) {
+        self.refuse_transcript_receipts_before_storage(
+            receipts,
+            reply,
+            MezError::transcript_receipt_capacity_unavailable(),
+        );
+    }
+
+    /// Names the same folded history fence at submission and deferred dispatch.
+    fn receipt_target_quarantined(&self, effect: &RuntimeSideEffect) -> bool {
+        match effect {
+            RuntimeSideEffect::PersistTranscriptEntries { batch, .. }
+            | RuntimeSideEffect::PersistInitialTranscript { batch, .. } => self
+                .service
+                .reuse_quarantined_conversations()
+                .any(|name| name.eq_ignore_ascii_case(batch.conversation_id())),
+            _ => false,
+        }
+    }
+
+    /// Returns an authenticated refusal without entering the receipt frontier.
+    fn refuse_transcript_receipts_before_storage(
+        &mut self,
+        receipts: Vec<(u64, RuntimeSideEffect)>,
+        reply: TranscriptReceiptReply,
+        error: MezError,
+    ) {
         let dispatch = std::sync::Arc::new(());
         self.side_effect_routes
             .register_transcript_receipt_dispatch(&receipts, &dispatch);
         let results = receipts
             .into_iter()
-            .map(|(id, _)| (id, Err(MezError::transcript_receipt_capacity_unavailable())))
+            .map(|(id, _)| (id, Err(error.clone())))
             .collect::<Vec<_>>();
         reply.observe_hook_failure(&results);
         let sender = self.sender.clone();
@@ -800,6 +833,17 @@ impl AsyncRuntimeSessionActor {
         receipts: Vec<(u64, RuntimeSideEffect)>,
         reply: TranscriptReceiptReply,
     ) {
+        if receipts
+            .iter()
+            .any(|(_, effect)| self.receipt_target_quarantined(effect))
+        {
+            self.refuse_transcript_receipts_before_storage(
+                receipts,
+                reply,
+                MezError::transcript_receipt_quarantine_refusal(),
+            );
+            return;
+        }
         if let [(id, effect)] = receipts.as_slice()
             && self.receipt_admission_blocked(*id, effect)
         {
@@ -852,6 +896,7 @@ impl AsyncRuntimeSessionActor {
                 (id, effect, permit)
             })
             .collect();
+        let reuse_fences = self.service.reuse_receipt_fences();
         #[cfg(test)]
         let predecessor = self.transcript_receipt_predecessor.take();
         self.spawn_transcript_receipt_worker(async move {
@@ -907,6 +952,17 @@ impl AsyncRuntimeSessionActor {
                 receipts
                     .into_iter()
                     .map(|(id, effect, permit)| {
+                        // Decide entry after dependency and pool waits. A check
+                        // ordered before quarantine leaves the original issued
+                        // result owed, even if quarantine arrives during I/O.
+                        if let RuntimeSideEffect::PersistTranscriptEntries { batch, .. }
+                            | RuntimeSideEffect::PersistInitialTranscript { batch, .. } = &effect
+                            && reuse_fences.read().map_or(true, |names| {
+                                names.contains(&batch.conversation_id().to_ascii_lowercase())
+                            })
+                        {
+                            return (id, Err(MezError::transcript_receipt_quarantine_refusal()));
+                        }
                         let result = match effect {
                             RuntimeSideEffect::PersistTranscriptEntries { store, path, batch } => {
                                 if batch.row_accounting().is_none() || batch.has_initial_authority()
@@ -4660,9 +4716,9 @@ impl AsyncRuntimeSessionActor {
                     .is_some_and(|clock| clock.expired(tokio::time::Instant::now()));
                 if claim.is_inline_effect() {
                     let result = if expired {
-                        Ok(false)
+                        Ok((false, None))
                     } else {
-                        Box::pin(self.service.finish_budget_inline_phase(*claim)).await
+                        Box::pin(self.service.finish_budget_inline_phase_ordered(*claim)).await
                     };
                     // The original query/result has now released its cell.
                     // Coalesced policy debt may offer that same descriptor,
@@ -4675,13 +4731,12 @@ impl AsyncRuntimeSessionActor {
                     self.reconcile_persistence_budget_clock(&turn);
                     // The config result never enters the SQLite executor. An
                     // error is already retained by its original actor owner.
-                    let _ = reply.send(
-                        result
-                            .and(admission)
-                            .and(queued)
-                            .and(deferred)
-                            .map(|_| None),
-                    );
+                    let _ = reply.send(result.and_then(|(_, work)| match work {
+                        Some(work) => Ok(Some(
+                            super::super::actor_types::BudgetPersistenceDispatch::Fork(work),
+                        )),
+                        None => admission.and(queued).and(deferred).map(|_| None),
+                    }));
                     self.notify_event_delivery();
                     return false;
                 }
@@ -4699,10 +4754,45 @@ impl AsyncRuntimeSessionActor {
                     self.queue_fitting_deferred_service_side_effects()
                         .map(|_| None)
                 } else {
-                    Ok(work)
+                    Ok(work.map(super::super::actor_types::BudgetPersistenceDispatch::Provider))
                 };
                 self.reconcile_persistence_budget_clock(&turn);
                 let _ = reply.send(result);
+                self.notify_event_delivery();
+                false
+            }
+            AsyncRuntimeRequest::AdoptOrderedFork {
+                turn,
+                issuance,
+                child,
+                result,
+                reply,
+            } => {
+                let current = self
+                    .service
+                    .owns_provider_persistence_issuance(&turn, &issuance);
+                let allow = current
+                    && !self
+                        .timers
+                        .provider_persistence
+                        .get(&turn)
+                        .is_some_and(|clock| clock.expired(tokio::time::Instant::now()));
+                let decision = Box::pin(self.service.finish_ordered_fork_publication(
+                    turn.clone(),
+                    issuance,
+                    *child,
+                    result,
+                    allow,
+                ))
+                .await;
+                if current {
+                    let mut transition = crate::runtime::RuntimeTransition::default();
+                    let _ = self.admit_provider_settlement_deadline(&turn, &mut transition);
+                    let _ = self.queue_runtime_side_effects(transition.side_effects);
+                    self.reconcile_persistence_budget_clock(&turn);
+                }
+                let _ = self.queue_fitting_deferred_service_side_effects();
+                let _ = reply.send(decision);
                 self.notify_event_delivery();
                 false
             }
@@ -5901,6 +5991,15 @@ impl AsyncRuntimeSessionActor {
                 side_effects,
                 reply,
             } => {
+                if side_effects
+                    .iter()
+                    .any(|effect| self.receipt_target_quarantined(effect))
+                {
+                    let _ = reply.send(Err(MezError::conflict(
+                        "original reuse history is quarantined; start a fresh conversation",
+                    )));
+                    return false;
+                }
                 let queued = side_effects.len();
                 let previous_id = self.side_effect_routes.next_transcript_claim_id();
                 let result = self
@@ -5948,6 +6047,8 @@ impl AsyncRuntimeSessionActor {
                 let mut failure = None;
                 #[cfg(test)]
                 let mut admitted = 0;
+                self.side_effect_routes
+                    .refresh_reuse_quarantine(&self.service);
                 for (id, result) in results {
                     let accepted = result.is_ok();
                     let receipt = result.as_ref().ok().cloned().flatten();
@@ -5989,11 +6090,38 @@ impl AsyncRuntimeSessionActor {
                             blocking,
                         );
                     }
+                    if accepted && self.side_effect_routes.park_admitted_reuse_receipt(id) {
+                        failure.get_or_insert_with(|| {
+                            (first_service_admission, MezError::conflict(
+                                "receipt committed but original reuse history is quarantined; start a fresh conversation",
+                            ))
+                        });
+                        continue;
+                    }
                     #[cfg(test)]
                     if accepted {
                         admitted += 1;
                     }
                     if let Err(error) = result {
+                        if error.is_transcript_receipt_quarantine_refusal() {
+                            // An unsubmitted direct descriptor has already been removed.
+                            // Service-owned chronology retains its original fence.
+                            self.side_effect_routes.retain_reuse_receipt_quarantine(id);
+                        }
+                        if first_service_admission
+                            && !capacity_refused
+                            && let Some(RuntimeSideEffect::PersistTranscriptEntries {
+                                store,
+                                path,
+                                batch,
+                            }) = self.side_effect_routes.refused_service_receipt(id)
+                            && self
+                                .service
+                                .retain_reuse_archive_receipt_refusal(store, path, batch)
+                        {
+                            self.side_effect_routes.retain_reuse_receipt_quarantine(id);
+                            self.dispatch_pending_agent_prompt_history();
+                        }
                         if first_service_admission
                             && error.transcript_receipt_overlap_observations()
                                 == Some((true, false))
@@ -6283,6 +6411,12 @@ impl AsyncRuntimeSessionActor {
                     if ordered_writer {
                         let mut recovered = super::RuntimeEventBatch::new();
                         for outcome in self.side_effect_routes.recover_retention_writes() {
+                            recovered.push(super::RuntimeEvent::Persistence(outcome));
+                        }
+                        for outcome in self
+                            .side_effect_routes
+                            .reconcile_reuse_archive_claims(&self.service)
+                        {
                             recovered.push(super::RuntimeEvent::Persistence(outcome));
                         }
                         if !recovered.events.is_empty() {

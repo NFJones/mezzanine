@@ -162,6 +162,7 @@ enum ClaimSource {
         offer: Weak<()>,
         target: crate::runtime::agent::metadata_effects::MetadataClaimTarget,
         observation_only: bool,
+        fork_probe: Option<Box<ForkTargetProbe>>,
     },
     Persistence {
         generation: u64,
@@ -200,6 +201,14 @@ enum ClaimSource {
         offer: Weak<crate::runtime::agent::native_filesystem::NativeFilesystemWork>,
         cancellation: crate::runtime::processes::native_cancellation::NativeActionCancellation,
     },
+}
+
+/// Retained storage selection for the original ordered fork destination.
+/// The lease cannot execute a spawn without the separate one-use grant.
+#[derive(Debug)]
+struct ForkTargetProbe {
+    issuance: crate::runtime::agent_state::RuntimeProviderPersistenceIssuance,
+    result: Option<Result<mez_transcript_store::SubagentForkTargetLease>>,
 }
 
 /// A single generated prerequisite, never permission for the next phase.
@@ -302,7 +311,7 @@ impl RuntimeBudgetNativeClaimWork {
             work,
             reservation,
             action,
-            source,
+            mut source,
             #[cfg(test)]
             writer_gate,
         } = self;
@@ -346,6 +355,22 @@ impl RuntimeBudgetNativeClaimWork {
                 },
             )
         };
+        if observed.is_ok()
+            && reservation.intent.0.load(Ordering::SeqCst) == 2
+            && let ClaimSource::Metadata {
+                fork_probe: Some(probe),
+                ..
+            } = &mut source
+            && !probe.issuance.withdrawn()
+            && let Some(route) = probe.issuance.fork_spawn_route()
+        {
+            probe.result = Some(
+                route
+                    .store
+                    .reserve_fresh_subagent_fork_target(&route.child)
+                    .map_err(Into::into),
+            );
+        }
         Box::new(RuntimeBudgetNativeClaim {
             read: Box::new(RuntimeBudgetActivityRead { work, observed }),
             reservation,

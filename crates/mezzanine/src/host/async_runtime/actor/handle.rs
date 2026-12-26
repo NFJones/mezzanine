@@ -1746,8 +1746,43 @@ impl AsyncRuntimeSessionHandle {
         &self,
         claim: Box<crate::runtime::RuntimeBudgetNativeClaim>,
     ) -> Result<Option<Box<crate::runtime::RuntimeAgentProviderPersistenceWork>>> {
+        use super::super::actor_types::BudgetPersistenceDispatch;
+        match self.transfer_budget_persistence_work(claim).await? {
+            Some(BudgetPersistenceDispatch::Provider(work)) => Ok(Some(work)),
+            Some(BudgetPersistenceDispatch::Fork(work)) => {
+                super::super::persistence_retirement::execute_ordered_fork(self, work).await?;
+                Ok(None)
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Returns the original ordered work, without performing any storage.
+    pub(in crate::host::async_runtime) async fn transfer_budget_persistence_work(
+        &self,
+        claim: Box<crate::runtime::RuntimeBudgetNativeClaim>,
+    ) -> Result<Option<super::super::actor_types::BudgetPersistenceDispatch>> {
         self.request(|reply| AsyncRuntimeRequest::FinishBudgetPersistenceClaim { claim, reply })
             .await?
+    }
+
+    /// Sends the original completion without transferring destructive custody.
+    pub(in crate::host::async_runtime) async fn adopt_ordered_fork(
+        &self,
+        publication: &mut crate::runtime::RuntimeOrderedForkPublication,
+    ) -> Result<crate::runtime::RuntimeOrderedForkDecision> {
+        let child = publication
+            .child
+            .take()
+            .ok_or_else(|| MezError::invalid_state("ordered fork completion already consumed"))?;
+        self.request(|reply| AsyncRuntimeRequest::AdoptOrderedFork {
+            turn: publication.turn_id.clone(),
+            issuance: publication.issuance.clone(),
+            child: Box::new(child),
+            result: publication.result.clone(),
+            reply,
+        })
+        .await
     }
 
     /// Retires original read bookkeeping after an observed reader JoinError.

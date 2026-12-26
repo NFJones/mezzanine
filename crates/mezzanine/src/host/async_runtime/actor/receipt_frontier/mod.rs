@@ -39,15 +39,10 @@ impl OrdinaryOwner {
 
     /// Classifies a small ordinary append for logical scheduling only.
     pub(in crate::host::async_runtime) fn from_effect(effect: &RuntimeSideEffect) -> Option<Self> {
-        let RuntimeSideEffect::PersistTranscriptEntries { store, path, batch } = effect else {
+        let RuntimeSideEffect::PersistTranscriptEntries { batch, .. } = effect else {
             return None;
         };
-        if batch.row_accounting().is_none()
-            || batch.has_initial_authority()
-            || batch.entries().len() > MAX_PARALLEL_ROWS
-            || store.conversation_uses_shared_namespace(batch.conversation_id())
-            || store.transcript_path(batch.conversation_id()).ok().as_ref() != Some(path)
-        {
+        if batch.entries().len() > MAX_PARALLEL_ROWS {
             return None;
         }
         let mut remaining = MAX_PARALLEL_SOURCE_BYTES;
@@ -61,6 +56,29 @@ impl OrdinaryOwner {
             ] {
                 remaining = remaining.checked_sub(field.len())?;
             }
+        }
+        Self::serial_destination(effect)
+    }
+
+    /// Qualifies an append destination without imposing lateral work limits.
+    pub(super) fn serial_destination(effect: &RuntimeSideEffect) -> Option<Self> {
+        let (store, path, batch) = match effect {
+            RuntimeSideEffect::PersistTranscriptEntries { store, path, batch }
+                if batch.row_accounting().is_some() && !batch.has_initial_authority() =>
+            {
+                (store, path, batch)
+            }
+            RuntimeSideEffect::PersistInitialTranscript { store, path, batch }
+                if batch.has_initial_authority() =>
+            {
+                (store, path, batch)
+            }
+            _ => return None,
+        };
+        if store.conversation_uses_shared_namespace(batch.conversation_id())
+            || store.transcript_path(batch.conversation_id()).ok().as_ref() != Some(path)
+        {
+            return None;
         }
         Some(Self {
             store: store.clone(),
@@ -83,8 +101,10 @@ impl OrdinaryOwner {
     /// The actor has already authenticated this exact refused proposal.
     /// Parallel work limits do not limit its ordering or retention fence.
     pub(super) fn refused(effect: &RuntimeSideEffect) -> Option<Self> {
-        let RuntimeSideEffect::PersistTranscriptEntries { store, batch, .. } = effect else {
-            return None;
+        let (store, batch) = match effect {
+            RuntimeSideEffect::PersistTranscriptEntries { store, batch, .. }
+            | RuntimeSideEffect::PersistInitialTranscript { store, batch, .. } => (store, batch),
+            _ => return None,
         };
         Some(Self {
             store: store.clone(),

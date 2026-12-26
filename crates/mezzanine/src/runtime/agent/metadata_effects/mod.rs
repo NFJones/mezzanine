@@ -78,6 +78,8 @@ pub(crate) struct RuntimeMetadataEffectExecution {
     // child owns its actual result. This pass never dispatches that slot again.
     dispatch_cursor: usize,
     pub(in crate::runtime::agent) prepared_spawn_fork: Option<Box<PreparedSpawnFork>>,
+    pub(in crate::runtime::agent) ordered_fork_work:
+        Option<Box<crate::runtime::control::RuntimeOrderedForkWork>>,
     pub(in crate::runtime::agent) approved_message: Option<Box<ApprovedInlineMessage>>,
     pub(in crate::runtime::agent) macro_judge: Option<Box<RetainedMacroJudge>>,
     failure: Option<MezError>,
@@ -196,6 +198,59 @@ impl RuntimeMetadataEffectExecution {
         }
         self.next_budget_effect()
             .map(|next| next.map(|(_, action)| MetadataClaimTarget::Action(Box::new(action))))
+    }
+
+    /// For routing only, describes the durable parent and fresh child of the
+    /// next exact fork. The checked snapshot remains on this nonclone pass.
+    pub(in crate::runtime::agent) fn next_fork_spawn_route(
+        &self,
+    ) -> Result<Option<crate::runtime::agent_state::RuntimeForkSpawnRoute>> {
+        if self.family != RuntimeMetadataEffectFamily::SpawnAgents {
+            return Ok(None);
+        }
+        let Some((read, Ok(_))) = self.prepared_spawn_fork.as_deref() else {
+            return Ok(None);
+        };
+        let Some((_, action)) = self.next_budget_effect()? else {
+            return Ok(None);
+        };
+        if !matches!(
+            action.payload,
+            mez_agent::AgentActionPayload::SpawnAgent {
+                session_mode: Some(mez_agent::SubagentSessionMode::Fork),
+                ..
+            }
+        ) {
+            return Ok(None);
+        }
+        Ok(Some(crate::runtime::agent_state::RuntimeForkSpawnRoute {
+            store: read.destination_store().clone(),
+            source: read.storage_source().map(|(_, source)| source.to_owned()),
+            child: String::from(mez_agent::ContextBlockOccurrenceId::allocate()),
+            action_id: action.id,
+        }))
+    }
+
+    /// Qualifies only the next lookup or an already checked fork-read failure.
+    pub(in crate::runtime::agent) fn next_local_metadata_route(
+        &self,
+    ) -> Result<Option<crate::runtime::agent_state::RuntimeLocalMetadataRoute>> {
+        use crate::runtime::agent_state::RuntimeLocalMetadataRoute as Route;
+        let Some((_, action)) = self.next_budget_effect()? else {
+            return Ok(None);
+        };
+        let route = match self.family {
+            RuntimeMetadataEffectFamily::Skills
+            | RuntimeMetadataEffectFamily::McpDiscovery
+            | RuntimeMetadataEffectFamily::AgentDiscovery => Route::Lookup(action.id.clone()),
+            RuntimeMetadataEffectFamily::SpawnAgents
+                if matches!(self.prepared_spawn_fork.as_deref(), Some((_, Err(_)))) =>
+            {
+                Route::ForkReadRefused(action.id.clone())
+            }
+            _ => return Ok(None),
+        };
+        Ok(route.matches(&action).then_some(route))
     }
 
     /// Validate the complete remaining family before selecting its first effect.
@@ -372,6 +427,7 @@ impl RuntimeSessionService {
             family,
             dispatch_cursor: 0,
             prepared_spawn_fork: None,
+            ordered_fork_work: None,
             approved_message: None,
             macro_judge: None,
             failure: None,
@@ -431,7 +487,7 @@ impl RuntimeSessionService {
                 "metadata effect requires its original writer permit",
             ));
         }
-        self.execute_metadata_effect_step(source, index, &action, false)
+        self.execute_metadata_effect_step(source, index, &action, false, None)
     }
 
     /// A sealed one-use permit covers only this exact action and allocation.
@@ -474,7 +530,7 @@ impl RuntimeSessionService {
                 "metadata permit differs from original source",
             ));
         }
-        self.execute_metadata_effect_step(source, index, &action, true)
+        self.execute_metadata_effect_step(source, index, &action, true, permit.into_fork_target())
     }
 
     fn execute_metadata_effect_step(
@@ -483,6 +539,7 @@ impl RuntimeSessionService {
         index: usize,
         action: &AgentAction,
         budget_claimed: bool,
+        fork_target: Option<mez_transcript_store::SubagentForkTargetLease>,
     ) -> Result<usize> {
         let expected = source.execution.clone();
         if self
@@ -551,6 +608,12 @@ impl RuntimeSessionService {
                 return outcome.post_accept_error.map_or(Ok(1), Err);
             }
             if source.family == RuntimeMetadataEffectFamily::SpawnAgents {
+                let issuance = self
+                    .agent
+                    .agent_provider_persistence_generations
+                    .get(&source.turn.turn_id)
+                    .filter(|owner| owner.issuance.fork_spawn_route().is_some())
+                    .map(|owner| owner.issuance.clone());
                 let step = self.execute_spawn_action_step(
                     &source.turn,
                     &mut source.execution,
@@ -561,7 +624,16 @@ impl RuntimeSessionService {
                         .prepared_spawn_fork
                         .as_deref()
                         .map(|(read, snapshot)| (read, snapshot)),
+                    issuance.as_ref().map(|issuance| (issuance, fork_target)),
                 );
+                let step = match step {
+                    Ok(Some(work)) => {
+                        source.ordered_fork_work = Some(work);
+                        return Ok(0);
+                    }
+                    Ok(None) => Ok(()),
+                    Err(error) => Err(error),
+                };
                 source.dispatch_cursor = index + 1;
                 source.execution.terminal_state = runtime_agent_turn_state_from_action_results(
                     &source.execution.action_results,
@@ -622,6 +694,48 @@ impl RuntimeSessionService {
             self.flush_ordered_provider_headers(&source.turn.pane_id, &source.execution)?;
             Ok(1)
         })();
+        if source.ordered_fork_work.is_some() {
+            return result;
+        }
+        self.finish_metadata_effect_step(source, expected, index, result)
+    }
+
+    /// Adopts one checked spawn result, not another dispatch of the action.
+    pub(in crate::runtime::agent) fn finish_ordered_fork_metadata_step(
+        &mut self,
+        source: &mut RuntimeMetadataEffectExecution,
+        index: usize,
+        action: &AgentAction,
+        spawn: Result<String>,
+    ) -> Result<usize> {
+        let expected = source.execution.clone();
+        let outcome = spawn
+            .map_err(Into::into)
+            .and_then(|json| self.finish_spawn_action_for_turn(&source.turn, action, json));
+        let step = self.publish_spawn_action_result(
+            &source.turn,
+            &mut source.execution,
+            index,
+            action,
+            outcome,
+        );
+        source.dispatch_cursor = index + 1;
+        source.execution.terminal_state = runtime_agent_turn_state_from_action_results(
+            &source.execution.action_results,
+            source.execution.final_turn,
+        );
+        let joined = self.retain_joined_parent_execution(&source.turn, &source.execution);
+        self.finish_metadata_effect_step(source, expected, index, step.and(joined).map(|()| 1))
+    }
+
+    /// Publishes only the original metadata occurrence's state transition.
+    fn finish_metadata_effect_step(
+        &mut self,
+        source: &mut RuntimeMetadataEffectExecution,
+        expected: AgentTurnExecution,
+        index: usize,
+        result: Result<usize>,
+    ) -> Result<usize> {
         // Even an error can follow result assignment. Retire this allocation
         // before publication, preserving actual source/evidence with the caller.
         source.budget_offer = Arc::new(());

@@ -105,6 +105,7 @@ impl RuntimeSessionService {
                     .retained_presentation_conversations(store)
                     .map(str::to_owned),
             );
+            protected_conversation_ids.extend(self.reuse_quarantined_conversations().cloned());
         }
     }
 
@@ -119,6 +120,14 @@ impl RuntimeSessionService {
         operation: crate::runtime::SessionArchiveOperation,
     ) -> Result<crate::runtime::RuntimeTransition> {
         mez_agent::transcript::validate_conversation_id(conversation_id)?;
+        if self
+            .reuse_quarantined_conversations()
+            .any(|name| name.eq_ignore_ascii_case(conversation_id))
+        {
+            return Err(MezError::conflict(
+                "original reuse history is quarantined; start a fresh conversation",
+            ));
+        }
         if matches!(
             operation,
             crate::runtime::SessionArchiveOperation::Archive { .. }

@@ -416,7 +416,9 @@ impl RuntimePersistenceComponent {
         conversation_id: &str,
         store: Option<&crate::storage::transcript::AgentTranscriptStore>,
     ) -> bool {
-        self.initial_transcript_pending(conversation_id)
+        self.reuse_history_quarantine
+            .contains_key(&conversation_id.to_ascii_lowercase())
+            || self.initial_transcript_pending(conversation_id)
             || self
                 .bookkeeping_candidates
                 .iter()
@@ -435,10 +437,45 @@ impl RuntimePersistenceComponent {
     /// A failed archive check remains fenced but must not look like a healthy
     /// pending wait to a retained loop continuation. This never retries its read.
     pub(crate) fn bookkeeping_failure(&self, conversation: &str) -> Option<MezError> {
+        if let Some(error) = self
+            .reuse_history_quarantine
+            .get(&conversation.to_ascii_lowercase())
+        {
+            return Some(error.clone());
+        }
         self.bookkeeping_candidates
             .iter()
             .filter(|candidate| candidate.fences_history_at(conversation, self.transcript_store()))
             .find_map(|candidate| candidate.failure.as_deref().cloned())
+    }
+
+    /// Lists folded conversation names that must not enter history recovery.
+    pub(crate) fn reuse_quarantined_conversations(&self) -> impl Iterator<Item = &String> {
+        self.reuse_history_quarantine.keys()
+    }
+
+    /// Shares only deny information with a receipt worker, never admission authority.
+    pub(crate) fn reuse_receipt_fences(
+        &self,
+    ) -> std::sync::Arc<std::sync::RwLock<BTreeSet<String>>> {
+        self.reuse_receipt_fences.clone()
+    }
+
+    /// Installs a deny-only fence for the original conversation, with no worker offer.
+    pub(crate) fn quarantine_reuse_history(&mut self, conversation: &str, error: MezError) {
+        self.reuse_receipt_fences
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(conversation.to_ascii_lowercase());
+        if let Some(path) = self
+            .transcript_store()
+            .and_then(|store| store.transcript_path(conversation).ok())
+        {
+            self.invalidate_prompt_history_at_path(&path, conversation);
+        }
+        self.reuse_history_quarantine
+            .entry(conversation.to_ascii_lowercase())
+            .or_insert(error);
     }
 
     /// Consumes an exact worker claim; duplicate results cannot admit another append.
@@ -512,6 +549,27 @@ impl RuntimePersistenceComponent {
         self.bookkeeping_candidates.push(candidate);
     }
 
+    /// Only the retained reuse terminal proposal can authorize a receipt check.
+    pub(crate) fn is_reuse_archive_append(
+        &self,
+        store: &AgentTranscriptStore,
+        path: &Path,
+        batch: &TranscriptAppendBatch,
+    ) -> bool {
+        self.bookkeeping_candidates.iter().any(|candidate| {
+            candidate.read.reuse_terminal
+                && candidate
+                    .terminal_append_proposal()
+                    .is_some_and(|(owner, proposal)| {
+                        owner.shares_handle_identity(store)
+                            && proposal.shares_ordinary_proposal(batch)
+                            && owner
+                                .transcript_path(batch.conversation_id())
+                                .is_ok_and(|owned| owned == path)
+                    })
+        })
+    }
+
     pub(crate) fn is_ordinary_mcp_archive_append(
         &self,
         path: &Path,
@@ -579,6 +637,7 @@ impl RuntimePersistenceComponent {
         issued_store: Option<&AgentTranscriptStore>,
         error: &str,
     ) {
+        let mut quarantine = false;
         for candidate in &mut self.bookkeeping_candidates {
             let checked = candidate.checked_source.is_some();
             if candidate
@@ -596,12 +655,21 @@ impl RuntimePersistenceComponent {
                         }
                 })
             {
+                quarantine |= candidate.read.reuse_terminal && issued_store.is_some();
                 candidate.failure.get_or_insert_with(|| {
                     Box::new(MezError::invalid_state(format!(
                         "terminal transcript append failed: {error}"
                     )))
                 });
             }
+        }
+        if quarantine {
+            self.quarantine_reuse_history(
+                batch.conversation_id(),
+                MezError::invalid_state(format!(
+                    "original reuse archive settlement failed: {error}; start a fresh conversation"
+                )),
+            );
         }
     }
 

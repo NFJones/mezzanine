@@ -18,6 +18,39 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 struct UnmetGoal(AtomicUsize);
+struct RecoveredGoal(AtomicUsize);
+
+impl ModelProvider for RecoveredGoal {
+    fn provider_id(&self) -> &str {
+        "runtime-batch"
+    }
+
+    fn send_request(&self, _: &mez_agent::ModelRequest) -> Result<mez_agent::ModelResponse> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        let text = "new work after archive recovery\n[loop goal: met]";
+        Ok(mez_agent::ModelResponse {
+            provider: "runtime-batch".into(),
+            model: "test".into(),
+            raw_text: text.into(),
+            usage: Default::default(),
+            latest_request_usage: None,
+            quota_usage: Default::default(),
+            action_batch: Some(mez_agent::MaapBatch {
+                rationale: "offline successor goal assessment".into(),
+                actions: vec![mez_agent::AgentAction {
+                    id: "successor-goal-assessment".into(),
+                    payload: mez_agent::AgentActionPayload::Say {
+                        status: mez_agent::SayStatus::Final,
+                        text: text.into(),
+                        content_type: mez_agent::AGENT_OUTPUT_TEXT_PLAIN_CONTENT_TYPE.into(),
+                    },
+                }],
+            }),
+            provider_transcript_events: Vec::new(),
+        })
+    }
+}
+
 impl ModelProvider for UnmetGoal {
     fn provider_id(&self) -> &str {
         "runtime-batch"
@@ -165,7 +198,19 @@ fn start_bookkeeping_turn() -> (
     ClientId,
     String,
 ) {
+    start_bookkeeping_turn_with_setup(|_, _| {})
+}
+
+fn start_bookkeeping_turn_with_setup(
+    configure: impl FnOnce(&mut RuntimeSessionService, &std::path::Path),
+) -> (
+    crate::test_support::replay_epoch::Fixture,
+    RuntimeSessionService,
+    ClientId,
+    String,
+) {
     let (fixture, mut service, primary) = setup();
+    configure(&mut service, &fixture.root);
     service
         .execute_agent_shell_command(
             &primary,
@@ -230,6 +275,1936 @@ async fn loop_reuse_waits_for_terminal_bookkeeping() {
         .unwrap();
     assert!(service.agent_loop_state("%1").is_none());
     drop(held);
+}
+
+/// A real fake-provider iteration stays fenced until the original append is
+/// accounted for. Dropping the writer callback must not cause a second append
+/// or let a late callback start a second successor.
+#[tokio::test(flavor = "current_thread")]
+async fn loop_reuse_recovers_lost_archive_ack() {
+    Box::pin(recover_reuse_archive(
+        ProviderReadDelivery::Ordinary,
+        RecoveryAfterCommit::Continue,
+    ))
+    .await;
+}
+
+/// Expire the real terminal persistence generation before its read can claim.
+/// The old descriptor must be inert; the original completed iteration, not a
+/// synthetic failed response, must feed the archive and the next iteration.
+#[tokio::test(flavor = "current_thread")]
+async fn loop_reuse_recovers_withdrawn_terminal_read() {
+    Box::pin(recover_reuse_archive(
+        ProviderReadDelivery::Withdrawn,
+        RecoveryAfterCommit::Continue,
+    ))
+    .await;
+}
+
+/// The original terminal read finished but its delivery was lost. Expiry must
+/// adopt that checked result rather than substitute a failed execution, and its
+/// later delivery must not queue another archive or restore the predecessor.
+#[tokio::test(flavor = "current_thread")]
+async fn loop_reuse_recovers_returned_terminal_read() {
+    Box::pin(recover_reuse_archive(
+        ProviderReadDelivery::Returned,
+        RecoveryAfterCommit::Continue,
+    ))
+    .await;
+}
+
+/// A receipt for a committed archive that subsequently disappears must not
+/// authorize a successor, even if the original success callback arrives late.
+#[tokio::test(flavor = "current_thread")]
+async fn loop_reuse_quarantines_missing_committed_archive() {
+    Box::pin(recover_reuse_archive(
+        ProviderReadDelivery::Ordinary,
+        RecoveryAfterCommit::Missing,
+    ))
+    .await;
+}
+
+/// The sibling's checked fork source must reach its original actor-owned
+/// budget claim through the ordered writer, not the compatibility drain.
+#[tokio::test(flavor = "current_thread")]
+async fn loop_reuse_quarantine_allows_budgeted_sibling_fork() {
+    Box::pin(recover_reuse_archive_with_sibling_fork(
+        ProviderReadDelivery::Ordinary,
+        RecoveryAfterCommit::Missing,
+        Some(SiblingFork::Publish),
+    ))
+    .await;
+}
+
+/// Expiry during the original leased write refuses late adoption. Both the
+/// issued publication and its compensation leave actor ingress responsive.
+#[tokio::test(flavor = "current_thread")]
+async fn loop_reuse_budgeted_sibling_fork_rolls_back_off_actor_after_expiry() {
+    Box::pin(recover_reuse_archive_with_sibling_fork(
+        ProviderReadDelivery::Ordinary,
+        RecoveryAfterCommit::Missing,
+        Some(SiblingFork::Expire),
+    ))
+    .await;
+}
+
+/// A failed checked read still settles the original budgeted spawn behind
+/// another conversation's quarantine, without reserving a child destination.
+#[tokio::test(flavor = "current_thread")]
+async fn loop_reuse_quarantine_allows_budgeted_sibling_fork_read_refusal() {
+    Box::pin(recover_reuse_archive_with_sibling_fork(
+        ProviderReadDelivery::Ordinary,
+        RecoveryAfterCommit::Missing,
+        Some(SiblingFork::RefuseRead),
+    ))
+    .await;
+}
+
+/// A task fork must consume an explicit empty projection without trying to
+/// acquire its own still-held destination lease during prompt enrollment.
+#[tokio::test(flavor = "current_thread")]
+async fn loop_reuse_budgeted_sibling_fork_starts_empty_task() {
+    let (fixture, mut service, primary) = setup();
+    let (source, _) = queue_independent_title(&mut service, &primary);
+    service.use_agent_source_preparation_adapter();
+    service.use_transcript_effect_adapter();
+    let (handle, mut actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+    Box::pin(
+        super::replay_epoch_publication::settle_receipt_prerequisite_writes(&mut actor, &source),
+    )
+    .await;
+    Box::pin(offer_budgeted_sibling_fork(
+        &mut actor,
+        &handle,
+        &primary,
+        &fixture.root,
+        SiblingFork::EmptyTask,
+    ))
+    .await;
+}
+
+/// Stop cancels the waiting successor, not the physical archive obligation.
+/// Both a verified receipt and the late original callback leave it cancelled.
+#[tokio::test(flavor = "current_thread")]
+async fn loop_reuse_stop_does_not_revive_successor_after_reconciliation() {
+    Box::pin(recover_reuse_archive(
+        ProviderReadDelivery::Ordinary,
+        RecoveryAfterCommit::Stop,
+    ))
+    .await;
+}
+
+/// Expire the original independent reader while it is waiting on a real
+/// transcript lease. The timeout must free the shell without rewriting the
+/// original archive, and the reader's late error must not reclaim the turn.
+#[tokio::test(flavor = "current_thread")]
+async fn loop_reuse_quarantines_issued_terminal_read() {
+    Box::pin(recover_reuse_archive(
+        ProviderReadDelivery::Issued,
+        RecoveryAfterCommit::Continue,
+    ))
+    .await;
+}
+
+/// Hold one real SQLite action at the writer lock, let the original worker
+/// commit, then withhold only its result across the original generation's
+/// deadline. Neither timeout nor Stop may adopt or repeat the committed action.
+#[tokio::test(flavor = "current_thread")]
+async fn loop_reuse_quarantines_committed_sqlite_before_late_delivery() {
+    Box::pin(sqlite_at_original_deadline(true, false)).await;
+}
+
+/// Replace the shell binding after the original SQLite action committed but
+/// before delivering its result. Expiry must deny reuse of the old history,
+/// without failing or rebinding the replacement conversation.
+#[tokio::test(flavor = "current_thread")]
+async fn loop_reuse_fences_committed_sqlite_after_replacement() {
+    Box::pin(sqlite_at_original_deadline(true, true)).await;
+}
+
+/// The identical original SQLite descriptor is still unclaimed at timeout.
+/// A later delivery must withdraw without opening the database or issuing the
+/// mutation. This is not the lost-result case and grants no successor.
+#[tokio::test(flavor = "current_thread")]
+async fn loop_reuse_withdraws_unclaimed_sqlite_at_original_deadline() {
+    Box::pin(sqlite_at_original_deadline(false, false)).await;
+}
+
+/// A queued metadata lookup has not issued an action. Expiring its original
+/// offer must release the shell, preserve the archive, and leave late delivery
+/// inert while the user starts a fresh conversation on the same pane.
+#[tokio::test(flavor = "current_thread")]
+async fn loop_reuse_withdraws_unclaimed_metadata_at_original_deadline() {
+    let (fixture, mut service, primary, id) = start_bookkeeping_turn();
+    service.use_agent_source_preparation_adapter();
+    service.use_transcript_effect_adapter();
+    service.enable_runtime_budget_membership_for_tests();
+    let turn = service.agent_turn_ledger().turn(&id).unwrap().clone();
+    let provider = UnmetGoal(AtomicUsize::new(0));
+    let request = crate::integrations::agent::context::assemble_model_request(
+        service.agent_turn_model_profile(&id).unwrap(),
+        provider.api_compatibility(),
+        &turn,
+        &service.agent_turn_contexts()[&id],
+    )
+    .unwrap();
+    let action = mez_agent::AgentAction {
+        id: "unissued-reuse-lookup".into(),
+        payload: mez_agent::AgentActionPayload::ListAgents {
+            agent_type: None,
+            scope: None,
+        },
+    };
+    let pending = mez_agent::ActionResult::running(&turn, &action, Vec::new(), None);
+    let mut response = provider.send_request(&request).unwrap();
+    response.action_batch.as_mut().unwrap().actions = vec![action];
+    let execution = mez_agent::AgentTurnExecution {
+        request,
+        response,
+        action_results: vec![pending],
+        final_turn: false,
+        terminal_state: mez_agent::AgentTurnState::Running,
+        latest_response_usage: Default::default(),
+        routing_token_usage_by_model: Default::default(),
+    };
+    service
+        .record_claimed_agent_provider_generation_for_tests(&id, 1)
+        .unwrap();
+    let (_, mut actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+    let workers = actor.retain_history_workers_for_tests();
+    let before = fixture.store.inspect(&turn.conversation_id).unwrap();
+    let mut completion = RuntimeEventBatch::new();
+    completion.push(RuntimeEvent::AgentProvider(AgentProviderEvent::Completed {
+        agent_id: AgentId::opaque(turn.agent_id.clone()).unwrap(),
+        turn_id: id.clone(),
+        claim_generation: 1,
+        execution: Box::new(execution),
+    }));
+    assert_eq!(
+        Box::pin(actor.apply_runtime_event_batch(completion))
+            .await
+            .unwrap()
+            .applied,
+        1
+    );
+    Box::pin(
+        super::replay_epoch_publication::settle_receipt_prerequisite_writes(
+            &mut actor,
+            &turn.conversation_id,
+        ),
+    )
+    .await;
+    let Some((RuntimeSideEffect::SettleAgentProviderPersistence { work }, None)) = actor
+        .drain_persistence_attempts(1, false, true)
+        .unwrap()
+        .pop()
+    else {
+        panic!("original budgeted lookup must be offered");
+    };
+    assert!(work.is_metadata_phase() && work.issuance.local_metadata_route().is_some());
+    assert!(work.issuance.unclaimed());
+    let (key, deadline) = actor
+        .drain_timer_side_effects(128)
+        .unwrap()
+        .into_iter()
+        .find_map(|effect| match effect {
+            RuntimeSideEffect::ScheduleTimerAt { key, deadline }
+                if key.kind == RuntimeTimerKind::ProviderPersistence
+                    && key.owner_id == id
+                    && key.generation == work.generation =>
+            {
+                Some((key, deadline))
+            }
+            _ => None,
+        })
+        .expect("original lookup deadline");
+    assert!(expire_original_sqlite_timer(&mut actor, key, deadline).await);
+    assert!(work.issuance.withdrawn());
+    assert!(actor.service.agent_loop_state("%1").is_none());
+    assert!(
+        actor
+            .service
+            .agent_shell_store()
+            .get("%1")
+            .unwrap()
+            .running_turn_id
+            .is_none()
+    );
+    assert_eq!(actor.service.agent_turn_ledger().turns().len(), 1);
+    assert_eq!(
+        actor.service.agent_turn_ledger().turn(&id).unwrap().state,
+        mez_agent::AgentTurnState::Failed
+    );
+    assert!(actor.service.check_agent_history_admission("%1").is_ok());
+    assert!(actor.service.claim_bookkeeping_candidates().is_empty());
+    let (reply, prepared) = tokio::sync::oneshot::channel();
+    Box::pin(
+        actor.handle_request(AsyncRuntimeRequest::PrepareBudgetPersistenceClaim { work, reply }),
+    )
+    .await;
+    assert!(matches!(
+        prepared.await.unwrap(),
+        crate::runtime::RuntimeBudgetNativeClaimPreparation::Refused
+    ));
+    actor
+        .service
+        .execute_agent_shell_command(&primary, "/new")
+        .unwrap();
+    assert_ne!(
+        actor
+            .service
+            .agent_shell_store()
+            .get("%1")
+            .unwrap()
+            .session_id,
+        turn.conversation_id
+    );
+    assert_eq!(
+        fixture.store.inspect(&turn.conversation_id).unwrap(),
+        before
+    );
+    workers.join().await.unwrap();
+}
+
+async fn sqlite_at_original_deadline(commit: bool, replace: bool) {
+    const CONTENT: &str = "Original SQLite mutation from timed-out reuse iteration.";
+    let (fixture, mut service, primary, predecessor) =
+        start_bookkeeping_turn_with_setup(|service, root| {
+            service.set_config_root(root.to_path_buf());
+            let mut layers = service.config_layers().to_vec();
+            layers[0].text.push_str("\n[memory]\nenabled=true\n");
+            service.replace_config_layers(layers).unwrap();
+            service.set_pane_approval_policy_override(
+                "%1",
+                Some(mez_agent::ApprovalPolicy::AutoAllow),
+            );
+        });
+    let turn = service
+        .agent_turn_ledger()
+        .turn(&predecessor)
+        .unwrap()
+        .clone();
+    let profile = service.agent_turn_model_profile(&predecessor).unwrap();
+    let provider = UnmetGoal(AtomicUsize::new(0));
+    let request = crate::integrations::agent::context::assemble_model_request(
+        profile,
+        provider.api_compatibility(),
+        &turn,
+        &service.agent_turn_contexts()[&predecessor],
+    )
+    .unwrap();
+    let mut response = provider.send_request(&request).unwrap();
+    let batch = response.action_batch.as_mut().unwrap();
+    let say = mez_agent::ActionResult::succeeded(
+        &turn,
+        &batch.actions[0],
+        vec![response.raw_text.clone()],
+        None,
+    );
+    let memory = mez_agent::AgentAction {
+        id: "original-sqlite-mutation".into(),
+        payload: mez_agent::AgentActionPayload::MemoryStore {
+            kind: "fact".into(),
+            priority: Some(50),
+            scope: Some("global".into()),
+            keywords: vec!["reuse-timeout-fixture".into()],
+            content: CONTENT.into(),
+            expires_in_days: Some(1),
+        },
+    };
+    let pending = mez_agent::ActionResult::running(&turn, &memory, Vec::new(), None);
+    batch.actions.push(memory);
+    let mut action_results = vec![say, pending];
+    if commit {
+        let target = service.message_service_mut().register_agent(
+            None,
+            None,
+            "reuse-timeout-target",
+            vec![],
+        );
+        service
+            .message_service_mut()
+            .subscribe(&target.agent_id)
+            .unwrap();
+        let send = mez_agent::AgentAction {
+            id: "original-stored-send".into(),
+            payload: mez_agent::AgentActionPayload::SendMessage {
+                expect_reply: false,
+                recipient: format!("agent:{}", target.agent_id),
+                scope: Some("session".into()),
+                content_type: mez_agent::AGENT_OUTPUT_TEXT_PLAIN_CONTENT_TYPE.into(),
+                payload: "Original stored prefix for the SQLite timeout".into(),
+                correlation_id: None,
+            },
+        };
+        action_results.insert(
+            1,
+            mez_agent::ActionResult::running(&turn, &send, Vec::new(), None),
+        );
+        batch.actions.insert(1, send);
+    }
+    let execution = mez_agent::AgentTurnExecution {
+        request,
+        response,
+        action_results,
+        final_turn: true,
+        terminal_state: mez_agent::AgentTurnState::Running,
+        latest_response_usage: Default::default(),
+        routing_token_usage_by_model: Default::default(),
+    };
+    service
+        .record_claimed_agent_provider_generation_for_tests(&predecessor, 1)
+        .unwrap();
+    let (_, mut actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+    let workers = actor.retain_history_workers_for_tests();
+    Box::pin(
+        super::replay_epoch_publication::settle_receipt_prerequisite_writes(
+            &mut actor,
+            &turn.conversation_id,
+        ),
+    )
+    .await;
+    if commit {
+        let root = crate::host::async_runtime::mmp_custody::MmpCustodyRoot::open(
+            fixture.root.join("reuse-stored-prefix"),
+            "reuse-stored-prefix".into(),
+            Default::default(),
+            tokio::runtime::Handle::current(),
+        );
+        root.observe().await.unwrap();
+        actor.register_message_custody(root).unwrap();
+        actor
+            .enable_message_payload_spill(Default::default())
+            .unwrap();
+        actor.poll_message_custody_for_tests();
+        actor.observe_message_custody_for_tests().await.unwrap();
+    }
+    let mut completion = RuntimeEventBatch::new();
+    completion.push(RuntimeEvent::AgentProvider(AgentProviderEvent::Completed {
+        agent_id: AgentId::opaque(turn.agent_id.clone()).unwrap(),
+        turn_id: predecessor.clone(),
+        claim_generation: 1,
+        execution: Box::new(execution),
+    }));
+    assert_eq!(
+        Box::pin(actor.apply_runtime_event_batch(completion))
+            .await
+            .unwrap()
+            .applied,
+        1
+    );
+    if commit {
+        assert!(
+            actor
+                .service
+                .completion_source_group_for_tests(&predecessor)
+                .is_some()
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            actor.pump_message_custody_for_crash_test();
+            actor.observe_message_custody_for_tests().await.unwrap();
+        })
+        .await
+        .expect("original message custody observation");
+        assert!(actor.service.pending_stored_message_actions().is_empty());
+    }
+    let before = fixture.store.inspect(&turn.conversation_id).unwrap();
+    Box::pin(super::replay_epoch_publication::settle_replay_prerequisite_writes(&mut actor)).await;
+    let (key, deadline) = actor
+        .drain_timer_side_effects(128)
+        .unwrap()
+        .into_iter()
+        .find_map(|effect| match effect {
+            RuntimeSideEffect::ScheduleTimerAt { key, deadline }
+                if key.kind == RuntimeTimerKind::ProviderPersistence
+                    && key.owner_id == predecessor =>
+            {
+                Some((key, deadline))
+            }
+            _ => None,
+        })
+        .expect("original persistence deadline");
+    let mut offers = actor
+        .drain_persistence_attempts(128, false, true)
+        .unwrap()
+        .into_iter()
+        .filter_map(|(effect, _)| match effect {
+            RuntimeSideEffect::SettleAgentProviderPersistence { work } => Some(work),
+            _ => None,
+        });
+    let work = offers.next().expect("original SQLite worker offer");
+    assert!(offers.next().is_none());
+    assert_eq!(work.generation, key.generation);
+    assert_eq!(work.turn.turn_id, predecessor);
+    assert!(work.fork_read.is_none() && work.bookkeeping_read.is_none());
+    let group = commit.then(|| {
+        let send = &work.execution.action_results[1];
+        assert_eq!(send.action_id, "original-stored-send");
+        let canonical = actor.service.agent_turn_executions()[&predecessor].clone();
+        assert_eq!(
+            canonical.action_results[1].status,
+            mez_agent::ActionStatus::Running
+        );
+        let (_, group) = actor
+            .service
+            .completion_source_group_for_tests(&predecessor)
+            .unwrap();
+        (group, canonical)
+    });
+    let path = fixture.root.join("memory.sqlite");
+    assert_eq!(work.memory_store.as_ref().unwrap().path(), path);
+    if !commit {
+        assert!(work.issuance.unclaimed());
+        assert!(!path.exists());
+        assert!(expire_original_sqlite_timer(&mut actor, key, deadline).await);
+        assert!(work.issuance.withdrawn());
+        let withdrawn = crate::runtime::execute_agent_provider_persistence_work(*work).unwrap();
+        assert!(withdrawn.withdrawn_delivery);
+        assert!(withdrawn.memory_results.is_empty() && withdrawn.issue_results.is_empty());
+        assert!(!path.exists());
+        assert_eq!(provider.0.load(Ordering::SeqCst), 1);
+        assert_eq!(actor.service.agent_turn_ledger().turns().len(), 1);
+        assert_eq!(
+            actor
+                .service
+                .agent_turn_ledger()
+                .turn(&predecessor)
+                .unwrap()
+                .state,
+            mez_agent::AgentTurnState::Failed
+        );
+        assert!(
+            actor
+                .service
+                .agent_shell_store()
+                .get("%1")
+                .unwrap()
+                .running_turn_id
+                .is_none()
+        );
+        assert!(
+            actor
+                .service
+                .bookkeeping_failure_for_tests(&turn.conversation_id)
+                .is_none()
+        );
+        assert_eq!(
+            fixture.store.inspect(&turn.conversation_id).unwrap(),
+            before
+        );
+        assert!(actor.service.agent_loop_state("%1").is_none());
+        assert!(
+            actor
+                .service
+                .take_pending_agent_history_preparations()
+                .is_empty()
+        );
+        workers.join().await.unwrap();
+        return;
+    }
+    let lock = rusqlite::Connection::open(&path).unwrap();
+    lock.execute_batch("PRAGMA journal_mode=WAL; BEGIN IMMEDIATE;")
+        .unwrap();
+    let (contended, observed) = tokio::sync::oneshot::channel();
+    let (resume, release) = std::sync::mpsc::channel();
+    work.issuance
+        .gate_memory_contention_for_tests(crate::storage::memory::MemoryContentionGate {
+            contended,
+            release,
+        });
+    let issuance = work.issuance.clone();
+    let worker = tokio::spawn(
+        crate::host::async_runtime::side_effects::settle_agent_provider_persistence(work),
+    );
+    tokio::time::timeout(Duration::from_secs(5), observed)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(issuance.claimed());
+    assert!(
+        issuance
+            .timeout_progress()
+            .starts_with("stage=worker_running ")
+    );
+    lock.execute_batch("ROLLBACK;").unwrap();
+    drop(lock);
+    resume.send(()).unwrap();
+    // Keep the completed, genuine outcome in this delivery slot. An independent
+    // connection proves the mutation committed *before* the timer is fired.
+    let outcome = worker.await.unwrap().unwrap().unwrap();
+    let durable =
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let read_rows = || {
+        let mut statement = durable
+            .prepare("SELECT content FROM memory_records")
+            .unwrap();
+        statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    let expected = [format!("{CONTENT}\n\nKeywords: reuse-timeout-fixture")];
+    assert_eq!(read_rows(), expected);
+    assert!(outcome.execution_failure.is_none());
+    assert_eq!(outcome.memory_results.len(), 1);
+    assert_eq!(
+        outcome.memory_results[0].1.action_id,
+        "original-sqlite-mutation"
+    );
+    assert_eq!(
+        outcome.memory_results[0].1.status,
+        mez_agent::ActionStatus::Succeeded
+    );
+    assert!(outcome.issue_results.is_empty());
+    assert!(
+        issuance
+            .timeout_progress()
+            .starts_with("stage=awaiting_actor ")
+    );
+    if replace {
+        let shell = actor.service.agent_shell_store_mut();
+        shell.remove_session("%1").unwrap();
+        let replacement = shell.enter_or_resume("%1").unwrap().session_id.clone();
+        assert_ne!(replacement, turn.conversation_id);
+        assert!(!expire_original_sqlite_timer(&mut actor, key, deadline).await);
+        assert!(
+            actor
+                .service
+                .bookkeeping_failure_for_tests(&turn.conversation_id)
+                .is_some()
+        );
+        assert!(actor.service.check_agent_history_admission("%1").is_ok());
+        for _ in 0..2 {
+            assert!(
+                !Box::pin(actor.apply_runtime_agent_provider_event(
+                    AgentProviderEvent::PersistenceSettled {
+                        outcome: Box::new(outcome.clone())
+                    },
+                ))
+                .await
+                .unwrap()
+                .applied
+            );
+        }
+        let shell = actor.service.agent_shell_store().get("%1").unwrap();
+        assert_eq!(shell.session_id, replacement);
+        assert!(shell.running_turn_id.is_none());
+        assert_eq!(actor.service.agent_turn_ledger().turns().len(), 1);
+        assert_eq!(
+            actor
+                .service
+                .agent_turn_ledger()
+                .turn(&predecessor)
+                .unwrap()
+                .state,
+            mez_agent::AgentTurnState::Interrupted
+        );
+        assert_eq!(provider.0.load(Ordering::SeqCst), 1);
+        assert_eq!(read_rows(), expected);
+        assert_eq!(
+            fixture.store.inspect(&turn.conversation_id).unwrap(),
+            before
+        );
+        workers.join().await.unwrap();
+        return;
+    }
+    assert!(expire_original_sqlite_timer(&mut actor, key, deadline).await);
+    let (group, canonical) = group.unwrap();
+    let (retained, _, cause) = actor
+        .service
+        .original_completion_source_for_tests(&predecessor, &group)
+        .expect("negative retirement must keep the original execution and context");
+    assert_eq!(retained, canonical);
+    assert!(cause.unwrap().message().contains("persistence_timeout"));
+    let evidence = actor.service.completion_evidence_for_tests(&predecessor);
+    assert_eq!(
+        evidence["completion_settlement"]["task_result_milestone"],
+        "Accepted"
+    );
+    assert_eq!(
+        evidence["completion_settlement"]["scheduler_milestone"],
+        "Accepted"
+    );
+    assert_eq!(
+        actor
+            .service
+            .agent_turn_ledger()
+            .turn(&predecessor)
+            .unwrap()
+            .state,
+        mez_agent::AgentTurnState::Failed
+    );
+    // Assert actual shell release before Stop has any opportunity to clear it.
+    assert!(
+        actor
+            .service
+            .agent_shell_store()
+            .get("%1")
+            .unwrap()
+            .running_turn_id
+            .is_none()
+    );
+    assert!(actor.service.agent_loop_state("%1").is_none());
+    assert!(actor.service.check_agent_history_admission("%1").is_err());
+    actor
+        .service
+        .execute_terminal_command(&primary, "list-panes")
+        .unwrap();
+    actor
+        .service
+        .execute_agent_shell_command(&primary, "/stop")
+        .unwrap();
+    for _ in 0..2 {
+        assert!(
+            !Box::pin(actor.apply_runtime_agent_provider_event(
+                AgentProviderEvent::PersistenceSettled {
+                    outcome: Box::new(outcome.clone())
+                },
+            ))
+            .await
+            .unwrap()
+            .applied
+        );
+        assert!(
+            actor
+                .service
+                .retained_persistence_outcome_matches_for_tests(&outcome)
+        );
+    }
+    assert_eq!(provider.0.load(Ordering::SeqCst), 1);
+    assert_eq!(read_rows(), expected);
+    assert_eq!(
+        fixture.store.inspect(&turn.conversation_id).unwrap(),
+        before
+    );
+    assert_eq!(actor.service.agent_turn_ledger().turns().len(), 1);
+    assert!(actor.service.claim_bookkeeping_candidates().is_empty());
+    assert!(
+        actor
+            .service
+            .take_pending_agent_history_preparations()
+            .is_empty()
+    );
+    workers.join().await.unwrap();
+}
+
+/// Delivers the scheduled generation at its captured deadline without sleeping
+/// through the production timeout or minting a new deadline.
+async fn expire_original_sqlite_timer(
+    actor: &mut AsyncRuntimeSessionActor,
+    key: RuntimeTimerKey,
+    deadline: tokio::time::Instant,
+) -> bool {
+    tokio::time::pause();
+    tokio::time::advance(deadline.saturating_duration_since(tokio::time::Instant::now())).await;
+    let result = actor.apply_runtime_timer_event(TimerEvent { key, now_ms: 1 });
+    tokio::time::resume();
+    result.unwrap().applied
+}
+
+/// A valid nonempty archive is not enough when its committed frontier falls
+/// short of the captured history. Pre-claim withdrawal must preserve that
+/// same frontier, not recapture the shorter archive as an admissible source.
+#[tokio::test(flavor = "current_thread")]
+async fn loop_reuse_refuses_a_shortened_nonempty_archive() {
+    for delivery in [
+        ProviderReadDelivery::Ordinary,
+        ProviderReadDelivery::Withdrawn,
+    ] {
+        Box::pin(recover_reuse_archive(
+            delivery,
+            RecoveryAfterCommit::ShortPrefix,
+        ))
+        .await;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProviderReadDelivery {
+    Ordinary,
+    Withdrawn,
+    Returned,
+    Issued,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecoveryAfterCommit {
+    Continue,
+    Missing,
+    Stop,
+    ShortPrefix,
+}
+
+async fn recover_reuse_archive(delivery: ProviderReadDelivery, after_commit: RecoveryAfterCommit) {
+    Box::pin(recover_reuse_archive_with_sibling_fork(
+        delivery,
+        after_commit,
+        None,
+    ))
+    .await;
+}
+
+async fn recover_reuse_archive_with_sibling_fork(
+    delivery: ProviderReadDelivery,
+    after_commit: RecoveryAfterCommit,
+    sibling_fork: Option<SiblingFork>,
+) {
+    let (fixture, mut service, primary, predecessor) = start_bookkeeping_turn();
+    let conversation = service
+        .agent_shell_store()
+        .get("%1")
+        .unwrap()
+        .session_id
+        .clone();
+    let short_prefix = if after_commit == RecoveryAfterCommit::ShortPrefix {
+        let row = mez_agent::TranscriptEntry {
+            conversation_id: conversation.clone(),
+            sequence: 1,
+            created_at_unix_seconds: 1,
+            role: mez_agent::TranscriptRole::User,
+            turn_id: "earlier-turn".into(),
+            agent_id: "agent-%1".into(),
+            pane_id: "%1".into(),
+            content: "Surviving committed prefix".into(),
+        };
+        fixture.store.append(&row).unwrap();
+        let existing = fixture.store.inspect(&conversation).unwrap();
+        assert_eq!(existing, [row]);
+        // Model one previously admitted row whose durable frame is gone.
+        // Keep the actual remaining archive valid so absence is not the error.
+        service
+            .agent_shell_store_mut()
+            .record_transcript_entries("%1", 2)
+            .unwrap();
+        Some(existing)
+    } else {
+        None
+    };
+    if delivery == ProviderReadDelivery::Ordinary {
+        finish_bookkeeping_turn(&mut service, &predecessor);
+    }
+    let (handle, mut actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+    let workers = actor.retain_history_workers_for_tests();
+    if delivery != ProviderReadDelivery::Ordinary {
+        let turn = actor
+            .service
+            .agent_turn_ledger()
+            .turn(&predecessor)
+            .unwrap()
+            .clone();
+        let profile = actor
+            .service
+            .agent_turn_model_profile(&predecessor)
+            .unwrap()
+            .clone();
+        let provider = UnmetGoal(AtomicUsize::new(0));
+        let request = crate::integrations::agent::context::assemble_model_request(
+            &profile,
+            provider.api_compatibility(),
+            &turn,
+            &actor.service.agent_turn_contexts()[&predecessor],
+        )
+        .unwrap();
+        let response = provider.send_request(&request).unwrap();
+        let action = &response.action_batch.as_ref().unwrap().actions[0];
+        let result = mez_agent::ActionResult::succeeded(
+            &turn,
+            action,
+            vec![response.raw_text.clone()],
+            None,
+        );
+        let execution = mez_agent::AgentTurnExecution {
+            request,
+            response,
+            action_results: vec![result],
+            final_turn: true,
+            terminal_state: mez_agent::AgentTurnState::Completed,
+            latest_response_usage: Default::default(),
+            routing_token_usage_by_model: Default::default(),
+        };
+        actor
+            .service
+            .record_claimed_agent_provider_generation_for_tests(&predecessor, 1)
+            .unwrap();
+        let mut completion = RuntimeEventBatch::new();
+        completion.push(RuntimeEvent::AgentProvider(AgentProviderEvent::Completed {
+            agent_id: AgentId::opaque(turn.agent_id).unwrap(),
+            turn_id: predecessor.clone(),
+            claim_generation: 1,
+            execution: Box::new(execution),
+        }));
+        assert_eq!(
+            Box::pin(actor.apply_runtime_event_batch(completion))
+                .await
+                .unwrap()
+                .applied,
+            1
+        );
+        let work = actor
+            .side_effect_routes
+            .inspect_queued_persistence_for_tests(128)
+            .into_iter()
+            .find_map(|effect| match effect {
+                RuntimeSideEffect::SettleAgentProviderPersistence { work }
+                    if work.turn.turn_id == predecessor =>
+                {
+                    Some(work)
+                }
+                _ => None,
+            })
+            .expect("original terminal read was queued");
+        assert!(work.issuance.unclaimed());
+        let key = RuntimeTimerKey::new(
+            RuntimeTimerKind::ProviderPersistence,
+            &predecessor,
+            work.generation,
+        );
+        let issued = if delivery == ProviderReadDelivery::Issued {
+            let before = fixture.store.inspect(&conversation).unwrap();
+            let lock = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(
+                    fixture
+                        .store
+                        .root()
+                        .join(".conversation-locks")
+                        .join(format!("{conversation}.lock")),
+                )
+                .unwrap();
+            rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
+            let (reply, received) = tokio::sync::oneshot::channel();
+            Box::pin(actor.handle_request(AsyncRuntimeRequest::TakeProviderBookkeeping { reply }))
+                .await;
+            let original = received.await.unwrap().expect("independent reader offer");
+            assert_eq!(original.issuance, work.issuance);
+            let contention = fixture
+                .store
+                .observe_fork_lock_contention_for_tests(&conversation);
+            let worker = tokio::task::spawn_blocking(move || {
+                crate::runtime::execute_agent_provider_persistence_work(*original)
+            });
+            tokio::task::spawn_blocking(move || contention.recv_timeout(Duration::from_secs(5)))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                work.issuance
+                    .timeout_progress()
+                    .starts_with("stage=worker_running ")
+            );
+            assert!(!worker.is_finished());
+            Some((lock, worker, before))
+        } else {
+            None
+        };
+        let returned = (delivery == ProviderReadDelivery::Returned).then(|| {
+            let outcome =
+                crate::runtime::execute_agent_provider_persistence_work(*work.clone()).unwrap();
+            assert!(!outcome.withdrawn_delivery && outcome.bookkeeping_history.is_some());
+            outcome
+        });
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(121)).await;
+        assert!(
+            actor
+                .apply_runtime_timer_event(TimerEvent { key, now_ms: 1 })
+                .unwrap()
+                .applied
+        );
+        tokio::time::resume();
+        if let Some((lock, mut worker, before)) = issued {
+            let joined = tokio::time::timeout(Duration::from_secs(5), &mut worker).await;
+            drop(lock);
+            let error = match joined {
+                Ok(result) => result.unwrap().unwrap_err(),
+                Err(timeout) => {
+                    let _ = worker.await;
+                    panic!("reader did not retire while the original lease was held: {timeout}");
+                }
+            };
+            assert!(
+                error
+                    .message()
+                    .contains("cancelled while waiting for the transcript lock")
+            );
+            assert_eq!(provider.0.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                actor
+                    .service
+                    .agent_turn_ledger()
+                    .turn(&predecessor)
+                    .unwrap()
+                    .state,
+                mez_agent::AgentTurnState::Failed
+            );
+            assert!(
+                actor
+                    .service
+                    .agent_shell_store()
+                    .get("%1")
+                    .unwrap()
+                    .running_turn_id
+                    .is_none()
+            );
+            assert!(actor.service.agent_loop_state("%1").is_none());
+            assert!(actor.service.check_agent_history_admission("%1").is_err());
+            assert!(actor.service.claim_bookkeeping_candidates().is_empty());
+            actor
+                .service
+                .execute_agent_shell_command(&primary, "/stop")
+                .unwrap();
+            assert!(
+                !Box::pin(actor.apply_runtime_agent_provider_event(
+                    AgentProviderEvent::PersistenceFailed {
+                        turn_id: predecessor.clone(),
+                        generation: work.generation,
+                        provider_id: work.provider_id.clone(),
+                        kind: "persistence".into(),
+                        message: error.message().into(),
+                    }
+                ))
+                .await
+                .unwrap()
+                .applied
+            );
+            assert_eq!(fixture.store.inspect(&conversation).unwrap(), before);
+            assert_eq!(actor.service.agent_turn_ledger().turns().len(), 1);
+            assert!(
+                actor
+                    .service
+                    .take_pending_agent_history_preparations()
+                    .is_empty()
+            );
+            workers.join().await.unwrap();
+            return;
+        }
+        if let Some(outcome) = returned {
+            assert!(
+                !Box::pin(actor.apply_runtime_agent_provider_event(
+                    AgentProviderEvent::PersistenceSettled {
+                        outcome: Box::new(outcome)
+                    },
+                ))
+                .await
+                .unwrap()
+                .applied
+            );
+            actor.queue_fitting_deferred_service_side_effects().unwrap();
+            let _ = actor.start_transcript_receipt_admission(
+                0,
+                super::super::TranscriptReceiptReply::Startup,
+            );
+        } else {
+            let withdrawn = crate::runtime::execute_agent_provider_persistence_work(*work).unwrap();
+            assert!(withdrawn.withdrawn_delivery);
+        }
+        assert_eq!(provider.0.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            actor
+                .service
+                .agent_turn_ledger()
+                .turn(&predecessor)
+                .unwrap()
+                .state,
+            mez_agent::AgentTurnState::Completed
+        );
+    }
+    let pending_receipt = if delivery == ProviderReadDelivery::Ordinary
+        && after_commit == RecoveryAfterCommit::Continue
+    {
+        let before = fixture.store.inspect(&conversation).unwrap();
+        let (release, predecessor) = tokio::sync::oneshot::channel();
+        actor.transcript_receipt_predecessor = Some(predecessor);
+        Some((release, before))
+    } else {
+        None
+    };
+    if delivery != ProviderReadDelivery::Returned {
+        let work = actor.service.claim_bookkeeping_candidates().pop().unwrap();
+        let history = work.execute();
+        if short_prefix.is_some() {
+            assert!(
+                history
+                    .as_ref()
+                    .unwrap_err()
+                    .message()
+                    .contains("prefix is missing or shortened")
+            );
+        }
+        Box::pin(
+            actor.handle_request(AsyncRuntimeRequest::CompleteBookkeepingCandidate {
+                work,
+                history,
+            }),
+        )
+        .await;
+    }
+    if let Some(short_prefix) = short_prefix {
+        assert!(actor.service.agent_loop_state("%1").is_none());
+        assert!(actor.service.check_agent_history_admission("%1").is_err());
+        assert!(
+            actor
+                .service
+                .take_pending_agent_history_preparations()
+                .is_empty()
+        );
+        assert_eq!(actor.service.agent_turn_ledger().turns().len(), 1);
+        assert!(actor.drain_parallel_append().unwrap().is_empty());
+        assert_eq!(fixture.store.inspect(&conversation).unwrap(), short_prefix);
+        workers.join().await.unwrap();
+        return;
+    }
+    assert!(actor.service.check_agent_history_admission("%1").is_err());
+    assert_eq!(actor.service.agent_turn_ledger().turns().len(), 1);
+    super::replay_epoch_publication::settle_receipt_prerequisite_writes(&mut actor, &conversation)
+        .await;
+    if let Some((release, before)) = pending_receipt {
+        assert!(actor.transcript_receipt_predecessor.is_none());
+        assert!(actor.drain_parallel_append().unwrap().is_empty());
+        assert_eq!(fixture.store.inspect(&conversation).unwrap(), before);
+        assert!(actor.service.check_agent_history_admission("%1").is_err());
+        assert!(
+            actor
+                .service
+                .take_pending_agent_history_preparations()
+                .is_empty()
+        );
+        assert_eq!(actor.service.agent_turn_ledger().turns().len(), 1);
+        release.send(()).unwrap();
+    }
+    let completion = super::completion_source_handoff::next_completion(&mut actor).await;
+    assert!(
+        matches!(&completion, AsyncRuntimeRequest::CompleteTranscriptReceipts { results, .. }
+        if !results.is_empty() && results.iter().all(|(_, result)| result.is_ok()))
+    );
+    Box::pin(actor.handle_request(completion)).await;
+    let (effect, attempt) = actor.drain_parallel_append().unwrap().pop().unwrap();
+    let RuntimeSideEffect::PersistTranscriptEntries { store, path, batch } = effect else {
+        panic!("expected the exact terminal append");
+    };
+    let before = store.inspect(&conversation).unwrap();
+    let late = Box::pin(
+        crate::host::async_runtime::side_effects::execute_ordinary_append(
+            store.clone(),
+            path.clone(),
+            batch.clone(),
+            attempt,
+        ),
+    )
+    .await;
+    assert!(
+        matches!(&late, PersistenceEvent::TranscriptClaim { outcome, .. }
+        if matches!(outcome.as_ref(), PersistenceEvent::TranscriptCompleted { .. }))
+    );
+    let committed = store.inspect(&conversation).unwrap();
+    assert_eq!(&committed[..before.len()], &before);
+    assert_eq!(&committed[before.len()..], batch.entries());
+    assert!(batch.entries().iter().any(|row| row.turn_id == predecessor));
+    assert!(actor.service.check_agent_history_admission("%1").is_err());
+    assert_eq!(actor.service.agent_turn_ledger().turns().len(), 1);
+    match after_commit {
+        RecoveryAfterCommit::Continue => {}
+        RecoveryAfterCommit::Missing => {
+            // Admit a real follow-on journal while the original RAW callback
+            // is still owed. It must never receive its own append offer.
+            let mut follower = committed.last().unwrap().clone();
+            follower.sequence += 1;
+            follower.content = "unoffered follower behind the original claim".into();
+            let follower =
+                crate::storage::transcript::TranscriptAppendBatch::owned_rows(vec![follower])
+                    .unwrap();
+            let (reply, admitted) = tokio::sync::oneshot::channel();
+            Box::pin(
+                actor.handle_request(AsyncRuntimeRequest::QueueRuntimeSideEffects {
+                    side_effects: vec![RuntimeSideEffect::PersistTranscriptEntries {
+                        store: store.clone(),
+                        path: path.clone(),
+                        batch: follower.clone(),
+                    }],
+                    reply,
+                }),
+            )
+            .await;
+            let receipt = super::completion_source_handoff::next_completion(&mut actor).await;
+            Box::pin(actor.handle_request(receipt)).await;
+            assert_eq!(admitted.await.unwrap().unwrap(), 1);
+            assert!(actor.drain_parallel_append().unwrap().is_empty());
+            assert_eq!(store.inspect(&conversation).unwrap(), committed);
+            std::fs::remove_file(&path).unwrap();
+        }
+        RecoveryAfterCommit::ShortPrefix => unreachable!("short archive cannot propose an append"),
+        RecoveryAfterCommit::Stop => {
+            actor
+                .service
+                .execute_agent_shell_command(&primary, "/stop")
+                .unwrap();
+            assert!(actor.service.agent_loop_state("%1").is_none());
+        }
+    }
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(3)).await;
+    tokio::time::resume();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (reply, result) = tokio::sync::oneshot::channel();
+            Box::pin(
+                actor.handle_request(AsyncRuntimeRequest::DrainPersistenceAttempts {
+                    limit: 1,
+                    separate_bookkeeping: false,
+                    parallel_append_only: true,
+                    ordered_writer: true,
+                    final_drain: false,
+                    audit_batch_finished: None,
+                    reply,
+                }),
+            )
+            .await;
+            let (offers, _) = result.await.unwrap().unwrap();
+            assert!(
+                offers.is_empty(),
+                "the original append must not be reoffered"
+            );
+            if actor
+                .service
+                .bookkeeping_failure_for_tests(&conversation)
+                .is_some()
+                || actor.service.check_agent_history_admission("%1").is_ok()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        actor
+            .service
+            .bookkeeping_failure_for_tests(&conversation)
+            .is_some(),
+        after_commit == RecoveryAfterCommit::Missing
+    );
+    assert!(
+        !Box::pin(actor.apply_runtime_event(RuntimeEvent::Persistence(late)))
+            .await
+            .unwrap()
+            .applied
+    );
+    if after_commit != RecoveryAfterCommit::Continue {
+        assert!(actor.service.agent_loop_state("%1").is_none());
+        assert_eq!(actor.service.agent_turn_ledger().turns().len(), 1);
+        if after_commit == RecoveryAfterCommit::Missing {
+            assert!(!path.exists());
+            assert!(actor.service.check_agent_history_admission("%1").is_err());
+            assert!(
+                actor
+                    .side_effect_routes
+                    .retains_transcript_claim_for_tests(&batch, &path)
+            );
+            Box::pin(append_in_sibling_after_quarantine(
+                &mut actor,
+                &primary,
+                &conversation,
+            ))
+            .await;
+            if let Some(fork) = sibling_fork {
+                Box::pin(offer_budgeted_sibling_fork(
+                    &mut actor,
+                    &handle,
+                    &primary,
+                    &fixture.root,
+                    fork,
+                ))
+                .await;
+            }
+            assert!(!path.exists());
+            assert!(actor.service.check_agent_history_admission("%1").is_err());
+        } else {
+            assert_eq!(store.inspect(&conversation).unwrap(), committed);
+        }
+        workers.join().await.unwrap();
+        return;
+    }
+    let completion = super::completion_source_handoff::next_completion(&mut actor).await;
+    assert!(
+        matches!(&completion, AsyncRuntimeRequest::CompleteLoopContinuationSource { result, .. } if result.is_ok())
+    );
+    Box::pin(actor.handle_request(completion)).await;
+    assert_eq!(actor.service.agent_turn_ledger().turns().len(), 2);
+    assert_eq!(actor.service.agent_loop_state("%1").unwrap().iteration, 2);
+    assert_eq!(store.inspect(&conversation).unwrap(), committed);
+    let successor = actor
+        .service
+        .agent_shell_store()
+        .get("%1")
+        .unwrap()
+        .running_turn_id
+        .clone()
+        .unwrap();
+    assert_ne!(successor, predecessor);
+    let profile = actor
+        .service
+        .agent_turn_model_profile(&successor)
+        .unwrap()
+        .clone();
+    let provider = RecoveredGoal(AtomicUsize::new(0));
+    let execution = actor
+        .service
+        .execute_agent_turn_with_provider(&successor, &provider, profile)
+        .unwrap();
+    assert_eq!(
+        execution.terminal_state,
+        mez_agent::AgentTurnState::Completed
+    );
+    assert_eq!(execution.action_results.len(), 1);
+    assert_eq!(provider.0.load(Ordering::SeqCst), 1);
+    let work = actor.service.claim_bookkeeping_candidates().pop().unwrap();
+    assert_eq!(work.candidate.turn.turn_id, successor);
+    let history = work.execute();
+    assert!(history.is_ok(), "{history:?}");
+    Box::pin(
+        actor.handle_request(AsyncRuntimeRequest::CompleteBookkeepingCandidate { work, history }),
+    )
+    .await;
+    super::replay_epoch_publication::settle_receipt_prerequisite_writes(&mut actor, &conversation)
+        .await;
+    let receipt = super::completion_source_handoff::next_completion(&mut actor).await;
+    assert!(
+        matches!(&receipt, AsyncRuntimeRequest::CompleteTranscriptReceipts { results, .. }
+        if results.len() == 1 && results[0].1.is_ok())
+    );
+    Box::pin(actor.handle_request(receipt)).await;
+    let (effect, attempt) = actor.drain_parallel_append().unwrap().pop().unwrap();
+    let RuntimeSideEffect::PersistTranscriptEntries { store, path, batch } = effect else {
+        panic!("expected the successor's terminal append");
+    };
+    let event = Box::pin(
+        crate::host::async_runtime::side_effects::execute_ordinary_append(
+            store.clone(),
+            path,
+            batch.clone(),
+            attempt,
+        ),
+    )
+    .await;
+    assert!(
+        Box::pin(actor.apply_runtime_event(RuntimeEvent::Persistence(event)))
+            .await
+            .unwrap()
+            .applied
+    );
+    let rows = store.inspect(&conversation).unwrap();
+    assert_eq!(&rows[..committed.len()], &committed);
+    assert_eq!(&rows[committed.len()..], batch.entries());
+    assert!(batch.entries().iter().all(|row| row.turn_id == successor));
+    assert!(actor.service.agent_loop_state("%1").is_none());
+    assert_eq!(actor.service.agent_turn_ledger().turns().len(), 2);
+    assert!(actor.drain_parallel_append().unwrap().is_empty());
+    workers.join().await.unwrap();
+}
+
+/// Publish both live bindings in one checkpoint before admitting the sibling's
+/// real receipt. Neither operation can recreate the quarantined archive.
+async fn append_in_sibling_after_quarantine(
+    actor: &mut AsyncRuntimeSessionActor,
+    primary: &ClientId,
+    quarantined: &str,
+) {
+    let (conversation, _) = queue_independent_title(&mut actor.service, primary);
+    let store = actor.service.agent_transcript_store().unwrap().clone();
+    let session_id = actor.service.session().id.to_string();
+    actor.service.checkpoint_agent_session_metadata().unwrap();
+    actor.queue_fitting_deferred_service_side_effects().unwrap();
+    let rows = (1..=129)
+        .map(|sequence| mez_agent::TranscriptEntry {
+            conversation_id: conversation.clone(),
+            sequence,
+            created_at_unix_seconds: 1,
+            role: mez_agent::TranscriptRole::User,
+            turn_id: "independent-turn".into(),
+            agent_id: "agent-%2".into(),
+            pane_id: "%2".into(),
+            content: "Independent conversation can write".into(),
+        })
+        .collect::<Vec<_>>();
+    let batch =
+        crate::storage::transcript::TranscriptAppendBatch::owned_rows(rows.clone()).unwrap();
+    let path = store.transcript_path(&conversation).unwrap();
+    let effect = RuntimeSideEffect::PersistTranscriptEntries {
+        store: store.clone(),
+        path: path.clone(),
+        batch: batch.clone(),
+    };
+    let previous = actor.side_effect_routes.next_transcript_claim_id();
+    let (reply, admission) = tokio::sync::oneshot::channel();
+    Box::pin(
+        actor.handle_request(AsyncRuntimeRequest::QueueRuntimeSideEffects {
+            side_effects: vec![effect.clone()],
+            reply,
+        }),
+    )
+    .await;
+    let claim = actor.side_effect_routes.next_transcript_claim_id();
+    assert!(
+        actor
+            .side_effect_routes
+            .receipt_waits_for_history_write(claim, &effect)
+    );
+    assert!(claim > previous);
+    assert!(actor.drain_parallel_append().unwrap().is_empty());
+    super::replay_epoch_publication::settle_receipt_prerequisite_writes(actor, quarantined).await;
+    let records = store.load_agent_session_metadata(&session_id).unwrap();
+    for id in [quarantined, &conversation] {
+        assert!(records.iter().any(|record| record.conversation_id == id));
+    }
+    let completion = super::completion_source_handoff::next_completion(actor).await;
+    assert!(
+        matches!(&completion, AsyncRuntimeRequest::CompleteTranscriptReceipts { results, .. }
+        if results.len() == 1 && results[0].0 == claim && results[0].1.is_ok())
+    );
+    Box::pin(actor.handle_request(completion)).await;
+    assert_eq!(admission.await.unwrap().unwrap(), 1);
+    assert!(actor.drain_parallel_append().unwrap().is_empty());
+    let (
+        RuntimeSideEffect::PersistTranscriptEntries {
+            store: offered_store,
+            path: offered_path,
+            batch: offered_batch,
+        },
+        attempt,
+    ) = actor
+        .drain_persistence_attempts(1, false, true)
+        .unwrap()
+        .pop()
+        .unwrap()
+    else {
+        panic!("expected the sibling append");
+    };
+    assert!(offered_store.shares_handle_identity(&store));
+    assert_eq!(offered_path, path);
+    assert!(offered_batch.shares_ordinary_proposal(&batch));
+    let event = Box::pin(
+        crate::host::async_runtime::side_effects::execute_ordinary_append(
+            offered_store,
+            offered_path,
+            offered_batch,
+            attempt,
+        ),
+    )
+    .await;
+    assert!(
+        matches!(&event, PersistenceEvent::TranscriptClaim { outcome, .. }
+        if matches!(outcome.as_ref(), PersistenceEvent::TranscriptCompleted { .. }))
+    );
+    Box::pin(actor.apply_runtime_event(RuntimeEvent::Persistence(event)))
+        .await
+        .unwrap();
+    assert!(
+        !actor
+            .side_effect_routes
+            .retains_transcript_claim_for_tests(&batch, &path)
+    );
+    assert_eq!(store.inspect(&conversation).unwrap(), rows);
+    assert!(actor.drain_parallel_append().unwrap().is_empty());
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SiblingFork {
+    Publish,
+    Expire,
+    EmptyTask,
+    RefuseRead,
+}
+
+/// Run the exact original fork worker, then take the separate actor-owned
+/// spawn offer and drive the existing budget query and claim ingress.
+async fn offer_budgeted_sibling_fork(
+    actor: &mut AsyncRuntimeSessionActor,
+    handle: &AsyncRuntimeSessionHandle,
+    primary: &ClientId,
+    root: &std::path::Path,
+    fork: SiblingFork,
+) {
+    use crate::runtime::RuntimeBudgetNativeClaimPreparation;
+    use crate::storage::token_usage::{
+        TokenUsageStore,
+        budget::policy_projection::{BudgetConfigPolicy, BudgetPolicyPublication},
+    };
+    use mez_agent::token_budget::{BudgetLimits, BudgetReceiptId};
+    use std::os::unix::fs::PermissionsExt;
+
+    let expire = fork == SiblingFork::Expire;
+    let empty = fork == SiblingFork::EmptyTask;
+    let refuse_read = fork == SiblingFork::RefuseRead;
+    std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    actor.service.set_config_root(root.to_owned());
+    let usage = TokenUsageStore::new(root.join("usage.sqlite"));
+    usage.initialize(1).unwrap();
+    actor.service.set_token_usage_store(usage.clone());
+    actor.service.enable_runtime_budget_membership_for_tests();
+    actor
+        .service
+        .execute_terminal_command(primary, "select-pane -t %2")
+        .unwrap();
+    if !empty {
+        actor
+            .service
+            .agent_shell_store_mut()
+            .record_transcript_entries("%2", 129)
+            .unwrap();
+    }
+    actor
+        .service
+        .execute_agent_shell_command(primary, "Fork this independent history")
+        .unwrap();
+    let turn_id = actor
+        .service
+        .agent_shell_store()
+        .get("%2")
+        .unwrap()
+        .running_turn_id
+        .clone()
+        .unwrap();
+    let turn = actor
+        .service
+        .agent_turn_ledger()
+        .turn(&turn_id)
+        .unwrap()
+        .clone();
+    let enrollment = actor
+        .service
+        .prepare_runtime_budget_membership(&turn_id)
+        .unwrap()
+        .unwrap();
+    let result = tokio::task::spawn_blocking(move || enrollment.execute())
+        .await
+        .unwrap();
+    actor
+        .service
+        .apply_runtime_budget_membership(result)
+        .unwrap();
+    let member = usage
+        .budget_membership(&turn.conversation_id)
+        .unwrap()
+        .unwrap()
+        .0;
+    let policy = BudgetPolicyPublication {
+        namespace: member.namespace,
+        id: BudgetReceiptId::new("reuse-sibling-fork-policy").unwrap(),
+        expected_revision: 0,
+        previous_digest: "a".repeat(64),
+        proposed: BudgetConfigPolicy {
+            source: "primary".into(),
+            digest: "b".repeat(64),
+            limits: BudgetLimits::default(),
+        },
+        supersedes: None,
+    };
+    usage.begin_budget_policy_publication(&policy).unwrap();
+    usage
+        .reconcile_budget_policy_publication(&policy, &policy.proposed.digest)
+        .unwrap();
+    let request = crate::integrations::agent::context::assemble_model_request(
+        actor.service.agent_turn_model_profile(&turn_id).unwrap(),
+        UnmetGoal(AtomicUsize::new(0)).api_compatibility(),
+        &turn,
+        &actor.service.agent_turn_contexts()[&turn_id],
+    )
+    .unwrap();
+    let action = mez_agent::AgentAction {
+        id: "original-sibling-fork".into(),
+        payload: mez_agent::AgentActionPayload::SpawnAgent {
+            role: "default".into(),
+            placement: "new-window".into(),
+            cooperation_mode: "explore-only".into(),
+            read_scopes: None,
+            write_scopes: None,
+            session_mode: Some(mez_agent::SubagentSessionMode::Fork),
+            size: None,
+            reasoning_effort: None,
+            lifetime: if empty {
+                mez_agent::SubagentLifetime::Task
+            } else {
+                mez_agent::SubagentLifetime::Persistent
+            },
+            objective: (!empty).then(|| "independent fork fixture".into()),
+            task_prompt: if empty {
+                "Start from the empty checked archive".into()
+            } else {
+                String::new()
+            },
+        },
+    };
+    let pending = mez_agent::ActionResult::running(&turn, &action, Vec::new(), None);
+    let discovery = mez_agent::AgentAction {
+        id: "original-sibling-discovery".into(),
+        payload: mez_agent::AgentActionPayload::ListAgents {
+            agent_type: None,
+            scope: None,
+        },
+    };
+    let pending_discovery = mez_agent::ActionResult::running(&turn, &discovery, Vec::new(), None);
+    let registry = mez_agent::AgentAction {
+        id: "original-sibling-registry".into(),
+        payload: mez_agent::AgentActionPayload::McpServerSearch {
+            query: "fixture".into(),
+            limit: None,
+        },
+    };
+    let pending_registry = mez_agent::ActionResult::running(&turn, &registry, Vec::new(), None);
+    let execution = mez_agent::AgentTurnExecution {
+        request,
+        response: mez_agent::ModelResponse {
+            provider: "runtime-batch".into(),
+            model: "test".into(),
+            raw_text: "offline sibling fork".into(),
+            usage: Default::default(),
+            latest_request_usage: None,
+            quota_usage: Default::default(),
+            action_batch: Some(mez_agent::MaapBatch {
+                rationale: "fork the original sibling history".into(),
+                actions: vec![registry, discovery, action],
+            }),
+            provider_transcript_events: Vec::new(),
+        },
+        action_results: vec![pending_registry, pending_discovery, pending],
+        final_turn: false,
+        terminal_state: mez_agent::AgentTurnState::Running,
+        latest_response_usage: Default::default(),
+        routing_token_usage_by_model: Default::default(),
+    };
+    actor
+        .service
+        .record_claimed_agent_provider_generation_for_tests(&turn_id, 1)
+        .unwrap();
+    let mut batch = RuntimeEventBatch::new();
+    batch.push(RuntimeEvent::AgentProvider(AgentProviderEvent::Completed {
+        agent_id: AgentId::opaque(turn.agent_id).unwrap(),
+        turn_id: turn_id.clone(),
+        claim_generation: 1,
+        execution: Box::new(execution),
+    }));
+    assert_eq!(
+        Box::pin(actor.apply_runtime_event_batch(batch))
+            .await
+            .unwrap()
+            .applied,
+        1
+    );
+    let mut generation = 0;
+    for phase in ["registry", "discovery", "read", "spawn"] {
+        let metadata = phase != "read";
+        Box::pin(super::replay_epoch_publication::settle_replay_prerequisite_writes(actor)).await;
+        assert_eq!(actor.service.agent_shell_store().sessions().count(), 2);
+        let queued = actor
+            .side_effect_routes
+            .first_nonrefused_persistence_for_tests();
+        assert!(
+            matches!(queued, Some(RuntimeSideEffect::SettleAgentProviderPersistence { work })
+            if work.turn.turn_id == turn_id && work.is_metadata_phase() == metadata),
+            "original {phase} phase must be queued, got {queued:?}"
+        );
+        let Some((RuntimeSideEffect::SettleAgentProviderPersistence { work }, None)) = actor
+            .drain_persistence_attempts(1, false, true)
+            .unwrap()
+            .pop()
+        else {
+            panic!(
+                "ordered writer must offer the original sibling fork phase, metadata={metadata}"
+            );
+        };
+        assert!(work.generation > generation);
+        generation = work.generation;
+        if matches!(phase, "registry" | "discovery") || (phase == "spawn" && refuse_read) {
+            let (action, index, status) = match phase {
+                "registry" => (
+                    "original-sibling-registry",
+                    0,
+                    mez_agent::ActionStatus::Succeeded,
+                ),
+                "discovery" => (
+                    "original-sibling-discovery",
+                    1,
+                    mez_agent::ActionStatus::Succeeded,
+                ),
+                _ => ("original-sibling-fork", 2, mez_agent::ActionStatus::Failed),
+            };
+            assert!(work.issuance.local_metadata_route().is_some_and(|route| {
+                work.execution
+                    .response
+                    .action_batch
+                    .as_ref()
+                    .unwrap()
+                    .actions
+                    .iter()
+                    .any(|candidate| candidate.id == action && route.matches(candidate))
+            }));
+            assert!(work.issuance.fork_spawn_route().is_none());
+            let (reply, prepared) = tokio::sync::oneshot::channel();
+            Box::pin(
+                actor.handle_request(AsyncRuntimeRequest::PrepareBudgetPersistenceClaim {
+                    work,
+                    reply,
+                }),
+            )
+            .await;
+            let RuntimeBudgetNativeClaimPreparation::Work(query) = prepared.await.unwrap() else {
+                panic!("original discovery query was refused");
+            };
+            let claim = tokio::task::spawn_blocking(move || query.execute())
+                .await
+                .unwrap();
+            let (reply, finished) = tokio::sync::oneshot::channel();
+            Box::pin(
+                actor.handle_request(AsyncRuntimeRequest::FinishBudgetPersistenceClaim {
+                    claim,
+                    reply,
+                }),
+            )
+            .await;
+            assert!(finished.await.unwrap().unwrap().is_none());
+            if phase == "spawn" {
+                assert_eq!(actor.service.agent_shell_store().sessions().count(), 2);
+                assert_ne!(
+                    actor
+                        .service
+                        .agent_provider_persistence_generation(&turn_id),
+                    Some(generation)
+                );
+                assert!(
+                    actor.service.agent_turn_contexts()[&turn_id]
+                        .blocks()
+                        .iter()
+                        .any(|block| block.content.contains("fork history preparation failed"))
+                );
+            } else {
+                assert_eq!(
+                    actor.service.agent_turn_executions()[&turn_id].action_results[index].status,
+                    status
+                );
+            }
+            continue;
+        }
+        if !metadata {
+            assert!(work.fork_read.is_some() && work.budget_claim.is_none());
+            let displaced = refuse_read.then(|| {
+                let store = actor.service.agent_transcript_store().unwrap();
+                let path = store.transcript_path(&turn.conversation_id).unwrap();
+                let backup = root.join("held-sibling-archive");
+                std::fs::rename(&path, &backup).unwrap();
+                (path, backup)
+            });
+            let outcome = Box::pin(
+                crate::host::async_runtime::side_effects::settle_agent_provider_persistence(work),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            if let Some((path, backup)) = displaced {
+                std::fs::rename(backup, path).unwrap();
+            }
+            assert_eq!(
+                outcome.fork_snapshot.as_ref().unwrap().is_err(),
+                refuse_read
+            );
+            let mut batch = RuntimeEventBatch::new();
+            batch.push(RuntimeEvent::AgentProvider(
+                AgentProviderEvent::PersistenceSettled {
+                    outcome: Box::new(outcome),
+                },
+            ));
+            assert_eq!(
+                Box::pin(actor.apply_runtime_event_batch(batch))
+                    .await
+                    .unwrap()
+                    .applied,
+                1
+            );
+            continue;
+        }
+        assert!(work.fork_read.is_none() && work.budget_claim.is_some());
+        let route = work
+            .issuance
+            .fork_spawn_route()
+            .expect("exact fork route")
+            .clone();
+        let independent = crate::storage::transcript::AgentTranscriptStore::new(route.store.root());
+        let source = route.source.as_deref().expect("durable sibling source");
+        let inspect = |id| match independent.inspect(id) {
+            Err(error)
+                if empty
+                    && crate::error::MezErrorKind::from(error.kind())
+                        == crate::error::MezErrorKind::NotFound =>
+            {
+                Vec::new()
+            }
+            result => result.unwrap(),
+        };
+        let parent_rows = inspect(source);
+        assert_eq!(parent_rows.is_empty(), empty);
+        let (entered, publishing) = tokio::sync::oneshot::channel();
+        let (release_publish, resume) = std::sync::mpsc::channel();
+        let (rollback_entered, rolling_back) = tokio::sync::oneshot::channel();
+        let (release_rollback, rollback_resume) = std::sync::mpsc::channel();
+        let issuance = work.issuance.clone();
+        issuance
+            .hold_ordered_fork_for_tests(((entered, resume), (rollback_entered, rollback_resume)));
+        let key = RuntimeTimerKey::new(RuntimeTimerKind::ProviderPersistence, &turn_id, generation);
+        let custody = std::sync::Arc::new(
+            crate::host::async_runtime::persistence_retirement::ProviderPhaseCustody::default(),
+        );
+        let worker = {
+            let handle = handle.clone();
+            let custody = custody.clone();
+            tokio::spawn(async move { custody.execute(&handle, work).await })
+        };
+        Box::pin(pump_fork_actor(actor, publishing)).await.unwrap();
+        assert!(!issuance.unclaimed());
+        assert!(!issuance.withdrawn());
+        assert_eq!(actor.service.agent_shell_store().sessions().count(), 2);
+        assert!(!independent.root().join(&route.child).exists());
+        assert!(
+            independent
+                .reserve_fresh_subagent_fork_target(&route.child)
+                .is_err()
+        );
+        Box::pin(probe_fork_actor(actor, handle, primary)).await;
+        if expire {
+            let (scheduled, deadline) = actor
+                .drain_timer_side_effects(128)
+                .unwrap()
+                .into_iter()
+                .find_map(|effect| match effect {
+                    RuntimeSideEffect::ScheduleTimerAt {
+                        key: scheduled,
+                        deadline,
+                    } if scheduled == key => Some((scheduled, deadline)),
+                    _ => None,
+                })
+                .expect("original fork deadline");
+            assert!(expire_original_sqlite_timer(actor, scheduled, deadline).await);
+            assert!(
+                !issuance.withdrawn(),
+                "issued publication cannot become unissued"
+            );
+        }
+        release_publish.send(()).unwrap();
+        if expire {
+            Box::pin(pump_fork_actor(actor, rolling_back))
+                .await
+                .unwrap();
+            assert_eq!(actor.service.agent_shell_store().sessions().count(), 2);
+            assert!(independent.root().join(&route.child).exists());
+            Box::pin(probe_fork_actor(actor, handle, primary)).await;
+            assert!(!worker.is_finished());
+            release_rollback.send(()).unwrap();
+            Box::pin(pump_fork_actor(actor, worker))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!independent.root().join(&route.child).exists());
+            assert_eq!(independent.inspect(source).unwrap(), parent_rows);
+            continue;
+        }
+        Box::pin(pump_fork_actor(actor, worker))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(actor.service.agent_shell_store().sessions().count(), 3);
+        assert!(
+            actor
+                .service
+                .agent_shell_store()
+                .sessions()
+                .any(|child| child.session_id == route.child)
+        );
+        let child_rows = inspect(&route.child);
+        assert_eq!(child_rows.len(), parent_rows.len());
+        for (child, parent) in child_rows.iter().zip(parent_rows) {
+            assert_eq!(child.conversation_id, route.child);
+            assert_eq!(child.sequence, parent.sequence);
+            assert_eq!(child.role, parent.role);
+            assert_eq!(child.content, parent.content);
+        }
+        assert_eq!(
+            independent.subagent_lifetime(&route.child).unwrap(),
+            if empty {
+                mez_agent::SubagentLifetime::Task
+            } else {
+                mez_agent::SubagentLifetime::Persistent
+            }
+        );
+        if empty {
+            assert!(
+                actor
+                    .service
+                    .agent_turn_ledger()
+                    .turns()
+                    .iter()
+                    .any(|turn| turn.conversation_id == route.child)
+            );
+        }
+        assert!(
+            !independent
+                .has_unsettled_append_receipts(&route.child)
+                .unwrap()
+        );
+    }
+    let retirement = actor.service.native_pane_retirement_owner();
+    actor.release_owned_native_panes();
+    crate::host::async_runtime::drain_native_pane_retirement(
+        &retirement,
+        tokio::time::Instant::now() + Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(retirement.outstanding(), 0);
+}
+
+/// Drives the actual actor request reducer until the worker reaches its next
+/// deterministic checkpoint; a watchdog turns a missing checkpoint into failure.
+async fn pump_fork_actor<T>(
+    actor: &mut AsyncRuntimeSessionActor,
+    future: impl Future<Output = T>,
+) -> T {
+    tokio::pin!(future);
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut future => return result,
+            request = super::completion_source_handoff::next_completion(actor) => {
+                assert!(!Box::pin(actor.handle_request(request)).await);
+            }
+        }
+    }
+}
+
+/// Checks control and PTY ingress while the real ordered writer cannot return.
+async fn probe_fork_actor(
+    actor: &mut AsyncRuntimeSessionActor,
+    handle: &AsyncRuntimeSessionHandle,
+    primary: &ClientId,
+) {
+    Box::pin(pump_fork_actor(actor, async {
+        handle
+            .execute_terminal_command(primary.clone(), "list-panes".into())
+            .await
+            .unwrap();
+        let mut batch = RuntimeEventBatch::new();
+        batch.push(RuntimeEvent::Pane(crate::runtime::PaneEvent::Output {
+            pane_id: "%1".into(),
+            bytes: b"\r\nwriter held\r\n".to_vec(),
+        }));
+        assert_eq!(
+            handle.submit_runtime_events(batch).await.unwrap().applied,
+            1
+        );
+    }))
+    .await;
 }
 
 /// Checked history adoption and physical append settlement are distinct. Drive

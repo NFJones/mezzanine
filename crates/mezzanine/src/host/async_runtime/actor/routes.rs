@@ -169,8 +169,10 @@ struct QueuedPersistence {
     history_write_id: Option<u64>,
     receipt_held: bool,
     receipt_failed: bool,
-    /// A checked original owner retained a permanent pre-publication refusal.
+    /// The original admission is terminal; no new receipt or append is offered.
     receipt_terminal_refusal: bool,
+    /// The refusal belongs only to reuse and does not prove nonpublication.
+    receipt_reuse_quarantine: bool,
     receipt: TranscriptReceiptAcceptance,
     direct_submission: bool,
     /// Sticky across explicit failed-receipt recovery, even before redispatch.
@@ -200,6 +202,9 @@ struct TranscriptWriteAttemptState {
     occurrence: std::sync::Arc<()>,
     physical: std::sync::Weak<()>,
     observed: bool,
+    offered_at: tokio::time::Instant,
+    verification: Option<(tokio::time::Instant, tokio::sync::oneshot::Receiver<bool>)>,
+    no_replay: bool,
     /// An ordered offer cannot subsequently be treated as a lateral offer.
     parallel: bool,
     /// Once all publishers have retired, a failed attempt remains for the
@@ -243,6 +248,12 @@ struct ClaimedHistoryWrite {
 pub(in crate::host::async_runtime) struct HistoryWriteCustody {
     pub(in crate::host::async_runtime) started: AtomicBool,
     pub(in crate::host::async_runtime) parked: AtomicBool,
+    /// Deny even the recovery-capable conversation lock for this presentation.
+    pub(in crate::host::async_runtime) reuse_presentation_refused: AtomicBool,
+    /// Folded conversation IDs a checkpoint may validate but not recover or change.
+    pub(in crate::host::async_runtime) checkpoint_protected: BTreeSet<String>,
+    /// Reject a previously queued saved-session operation without entering storage.
+    pub(in crate::host::async_runtime) reuse_archive_refused: bool,
     // A replay descriptor owns an attempt pin. The writer drops the spare
     // reference on issuance; only its actual attempt can keep the pin live.
     replay_offer: std::sync::Mutex<Option<Box<QueuedPersistence>>>,
@@ -288,6 +299,8 @@ pub(in crate::host::async_runtime) struct TranscriptWriteAttempt {
     /// The actor selected this attempt for the concurrent ordinary lane.
     pub(in crate::host::async_runtime) parallel: bool,
     pub(in crate::host::async_runtime) history: Option<Arc<HistoryWriteCustody>>,
+    /// A reuse terminal append may be verified, but never written twice.
+    pub(in crate::host::async_runtime) no_replay: bool,
 }
 
 impl TranscriptWriteAttempt {
@@ -355,11 +368,13 @@ pub(crate) struct RuntimeSideEffectRouter {
     /// have no worker or retry to consider in the active scan.
     parked_transcripts: BTreeMap<u64, ClaimedTranscript>,
     parked_transcript_names: BTreeSet<String>,
+    /// Deny-only mirror of live history quarantine, including issued reads.
+    reuse_quarantined_names: BTreeSet<String>,
     /// Earliest in-queue terminal admission fence per potentially aliased name.
     terminal_receipt_fences: BTreeMap<String, u64>,
-    /// Contiguous authenticated refusal prefix and whether it spans handles.
-    /// Insertion or removal inside this prefix invalidates both observations.
-    terminal_prefix: (usize, bool),
+    /// Contiguous refusal prefix, whether it spans handles, and whether it
+    /// includes any refusal subject to the existing native or MCP policy.
+    terminal_prefix: (usize, bool, bool),
     /// One count per queued mutation or original claim. A recovered queue
     /// entry borrows its original claim's fence rather than adding another.
     transcript_fences: HashMap<String, usize>,
@@ -907,6 +922,7 @@ impl RuntimeSideEffectRouter {
             receipt_held: claim_id.is_some(),
             receipt_failed: false,
             receipt_terminal_refusal: false,
+            receipt_reuse_quarantine: false,
             receipt: None,
             direct_submission: false,
             receipt_recovery_requested: false,
@@ -924,6 +940,15 @@ impl RuntimeSideEffectRouter {
             .take(limit)
             .map(|queued| queued.effect.clone())
             .collect()
+    }
+
+    /// Observes the first descriptor after the retained refusal prefix.
+    #[cfg(test)]
+    pub(super) fn first_nonrefused_persistence_for_tests(&self) -> Option<&RuntimeSideEffect> {
+        self.persistence
+            .iter()
+            .find(|queued| !queued.receipt_terminal_refusal)
+            .map(|queued| &queued.effect)
     }
 
     /// Reports only the ordered queue head, not the eligibility of lateral offers.
@@ -1089,6 +1114,27 @@ impl RuntimeSideEffectRouter {
             .then_some(first_service_admission)
     }
 
+    /// Parks an authenticated journal result without offering the RAW append.
+    /// The descriptor and durable journal remain fenced; no live slot is owed
+    /// once the receipt worker has returned and no append may be issued.
+    pub(super) fn park_admitted_reuse_receipt(&mut self, id: u64) -> bool {
+        let Some(queued) = self.persistence.iter_mut().find(|queued| {
+            queued.claim_id == Some(id)
+                && !queued.receipt_held
+                && queued.recovered_claim.is_none()
+                && Self::transcript_mutation_conversation(&queued.effect).is_some_and(|name| {
+                    self.reuse_quarantined_names
+                        .contains(&name.to_ascii_lowercase())
+                })
+        }) else {
+            return false;
+        };
+        queued.receipt_held = true;
+        queued.receipt = None;
+        self.retain_reuse_receipt_quarantine(id);
+        true
+    }
+
     /// Releases an exact fsynced receipt; a failed service append stays held
     /// with its sequence owner until explicit worker-recovery admission.
     #[cfg(test)]
@@ -1150,15 +1196,25 @@ impl RuntimeSideEffectRouter {
             .map(|queued| &queued.effect)
     }
 
-    /// Keeps the descriptor in its original queue position as an ordering fence.
-    /// No live selection exists, so the unused descriptor reservation can return.
+    /// Retains a pre-publication refusal with existing native and MCP policy.
     pub(super) fn retain_original_receipt_refusal(&mut self, id: u64) {
+        self.retain_terminal_receipt(id, false);
+    }
+
+    /// Retains an uncertain original reuse admission without authorizing retry.
+    pub(super) fn retain_reuse_receipt_quarantine(&mut self, id: u64) {
+        self.retain_terminal_receipt(id, true);
+    }
+
+    fn retain_terminal_receipt(&mut self, id: u64, reuse_only: bool) {
         if let Some(queued) = self
             .persistence
             .iter_mut()
             .find(|queued| queued.claim_id == Some(id))
         {
             queued.receipt_terminal_refusal = true;
+            queued.receipt_reuse_quarantine = reuse_only;
+            self.terminal_prefix = Default::default();
             self.receipt_admission_slots.remove(&id);
             if let Some(owner) = OrdinaryOwner::refused(&queued.effect) {
                 let first = self
@@ -1820,7 +1876,7 @@ impl RuntimeSideEffectRouter {
     fn remove_queued_persistence(&mut self, index: usize) -> Option<QueuedPersistence> {
         let queued = self.persistence.remove(index)?;
         if index < self.terminal_prefix.0 {
-            self.terminal_prefix = (0, false);
+            self.terminal_prefix = Default::default();
         }
         if let Some(id) = queued.claim_id {
             self.receipt_capacity_waiters.remove(&id);
@@ -1928,8 +1984,9 @@ impl RuntimeSideEffectRouter {
         Some(key) == Self::presentation_batch_key(&next.effect)
     }
 
-    /// Only skip the contiguous, terminal pre-publication refusal prefix.
-    /// No issued write, shared mutation, or unresolved receipt can be passed.
+    /// Only skip the contiguous terminal refusal prefix. A reuse refusal may
+    /// have published a journal; any checkpoint crossing it must preserve
+    /// the protected history. No unresolved receipt or physical write can pass.
     fn write_after_receipt_refusals(&mut self) -> Option<usize> {
         let head = self.persistence.front()?;
         if !head.receipt_terminal_refusal {
@@ -1952,6 +2009,7 @@ impl RuntimeSideEffectRouter {
                 self.terminal_prefix = (
                     index + 1,
                     self.terminal_prefix.1 || !first.same_store(&owner),
+                    self.terminal_prefix.2 || !queued.receipt_reuse_quarantine,
                 );
                 continue;
             }
@@ -1959,11 +2017,88 @@ impl RuntimeSideEffectRouter {
                 return None;
             }
             let independent = match &queued.effect {
+                RuntimeSideEffect::PersistTranscriptEntries { .. }
+                | RuntimeSideEffect::PersistInitialTranscript { .. } => {
+                    !self.terminal_prefix.1
+                        && !self.terminal_prefix.2
+                        && OrdinaryOwner::serial_destination(&queued.effect).is_some_and(|owner| {
+                            first.same_store(&owner)
+                                && !self
+                                    .terminal_receipt_fences
+                                    .contains_key(owner.folded_conversation())
+                        })
+                }
                 RuntimeSideEffect::PersistPromptHistory { .. }
+                | RuntimeSideEffect::PersistCommandPromptHistory { .. }
                 | RuntimeSideEffect::PersistTokenUsage { .. }
                 | RuntimeSideEffect::PersistSavedSessionRetention { .. }
                 | RuntimeSideEffect::PersistAuditLog { .. }
                 | RuntimeSideEffect::PersistTrackedAuditLog { .. } => true,
+                // Native source metadata uses its own exact source slot, not
+                // the transcript namespace or this receipt's recovery path.
+                RuntimeSideEffect::PersistExternalSourceRenewal { .. } => true,
+                RuntimeSideEffect::PersistRegistry { .. }
+                | RuntimeSideEffect::PersistConfig { .. } => !self.terminal_prefix.2,
+                RuntimeSideEffect::PersistSessionArchive {
+                    store,
+                    conversation_id,
+                    ..
+                } => {
+                    !self.terminal_prefix.1
+                        && !self.terminal_prefix.2
+                        && first.uses_store(store)
+                        && !store.conversation_uses_shared_namespace(conversation_id)
+                        && (self
+                            .reuse_quarantined_names
+                            .contains(&conversation_id.to_ascii_lowercase())
+                            || !self
+                                .terminal_receipt_fences
+                                .contains_key(&conversation_id.to_ascii_lowercase()))
+                }
+                RuntimeSideEffect::PersistAgentSessionMetadata { store, .. } => {
+                    !self.terminal_prefix.1
+                        && !self.terminal_prefix.2
+                        && first.uses_store(store)
+                        && matches!(
+                            queued
+                                .history_write_id
+                                .and_then(|id| self.history_write_fences.get(&id)),
+                            Some((_, HistoryWriteScope::Conversations(_)))
+                        )
+                }
+                RuntimeSideEffect::SettleAgentProviderPersistence { work } => {
+                    !self.terminal_prefix.1
+                        && !self.terminal_prefix.2
+                        && self.disjoint_provider_phase(work, Some(&first))
+                }
+                RuntimeSideEffect::PersistReplayEpoch { attempt } => {
+                    let work = attempt.work();
+                    if work.is_memory_only() {
+                        !self.terminal_prefix.1 && !self.terminal_prefix.2
+                    } else {
+                        work.storage_conversation()
+                            .is_some_and(|(store, conversation)| {
+                                self.disjoint_history_after_reuse_refusals(
+                                    &first,
+                                    store,
+                                    conversation,
+                                )
+                            })
+                    }
+                }
+                RuntimeSideEffect::PersistSteeringPresentation {
+                    store, path, entry, ..
+                } => {
+                    let conversation = &entry.conversation_id;
+                    store.presentation_path(conversation).ok().as_ref() == Some(path)
+                        && (self.disjoint_history_after_reuse_refusals(&first, store, conversation)
+                            || (!self.terminal_prefix.1
+                                && !self.terminal_prefix.2
+                                && first.uses_store(store)
+                                && self
+                                    .reuse_quarantined_names
+                                    .contains(&conversation.to_ascii_lowercase())))
+                }
                 RuntimeSideEffect::PersistPresentationEntries {
                     store,
                     path,
@@ -1980,16 +2115,35 @@ impl RuntimeSideEffectRouter {
                             .all(|entry| &entry.conversation_id == conversation)
                         && !self.terminal_prefix.1
                         && first.uses_store(store)
-                        && self
-                            .terminal_receipt_fences
-                            .get(&conversation.to_ascii_lowercase())
-                            .is_none_or(|order| *order >= queued.queue_order)
+                        && (!self.terminal_prefix.2
+                            || self
+                                .terminal_receipt_fences
+                                .get(&conversation.to_ascii_lowercase())
+                                .is_none_or(|order| *order >= queued.queue_order))
                 }
                 _ => false,
             };
             return independent.then_some(index);
         }
         None
+    }
+
+    /// Qualifies a single captured destination behind the entire retired reuse
+    /// refusal prefix. The normal writer still owns issuance and observation.
+    fn disjoint_history_after_reuse_refusals(
+        &self,
+        first: &OrdinaryOwner,
+        store: &crate::storage::transcript::AgentTranscriptStore,
+        conversation: &str,
+    ) -> bool {
+        let name = conversation.to_ascii_lowercase();
+        !self.terminal_prefix.1
+            && !self.terminal_prefix.2
+            && first.uses_store(store)
+            && !store.conversation_uses_shared_namespace(conversation)
+            && !self.reuse_quarantined_names.contains(&name)
+            && !self.parked_transcript_names.contains(&name)
+            && !self.terminal_receipt_fences.contains_key(&name)
     }
 
     fn ordered_writer_can_take(&self, queued: &QueuedPersistence, first: bool) -> bool {
@@ -2004,7 +2158,7 @@ impl RuntimeSideEffectRouter {
                     | RuntimeSideEffect::PersistTrackedAuditLog { .. }
             );
             return self.claimed_transcripts.is_empty()
-                && (self.parked_transcripts.is_empty() || after_terminal_refusal)
+                && (after_terminal_refusal || self.can_pass_reuse_quarantine(queued))
                 && (first || !Self::is_ordered_writer_boundary(queued));
         }
         let Some(conversation) = Self::transcript_mutation_conversation(&queued.effect) else {
@@ -2015,22 +2169,203 @@ impl RuntimeSideEffectRouter {
         // predecessor just because the queued append has a different name.
         first
             && !self
-                .parked_transcript_names
+                .reuse_quarantined_names
                 .contains(&conversation.to_ascii_lowercase())
             && !self
-                .parked_transcripts
-                .first_key_value()
-                .is_some_and(|(&id, _)| {
+                .parked_transcript_names
+                .contains(&conversation.to_ascii_lowercase())
+            && self.parked_transcripts.iter().all(|(&id, claim)| {
+                if claim
+                    .attempt
+                    .as_ref()
+                    .is_some_and(|attempt| attempt.no_replay)
+                {
+                    OrdinaryOwner::serial_destination(&queued.effect).is_some_and(|next| {
+                        OrdinaryOwner::refused(&claim.effect)
+                            .is_some_and(|old| old.same_store(&next))
+                    })
+                } else {
                     queued
                         .recovered_claim
-                        .is_none_or(|recovered| id < recovered)
-                })
+                        .is_some_and(|recovered| id >= recovered)
+                }
+            })
             && !self.claimed_transcripts.iter().any(|claim| {
                 Some(claim.id) != queued.recovered_claim
                     && (queued.recovered_claim.is_none_or(|id| claim.id < id)
                         || Self::transcript_mutation_conversation(&claim.effect)
                             .is_some_and(|old| old.eq_ignore_ascii_case(conversation)))
             })
+    }
+
+    /// Copies newly installed deny-only fences before another writer offer.
+    pub(super) fn refresh_reuse_quarantine(
+        &mut self,
+        service: &crate::runtime::RuntimeSessionService,
+    ) {
+        let before = self.reuse_quarantined_names.len();
+        self.reuse_quarantined_names
+            .extend(service.reuse_quarantined_conversations().cloned());
+        if before != self.reuse_quarantined_names.len() {
+            self.parallel_append_scan = Default::default();
+            // These descriptors have returned from receipt admission but have
+            // never been offered for RAW publication. Do not move or consume
+            // an already-issued claim, including a recovered append offer.
+            for queued in &mut self.persistence {
+                if queued.receipt_held
+                    || queued.recovered_claim.is_some()
+                    || queued.claim_id.is_none()
+                {
+                    continue;
+                }
+                let Some(owner) = OrdinaryOwner::refused(&queued.effect) else {
+                    continue;
+                };
+                let name = owner.folded_conversation();
+                if self.reuse_quarantined_names.contains(name) {
+                    queued.receipt_held = true;
+                    queued.receipt = None;
+                    queued.receipt_terminal_refusal = true;
+                    queued.receipt_reuse_quarantine = true;
+                    self.terminal_prefix = Default::default();
+                    self.terminal_receipt_fences
+                        .entry(name.to_owned())
+                        .and_modify(|first| *first = (*first).min(queued.queue_order))
+                        .or_insert(queued.queue_order);
+                }
+            }
+        }
+    }
+
+    /// Retired reuse claims fence their own history, not an independently
+    /// qualified destination. Shared and unclassified work remains ordered.
+    fn can_pass_reuse_quarantine(&self, queued: &QueuedPersistence) -> bool {
+        if self.parked_transcripts.is_empty() {
+            return true;
+        }
+        if !self.parked_transcripts.values().all(|claim| {
+            claim
+                .attempt
+                .as_ref()
+                .is_some_and(|attempt| attempt.no_replay)
+        }) {
+            return false;
+        }
+        match &queued.effect {
+            RuntimeSideEffect::PersistPromptHistory { .. }
+            | RuntimeSideEffect::PersistCommandPromptHistory { .. }
+            | RuntimeSideEffect::PersistRegistry { .. }
+            | RuntimeSideEffect::PersistConfig { .. }
+            | RuntimeSideEffect::PersistExternalSourceRenewal { .. }
+            | RuntimeSideEffect::PersistTokenUsage { .. } => true,
+            RuntimeSideEffect::PersistSessionArchive {
+                conversation_id, ..
+            } if self
+                .reuse_quarantined_names
+                .contains(&conversation_id.to_ascii_lowercase()) =>
+            {
+                true
+            }
+            RuntimeSideEffect::PersistAgentSessionMetadata { store, .. } => {
+                matches!(
+                    queued
+                        .history_write_id
+                        .and_then(|id| self.history_write_fences.get(&id)),
+                    Some((_, HistoryWriteScope::Conversations(_)))
+                ) && self.parked_transcripts.values().all(|claim| {
+                    OrdinaryOwner::refused(&claim.effect)
+                        .is_some_and(|owner| owner.uses_store(store))
+                })
+            }
+            RuntimeSideEffect::SettleAgentProviderPersistence { work } => {
+                self.disjoint_provider_phase(work, None)
+            }
+            RuntimeSideEffect::PersistReplayEpoch { attempt }
+                if attempt.work().is_memory_only() =>
+            {
+                true
+            }
+            RuntimeSideEffect::PersistSteeringPresentation { entry, .. }
+                if self
+                    .reuse_quarantined_names
+                    .contains(&entry.conversation_id.to_ascii_lowercase()) =>
+            {
+                true
+            }
+            RuntimeSideEffect::PersistPresentationEntries { entries, .. }
+                if entries.first().is_some_and(|entry| {
+                    self.parked_transcript_names
+                        .contains(&entry.conversation_id.to_ascii_lowercase())
+                }) =>
+            {
+                true
+            }
+            _ => match queued
+                .history_write_id
+                .and_then(|id| self.history_write_fences.get(&id))
+            {
+                Some((_, HistoryWriteScope::Conversation(name))) => !self
+                    .parked_transcript_names
+                    .contains(&name.to_ascii_lowercase()),
+                Some((_, HistoryWriteScope::Conversations(names))) => {
+                    self.parked_transcript_names.is_disjoint(names)
+                }
+                _ => false,
+            },
+        }
+    }
+
+    /// Worker-local SQLite and fork inputs can cross a retired quarantine in
+    /// writer order. A fork must qualify the captured source, which may be a
+    /// different conversation from the owner of the provider turn.
+    fn disjoint_provider_phase(
+        &self,
+        work: &crate::runtime::RuntimeAgentProviderPersistenceWork,
+        refusal: Option<&OrdinaryOwner>,
+    ) -> bool {
+        let unfenced = |name: &str| {
+            let name = name.to_ascii_lowercase();
+            !self.reuse_quarantined_names.contains(&name)
+                && !self.parked_transcript_names.contains(&name)
+                && !self.terminal_receipt_fences.contains_key(&name)
+        };
+        let disjoint_storage = |store: &crate::storage::transcript::AgentTranscriptStore,
+                                name: &str| {
+            unfenced(name)
+                && !store.conversation_uses_shared_namespace(name)
+                && refusal.is_none_or(|owner| owner.uses_store(store))
+                && self.parked_transcripts.values().all(|claim| {
+                    OrdinaryOwner::refused(&claim.effect)
+                        .is_some_and(|owner| owner.uses_store(store))
+                })
+        };
+        if !unfenced(&work.turn.conversation_id) || work.bookkeeping_read.is_some() {
+            return false;
+        }
+        if work.is_actor_phase() {
+            return work.is_metadata_phase()
+                && work.budget_claim.is_some()
+                && (work.issuance.fork_spawn_route().is_some_and(|route| {
+                    disjoint_storage(&route.store, &work.turn.conversation_id)
+                        && route
+                            .source
+                            .as_deref()
+                            .is_none_or(|source| disjoint_storage(&route.store, source))
+                        && disjoint_storage(&route.store, &route.child)
+                }) || work.issuance.local_metadata_route().is_some_and(|route| {
+                    work.execution
+                        .response
+                        .action_batch
+                        .as_ref()
+                        .is_some_and(|batch| {
+                            batch.actions.iter().any(|action| route.matches(action))
+                        })
+                }));
+        }
+        work.fork_read
+            .as_ref()
+            .and_then(|fork| fork.read.storage_source())
+            .is_none_or(|(store, source)| disjoint_storage(store, source))
     }
 
     fn drain_persistence_claims_inner(
@@ -2280,6 +2615,11 @@ impl RuntimeSideEffectRouter {
     pub(super) fn final_writer_drain_ready(&self) -> crate::Result<bool> {
         if !self.transcript_receipt_dispatches.is_empty()
             || !self.unscheduled_transcript_receipts.is_empty()
+            || self.claimed_transcripts.iter().any(|claim| {
+                !claim.blocked && claim.attempt.as_ref().is_some_and(|attempt| {
+                    attempt.no_replay && !attempt.observed && attempt.physical.strong_count() == 0
+                })
+            })
             // A lost history result blocks both probes. A cursor cannot
             // make progress past that claim, so report it below instead.
             || (self.claimed_history_writes.is_empty()
@@ -2382,6 +2722,9 @@ impl RuntimeSideEffectRouter {
             if self
                 .parked_transcript_names
                 .contains(owner.folded_conversation())
+                || self
+                    .reuse_quarantined_names
+                    .contains(owner.folded_conversation())
                 || self
                     .terminal_receipt_fences
                     .get(owner.folded_conversation())
@@ -2534,9 +2877,46 @@ impl RuntimeSideEffectRouter {
                         _ => unreachable!("history write id belongs to a fenced effect"),
                     };
                     let custody = presentation_batch.as_ref().map_or_else(
-                        || Arc::new(HistoryWriteCustody::default()),
+                        || {
+                            let checkpoint_protected =
+                                if matches!(owner, HistoryWriteOwner::Metadata(..)) {
+                                    let mut protected = self.parked_transcript_names.clone();
+                                    protected.extend(self.reuse_quarantined_names.iter().cloned());
+                                    protected.extend(
+                                        self.terminal_receipt_fences
+                                            .iter()
+                                            .filter(|&(_, order)| *order < queued.queue_order)
+                                            .map(|(name, _)| name.clone()),
+                                    );
+                                    protected
+                                } else {
+                                    BTreeSet::new()
+                                };
+                            Arc::new(HistoryWriteCustody {
+                                checkpoint_protected,
+                                reuse_archive_refused: matches!(&owner, HistoryWriteOwner::Archive(name, _)
+                                    if self.reuse_quarantined_names.contains(&name.to_ascii_lowercase())),
+                                ..Default::default()
+                            })
+                        },
                         |(_, _, _, custody)| custody.clone(),
                     );
+                    if let HistoryWriteOwner::Presentation(conversation, ..)
+                    | HistoryWriteOwner::Steering(conversation, ..) = &owner
+                    {
+                        let name = conversation.to_ascii_lowercase();
+                        if self.reuse_quarantined_names.contains(&name)
+                            || (matches!(owner, HistoryWriteOwner::Presentation(..))
+                                && (self.parked_transcript_names.contains(&name)
+                                    || self.terminal_receipt_fences.get(&name).is_some_and(|order| {
+                                        *order < queued.queue_order && !self.terminal_prefix.2
+                                    })))
+                        {
+                            custody
+                                .reuse_presentation_refused
+                                .store(true, Ordering::Release);
+                        }
+                    }
                     let original = Box::new(queued.clone());
                     let original = if matches!(owner, HistoryWriteOwner::ReplayEpoch(..)) {
                         *custody
@@ -2558,6 +2938,7 @@ impl RuntimeSideEffectRouter {
                         receipt: None,
                         parallel: false,
                         history: Some(custody.clone()),
+                        no_replay: false,
                     };
                     self.claimed_history_writes.insert(
                         claim_id,
@@ -2584,11 +2965,15 @@ impl RuntimeSideEffectRouter {
                             receipt: claim.receipt.clone(),
                             parallel,
                             history: None,
+                            no_replay: false,
                         };
                         claim.attempt = Some(TranscriptWriteAttemptState {
                             occurrence: token.occurrence.clone(),
                             physical: std::sync::Arc::downgrade(&token.physical),
                             observed: false,
+                            offered_at: tokio::time::Instant::now(),
+                            verification: None,
+                            no_replay: false,
                             parallel,
                             final_drain: false,
                         });
@@ -2912,7 +3297,7 @@ impl RuntimeSideEffectRouter {
                 .position(|later| later.queue_order > queued.queue_order)
                 .unwrap_or(self.persistence.len());
             self.persistence.insert(position, queued);
-            self.terminal_prefix = (0, false);
+            self.terminal_prefix = Default::default();
             self.bookkeeping_writer_cursor = 0;
             self.bookkeeping_reader_cursor = 0;
             self.parallel_append_scan = Default::default();
@@ -2921,11 +3306,134 @@ impl RuntimeSideEffectRouter {
         outcomes.into_iter().map(|(_, event)| event).collect()
     }
 
+    /// After physical retirement, verify only exact reuse archive receipts.
+    /// One bounded verifier per occurrence; it has no append authority. A normal
+    /// acknowledgement can win the race without waiting for the verifier.
+    pub(super) fn reconcile_reuse_archive_claims(
+        &mut self,
+        service: &crate::runtime::RuntimeSessionService,
+    ) -> Vec<PersistenceEvent> {
+        let mut outcomes = Vec::new();
+        for claim in &mut self.claimed_transcripts {
+            let RuntimeSideEffect::PersistTranscriptEntries { store, path, batch } = &claim.effect
+            else {
+                continue;
+            };
+            let Some(attempt) = &mut claim.attempt else {
+                continue;
+            };
+            if claim.blocked
+                || attempt.observed
+                || attempt.physical.strong_count() != 0
+                || !service.is_reuse_archive_append(store, path, batch)
+            {
+                continue;
+            }
+            if let Some((deadline, task)) = &mut attempt.verification {
+                let verified = if tokio::time::Instant::now() >= *deadline {
+                    false
+                } else {
+                    match task.try_recv() {
+                        Ok(verified) => verified,
+                        Err(tokio::sync::oneshot::error::TryRecvError::Empty) => continue,
+                        Err(tokio::sync::oneshot::error::TryRecvError::Closed) => false,
+                    }
+                };
+                outcomes.push(PersistenceEvent::TranscriptClaim {
+                    claim_id: claim.id,
+                    attempt: Some(attempt.occurrence.clone()),
+                    outcome: Box::new(Self::reuse_archive_verification_outcome(
+                        path.clone(),
+                        batch.clone(),
+                        verified,
+                    )),
+                });
+            } else if attempt.offered_at.elapsed() >= std::time::Duration::from_secs(2) {
+                let (store, batch, selection, id) = (
+                    store.clone(),
+                    batch.clone(),
+                    claim
+                        .receipt
+                        .as_ref()
+                        .map(|receipt| receipt.selection.clone()),
+                    claim.id,
+                );
+                let (send, receive) = tokio::sync::oneshot::channel();
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                attempt.verification = Some((deadline, receive));
+                tokio::task::spawn_blocking(move || {
+                    // Verification owns the original selection, not its writer permit.
+                    let verified = selection.is_some_and(|selection| {
+                        for delay_ms in [10, 50, 200, 0] {
+                            if send.is_closed() || tokio::time::Instant::now() >= deadline {
+                                return false;
+                            }
+                            match store.verify_retired_ordinary_receipt(&batch, id, &selection) {
+                                Ok(()) => return true,
+                                Err(error)
+                                    if delay_ms != 0
+                                        && error.io_kind()
+                                            == Some(std::io::ErrorKind::WouldBlock) =>
+                                {
+                                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                                }
+                                Err(_) => return false,
+                            }
+                        }
+                        false
+                    });
+                    let _ = send.send(verified);
+                });
+            }
+        }
+        outcomes
+    }
+
+    /// Build only the original claim's acknowledgement, never a writer offer.
+    fn reuse_archive_verification_outcome(
+        path: std::path::PathBuf,
+        batch: crate::storage::transcript::TranscriptAppendBatch,
+        verified: bool,
+    ) -> PersistenceEvent {
+        let conversation_id = batch.conversation_id().to_owned();
+        let first_sequence = batch.first_sequence();
+        if verified {
+            PersistenceEvent::TranscriptCompleted {
+                conversation_id,
+                first_sequence,
+                batch,
+                path,
+                bytes: 0,
+            }
+        } else {
+            PersistenceEvent::TranscriptFailed {
+                conversation_id, first_sequence, batch, path,
+                error: "original reuse archive receipt could not be verified; start a fresh conversation".into(),
+                evidence: Some(TranscriptWriteFailureEvidence::JoinUncertain),
+                retryable: false,
+            }
+        }
+    }
+
     /// Restores claimed transcript writes ahead of later queued work after a
     /// persistence worker is known to have stopped. The store checks any
     /// committed prefix under its conversation lock before writing again.
     pub(super) fn recover_claimed_transcripts(&mut self) -> usize {
         self.requeue_claimed_transcripts(None)
+    }
+
+    /// Marks the matching original dispatch before it leaves actor ownership.
+    pub(super) fn prohibit_append_replay(&mut self, offer: &mut TranscriptWriteAttempt) {
+        if let Some(attempt) = self
+            .claimed_transcripts
+            .iter_mut()
+            .find(|claim| claim.id == offer.claim_id)
+            .and_then(|claim| claim.attempt.as_mut())
+            .filter(|attempt| Arc::ptr_eq(&attempt.occurrence, &offer.occurrence))
+        {
+            attempt.no_replay = true;
+            offer.no_replay = true;
+        }
     }
 
     /// Retries one completed attempt without disturbing other physical workers.
@@ -2990,7 +3498,13 @@ impl RuntimeSideEffectRouter {
     fn requeue_claimed_transcripts(&mut self, only_id: Option<u64>) -> usize {
         let mut count = 0;
         for claim in self.claimed_transcripts.iter_mut().rev() {
-            if claim.blocked || only_id.is_some_and(|id| claim.id != id) {
+            if claim.blocked
+                || only_id.is_some_and(|id| claim.id != id)
+                || claim
+                    .attempt
+                    .as_ref()
+                    .is_some_and(|attempt| attempt.no_replay)
+            {
                 continue;
             }
             if let Some(attempt) = &mut claim.attempt {
@@ -3025,6 +3539,7 @@ impl RuntimeSideEffectRouter {
                         receipt_held: false,
                         receipt_failed: false,
                         receipt_terminal_refusal: false,
+                        receipt_reuse_quarantine: false,
                         receipt: None,
                         direct_submission: false,
                         receipt_recovery_requested: true,
@@ -3032,7 +3547,7 @@ impl RuntimeSideEffectRouter {
                 );
                 self.bookkeeping_writer_cursor = 0;
                 self.bookkeeping_reader_cursor = 0;
-                self.terminal_prefix = (0, false);
+                self.terminal_prefix = Default::default();
                 self.parallel_append_scan = Default::default();
                 count += 1;
             }
@@ -3148,6 +3663,38 @@ impl RuntimeSideEffectRouter {
                 self.parked_transcripts.insert(id, claim);
             }
         }
+        self.parallel_append_scan = Default::default();
+        self.remove_recovered_persistence(id);
+    }
+
+    /// Quarantines a reuse append after authenticated physical retirement.
+    /// Its original effect and alias fence remain parked, including when RAW
+    /// may have changed. Parking here is not a pre-RAW refusal classification.
+    pub(super) fn quarantine_reuse_archive_claim(&mut self, id: u64) {
+        let Some(position) = self.claimed_transcripts.iter().position(|claim| {
+            claim.id == id
+                && claim
+                    .attempt
+                    .as_ref()
+                    .is_some_and(|attempt| attempt.observed && attempt.physical.strong_count() == 0)
+        }) else {
+            return;
+        };
+        let Some(owner) = OrdinaryOwner::refused(&self.claimed_transcripts[position].effect) else {
+            return;
+        };
+        let mut claim = self
+            .claimed_transcripts
+            .remove(position)
+            .expect("located reuse claim");
+        claim.blocked = true;
+        claim.receipt = None;
+        if let Some(attempt) = claim.attempt.as_mut() {
+            attempt.verification = None;
+        }
+        self.parked_transcript_names
+            .insert(owner.folded_conversation().to_owned());
+        self.parked_transcripts.insert(id, claim);
         self.parallel_append_scan = Default::default();
         self.remove_recovered_persistence(id);
     }

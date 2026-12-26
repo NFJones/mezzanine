@@ -81,6 +81,16 @@ async fn case(ephemeral: bool) -> Case {
 }
 
 async fn case_with_mode(ephemeral: bool, raw: bool) -> Case {
+    case_with_fence(ephemeral, raw, None).await
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ReuseFence {
+    TerminalReceipt,
+    ParkedAppend,
+}
+
+async fn case_with_fence(ephemeral: bool, raw: bool, fence: Option<ReuseFence>) -> Case {
     let (fixture, mut service, primary) = setup_with_mode(raw);
     if ephemeral {
         let frozen = service.freeze_agent_replay_history("%1").unwrap().unwrap();
@@ -141,6 +151,63 @@ async fn case_with_mode(ephemeral: bool, raw: bool) -> Case {
     let (handle, mut actor) =
         AsyncRuntimeSessionActor::new(service, AsyncRuntimeActorConfig::default()).unwrap();
     settle_startup_retention(&mut actor, CONVERSATION).await;
+    if let Some(fence) = fence {
+        settle_replay_prerequisite_writes(&mut actor).await;
+        let (claim, batch, path) =
+            queue_replay_fence_append(&mut actor, &fixture.store, "fenced-reuse").await;
+        match fence {
+            ReuseFence::TerminalReceipt => {
+                actor
+                    .side_effect_routes
+                    .retain_reuse_receipt_quarantine(claim);
+                assert!(!path.exists());
+            }
+            ReuseFence::ParkedAppend => {
+                let (effect, attempt) = actor
+                    .drain_persistence_attempts(1, false, true)
+                    .unwrap()
+                    .pop()
+                    .unwrap();
+                let RuntimeSideEffect::PersistTranscriptEntries { store, path, batch } = effect
+                else {
+                    panic!("expected original append ahead of replay");
+                };
+                let mut attempt = attempt.unwrap();
+                actor
+                    .side_effect_routes
+                    .prohibit_append_replay(&mut attempt);
+                assert_eq!(attempt.claim_id, claim);
+                let occurrence = attempt.occurrence.clone();
+                let outcome = Box::pin(
+                    crate::host::async_runtime::side_effects::execute_ordinary_append(
+                        store,
+                        path,
+                        batch,
+                        Some(attempt),
+                    ),
+                )
+                .await;
+                assert!(
+                    matches!(&outcome, PersistenceEvent::TranscriptClaim { outcome, .. }
+                    if matches!(outcome.as_ref(), PersistenceEvent::TranscriptCompleted { .. }))
+                );
+                assert!(
+                    actor
+                        .side_effect_routes
+                        .observe_transcript_attempt(claim, Some(&occurrence))
+                );
+                actor
+                    .side_effect_routes
+                    .quarantine_reuse_archive_claim(claim);
+            }
+        }
+        assert!(
+            actor
+                .side_effect_routes
+                .retains_transcript_claim_for_tests(&batch, &path)
+                || matches!(fence, ReuseFence::TerminalReceipt)
+        );
+    }
     let effects = actor.pending_provider_dispatch_side_effects().unwrap();
     actor.admit_committed_side_effects(effects).unwrap();
     let offered = actor
@@ -284,18 +351,31 @@ pub(super) async fn settle_startup_retention(actor: &mut AsyncRuntimeSessionActo
 /// settling presentation and checkpoint effects already ahead of it.
 pub(super) async fn settle_replay_prerequisite_writes(actor: &mut AsyncRuntimeSessionActor) {
     for _ in 0..64 {
+        let head = actor
+            .side_effect_routes
+            .first_nonrefused_persistence_for_tests();
+        let is_metadata = matches!(
+            head,
+            Some(RuntimeSideEffect::PersistAgentSessionMetadata { .. })
+        );
         if !matches!(
-            actor
-                .side_effect_routes
-                .inspect_queued_persistence_for_tests(1)
-                .as_slice(),
-            [RuntimeSideEffect::PersistAgentSessionMetadata { .. }
-                | RuntimeSideEffect::PersistPresentationEntries { .. }]
+            head,
+            Some(
+                RuntimeSideEffect::PersistAgentSessionMetadata { .. }
+                    | RuntimeSideEffect::PersistPresentationEntries { .. }
+            )
         ) {
             return;
         }
         let mut offers = actor.drain_persistence_attempts(1, false, true).unwrap();
-        let (effect, attempt) = offers.pop().expect("eligible replay prerequisite write");
+        let (effect, attempt) = offers.pop().unwrap_or_else(|| {
+            let kind = if is_metadata {
+                "metadata checkpoint"
+            } else {
+                "presentation append"
+            };
+            panic!("expected eligible replay prerequisite write: {kind}");
+        });
         let attempt = attempt.expect("prerequisite writer witness");
         let outcome = match effect {
             RuntimeSideEffect::PersistAgentSessionMetadata {
@@ -307,15 +387,16 @@ pub(super) async fn settle_replay_prerequisite_writes(actor: &mut AsyncRuntimeSe
             } => {
                 let path = store.agent_session_metadata_checkpoint_file(&mezzanine_session_id);
                 let count = records.len();
-                let session = mezzanine_session_id.clone();
-                let physical = attempt.physical;
-                let bytes = tokio::task::spawn_blocking(move || {
-                    let _physical = physical;
-                    store.save_agent_session_metadata_checkpoint(&session, &records)
-                })
-                .await
-                .unwrap()
-                .unwrap();
+                let bytes =
+                    crate::host::async_runtime::side_effects::persist_agent_session_metadata(
+                        store,
+                        mezzanine_session_id.clone(),
+                        records,
+                        attempt.physical,
+                        attempt.history,
+                    )
+                    .await
+                    .unwrap();
                 PersistenceEvent::AgentSessionMetadataCompleted {
                     mezzanine_session_id,
                     generation,
@@ -333,16 +414,29 @@ pub(super) async fn settle_replay_prerequisite_writes(actor: &mut AsyncRuntimeSe
             } => {
                 let conversation_id = entries.first().unwrap().conversation_id.clone();
                 assert_eq!(store.presentation_path(&conversation_id).unwrap(), path);
-                let bytes = store
-                    .append_presentation_many_guarded_async(&entries, Some(attempt.physical))
-                    .await
-                    .unwrap();
-                PersistenceEvent::PresentationCompleted {
-                    conversation_id,
-                    path,
-                    attempts: vec![presentation_attempt],
-                    entries: entries.len(),
-                    bytes,
+                if let Some(outcome) =
+                    crate::host::async_runtime::side_effects::refuse_quarantined_presentation(
+                        attempt.history.as_deref(),
+                        &conversation_id,
+                        &path,
+                        &[presentation_attempt],
+                        entries.len(),
+                    )
+                {
+                    drop(attempt.physical);
+                    outcome
+                } else {
+                    let bytes = store
+                        .append_presentation_many_guarded_async(&entries, Some(attempt.physical))
+                        .await
+                        .unwrap();
+                    PersistenceEvent::PresentationCompleted {
+                        conversation_id,
+                        path,
+                        attempts: vec![presentation_attempt],
+                        entries: entries.len(),
+                        bytes,
+                    }
                 }
             }
             _ => unreachable!("ordered queue head changed before the drain"),
@@ -565,6 +659,133 @@ async fn async_raw_tail_publication_routes_and_recovers_lost_callback() {
             assert!(reopened.head().is_none());
             assert_eq!(reopened.context().chronology(), after.chronology());
         }
+    }
+}
+
+/// Real journal admission; the caller controls only which subsequent writer
+/// occurrence or refusal the router retains for the test.
+async fn queue_replay_fence_append(
+    actor: &mut AsyncRuntimeSessionActor,
+    store: &crate::storage::transcript::AgentTranscriptStore,
+    conversation: &str,
+) -> (
+    u64,
+    crate::storage::transcript::TranscriptAppendBatch,
+    std::path::PathBuf,
+) {
+    let batch = crate::storage::transcript::TranscriptAppendBatch::owned_rows(vec![
+        mez_agent::TranscriptEntry {
+            conversation_id: conversation.into(),
+            sequence: 1,
+            created_at_unix_seconds: 1,
+            role: mez_agent::TranscriptRole::User,
+            turn_id: "replay-fence-fixture".into(),
+            agent_id: "agent-%2".into(),
+            pane_id: "%2".into(),
+            content: conversation.into(),
+        },
+    ])
+    .unwrap();
+    let path = store.transcript_path(conversation).unwrap();
+    let (reply, result) = tokio::sync::oneshot::channel();
+    Box::pin(
+        actor.handle_request(AsyncRuntimeRequest::QueueRuntimeSideEffects {
+            side_effects: vec![RuntimeSideEffect::PersistTranscriptEntries {
+                store: store.clone(),
+                path: path.clone(),
+                batch: batch.clone(),
+            }],
+            reply,
+        }),
+    )
+    .await;
+    let claim = actor.side_effect_routes.next_transcript_claim_id();
+    let completion = super::completion_source_handoff::next_completion(actor).await;
+    assert!(
+        matches!(&completion, AsyncRuntimeRequest::CompleteTranscriptReceipts { results, .. }
+        if results.len() == 1 && results[0].0 == claim && results[0].1.is_ok())
+    );
+    Box::pin(actor.handle_request(completion)).await;
+    assert_eq!(result.await.unwrap().unwrap(), 1);
+    (claim, batch, path)
+}
+
+/// The original in-memory projection needs no storage target, not even when
+/// another conversation's receipt or physically retired append remains
+/// quarantined. The ordered lane must still offer the following durable write.
+#[tokio::test(flavor = "current_thread")]
+async fn memory_only_raw_replay_and_durable_append_pass_reuse_fences() {
+    for fence in [ReuseFence::TerminalReceipt, ReuseFence::ParkedAppend] {
+        let mut case = Box::pin(case_with_fence(true, true, Some(fence))).await;
+        settle_replay_prerequisite_writes(&mut case.actor).await;
+        let (effect, witness) = case
+            .actor
+            .drain_persistence_attempts(1, false, true)
+            .unwrap()
+            .pop()
+            .unwrap_or_else(|| panic!("NoStore publication stuck behind {fence:?}"));
+        let RuntimeSideEffect::PersistReplayEpoch { attempt } = effect else {
+            panic!("expected original NoStore publication behind {fence:?}");
+        };
+        assert!(attempt.work().is_memory_only());
+        let completion =
+            tokio::task::spawn_blocking(move || PublicationOffer(attempt, witness).execute())
+                .await
+                .unwrap();
+        assert!(completion.error().is_none(), "{:?}", completion.error());
+        deliver(&mut case, completion).await;
+        assert!(!case.actor.service.agent_is_compacting("%1"));
+        assert!(!case.fixture.store.root().join(&case.conversation).exists());
+
+        let healthy = "healthy-after-memory-replay";
+        let (_, expected, path) = Box::pin(queue_replay_fence_append(
+            &mut case.actor,
+            &case.fixture.store,
+            healthy,
+        ))
+        .await;
+        let (effect, attempt) = case
+            .actor
+            .drain_persistence_attempts(1, false, true)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let RuntimeSideEffect::PersistTranscriptEntries {
+            store,
+            path: offered_path,
+            batch,
+        } = effect
+        else {
+            panic!("expected durable successor in ordered lane behind {fence:?}");
+        };
+        assert_eq!(path, offered_path);
+        assert!(batch.shares_ordinary_proposal(&expected));
+        let outcome = Box::pin(
+            crate::host::async_runtime::side_effects::execute_ordinary_append(
+                store,
+                offered_path,
+                batch,
+                attempt,
+            ),
+        )
+        .await;
+        Box::pin(
+            case.actor
+                .apply_runtime_event(RuntimeEvent::Persistence(outcome)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            case.fixture.store.inspect(healthy).unwrap(),
+            expected.entries()
+        );
+        assert!(
+            !case
+                .fixture
+                .store
+                .has_unsettled_append_receipts(healthy)
+                .unwrap()
+        );
     }
 }
 

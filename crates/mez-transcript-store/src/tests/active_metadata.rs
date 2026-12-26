@@ -10,6 +10,63 @@ mod budget;
 mod native_binding;
 mod ownership;
 
+/// A checkpoint is still one publication when history is quarantined. It may
+/// carry forward the protected binding but must refuse a missing sidecar capture
+/// without replacing the last authoritative checkpoint.
+#[test]
+fn active_metadata_checkpoint_preserves_quarantined_history() {
+    let store = AgentTranscriptStore::new(temp_root("active-metadata-quarantine"));
+    let a = agent_session_metadata("$scope", "protected-conversation");
+    let mut b = agent_session_metadata("$scope", "healthy-conversation");
+    b.pane_id = "%2".into();
+    let protected = [a.conversation_id.clone()].into_iter().collect();
+    store
+        .save_agent_session_metadata_checkpoint("$scope", std::slice::from_ref(&a))
+        .unwrap();
+
+    let lease = store.acquire_conversation_lock(&a.conversation_id).unwrap();
+    let contended = store
+        .save_agent_session_metadata_checkpoint_preserving_history(
+            "$scope",
+            &[a.clone(), b.clone()],
+            &protected,
+        )
+        .unwrap_err();
+    assert_eq!(contended.io_kind(), Some(std::io::ErrorKind::WouldBlock));
+    drop(lease);
+
+    let mut needs_capture = a.clone();
+    needs_capture.primary_display_name = Some("Protected".into());
+    let error = store
+        .save_agent_session_metadata_checkpoint_preserving_history(
+            "$scope",
+            &[needs_capture, b.clone()],
+            &protected,
+        )
+        .unwrap_err();
+    assert!(error.message().contains("quarantined conversation sidecar"));
+    assert_eq!(
+        store
+            .load_agent_session_metadata("$scope")
+            .unwrap()
+            .as_slice(),
+        std::slice::from_ref(&a)
+    );
+
+    let records = [a, b];
+    assert_eq!(
+        store
+            .save_agent_session_metadata_checkpoint_preserving_history(
+                "$scope", &records, &protected
+            )
+            .unwrap(),
+        records.len()
+    );
+    let loaded = store.load_agent_session_metadata("$scope").unwrap();
+    assert_eq!(loaded.len(), records.len());
+    assert!(records.iter().all(|record| loaded.contains(record)));
+}
+
 /// Namespace creation and an AlreadyExists retry both require the parent sync
 /// barrier before any empty/nonempty checkpoint can be acknowledged. Failure
 /// after mkdir leaves no authoritative checkpoint; exact retry remains possible.

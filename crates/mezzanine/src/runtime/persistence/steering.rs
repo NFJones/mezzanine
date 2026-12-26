@@ -79,7 +79,11 @@ impl RuntimePersistenceComponent {
         if *current != generation || expected != path {
             return false;
         }
-        let retry = !success && *retry_attempt == 0;
+        let retry = !success
+            && *retry_attempt == 0
+            && !self
+                .reuse_quarantined_conversations()
+                .any(|name| name.eq_ignore_ascii_case(conversation));
         if success {
             self.steering_presentation_writes.remove(&key);
         } else if retry {

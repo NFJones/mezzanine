@@ -973,6 +973,8 @@ pub(crate) struct RuntimeAgentProviderPersistenceOwner {
     pub(crate) budget_claim: Option<crate::runtime::RuntimeBudgetEffectClaim>,
     /// Original unissued work, not a regenerated execution or another queue.
     pub(crate) budget_work: Option<Box<RuntimeAgentProviderPersistenceWork>>,
+    /// Original reuse worker descriptor. Custody cannot reissue it.
+    pub(crate) reuse_settlement_work: Option<Box<RuntimeAgentProviderPersistenceWork>>,
     pub(crate) budget_reoffer_queued: bool,
     pub(crate) budget_retry_after: Option<std::time::Instant>,
     /// Positive numeric denial for this exact unissued phase, not reader loss.
@@ -1022,6 +1024,11 @@ struct ProviderPersistenceTiming {
     retired: std::sync::atomic::AtomicBool,
     reader_stop: std::sync::OnceLock<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     independent_read: std::sync::OnceLock<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    terminal_read: std::sync::OnceLock<(Vec<mez_agent::TranscriptEntry>, u64)>,
+    fork_spawn_route: std::sync::OnceLock<RuntimeForkSpawnRoute>,
+    local_metadata_route: std::sync::OnceLock<RuntimeLocalMetadataRoute>,
+    #[cfg(test)]
+    fork_gate: std::sync::Mutex<Option<crate::runtime::control::OrderedForkTestGate>>,
 }
 
 impl Default for ProviderPersistenceTiming {
@@ -1033,11 +1040,99 @@ impl Default for ProviderPersistenceTiming {
             retired: Default::default(),
             reader_stop: Default::default(),
             independent_read: Default::default(),
+            terminal_read: Default::default(),
+            fork_spawn_route: Default::default(),
+            local_metadata_route: Default::default(),
+            #[cfg(test)]
+            fork_gate: Default::default(),
+        }
+    }
+}
+
+/// Storage scope of one prepared actor-owned fork spawn. This does not carry
+/// the checked snapshot or the one-use budget permit.
+#[derive(Debug, Clone)]
+pub(crate) struct RuntimeForkSpawnRoute {
+    pub(crate) store: crate::storage::transcript::AgentTranscriptStore,
+    pub(crate) source: Option<String>,
+    pub(crate) child: String,
+    pub(crate) action_id: String,
+}
+
+/// Exact next actor occurrence that needs no transcript read or mutation.
+#[derive(Debug)]
+pub(crate) enum RuntimeLocalMetadataRoute {
+    Lookup(String),
+    ForkReadRefused(String),
+}
+
+impl RuntimeLocalMetadataRoute {
+    /// Validates the action in the immutable response descriptor.
+    pub(crate) fn matches(&self, action: &mez_agent::AgentAction) -> bool {
+        use mez_agent::AgentActionPayload as Payload;
+        match self {
+            Self::Lookup(id) => {
+                action.id == *id
+                    && matches!(
+                        action.payload,
+                        Payload::ListAgents { .. }
+                            | Payload::McpServerSearch { .. }
+                            | Payload::McpServerGet { .. }
+                            | Payload::RequestSkills
+                            | Payload::CallSkill { .. }
+                    )
+            }
+            Self::ForkReadRefused(id) => {
+                action.id == *id
+                    && matches!(
+                        action.payload,
+                        Payload::SpawnAgent {
+                            session_mode: Some(mez_agent::SubagentSessionMode::Fork),
+                            ..
+                        }
+                    )
+            }
         }
     }
 }
 
 impl RuntimeProviderPersistenceIssuance {
+    /// Installs one pair of blocking holds for this original fork publication.
+    #[cfg(test)]
+    pub(crate) fn hold_ordered_fork_for_tests(
+        &self,
+        gate: crate::runtime::control::OrderedForkTestGate,
+    ) {
+        assert!(self.unclaimed() && self.1.fork_gate.lock().unwrap().replace(gate).is_none());
+    }
+
+    #[cfg(test)]
+    pub(super) fn take_ordered_fork_gate(
+        &self,
+    ) -> Option<crate::runtime::control::OrderedForkTestGate> {
+        self.1.fork_gate.lock().unwrap().take()
+    }
+
+    /// Sets the ordered writer's routing scope before this phase is queued.
+    pub(super) fn bind_fork_spawn_route(&self, route: RuntimeForkSpawnRoute) {
+        let _ = self.1.fork_spawn_route.set(route);
+    }
+
+    /// Returns descriptive scope only; issuance remains actor-owned.
+    pub(crate) fn fork_spawn_route(&self) -> Option<&RuntimeForkSpawnRoute> {
+        self.1.fork_spawn_route.get()
+    }
+
+    /// Captures the next transcript-independent action; this is not a grant.
+    pub(super) fn bind_local_metadata_route(&self, route: RuntimeLocalMetadataRoute) {
+        let _ = self.1.local_metadata_route.set(route);
+    }
+
+    /// Names the exact transcript-independent action selected by the actor.
+    pub(crate) fn local_metadata_route(&self) -> Option<&RuntimeLocalMetadataRoute> {
+        self.1.local_metadata_route.get()
+    }
+
     #[cfg(test)]
     pub(crate) fn gate_memory_contention_for_tests(
         &self,
@@ -1083,6 +1178,16 @@ impl RuntimeProviderPersistenceIssuance {
         ReturnObservation(self.1.clone())
     }
 
+    /// Keeps only checked read data, never a continuation or a claim capability.
+    pub(crate) fn retain_terminal_read(&self, history: &[mez_agent::TranscriptEntry], next: u64) {
+        let _ = self.1.terminal_read.set((history.to_vec(), next));
+    }
+
+    /// Returns the result of this exact allocation, if the worker reached it.
+    pub(crate) fn retained_terminal_read(&self) -> Option<(Vec<mez_agent::TranscriptEntry>, u64)> {
+        self.1.terminal_read.get().cloned()
+    }
+
     /// Wall-clock observations are diagnostic only; the actor owns expiry.
     pub(crate) fn timeout_progress(&self) -> String {
         let now = std::time::Instant::now();
@@ -1108,16 +1213,20 @@ impl RuntimeProviderPersistenceIssuance {
 
     /// Orders withdrawal against the original worker's single claim. An issued
     /// phase (1) remains issued; no failure/Stop can make it claimable again.
-    pub(crate) fn withdraw(&self) {
+    /// Returns whether the phase is permanently withdrawn without issuance.
+    pub(crate) fn withdraw(&self) -> bool {
         self.1
             .retired
             .store(true, std::sync::atomic::Ordering::Release);
-        let _ = self.0.compare_exchange(
+        match self.0.compare_exchange(
             0,
             2,
             std::sync::atomic::Ordering::AcqRel,
             std::sync::atomic::Ordering::Acquire,
-        );
+        ) {
+            Ok(_) | Err(2) => true,
+            Err(_) => false,
+        }
     }
 
     /// Extends cancellation only to a bookkeeping lock wait, not to issued
@@ -1189,7 +1298,7 @@ pub(crate) enum RuntimeProviderPersistencePhase {
 /// the actor. Neither can authorize child allocation from the worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RuntimeProviderForkRead {
-    pub(super) read: crate::runtime::control::RuntimeSubagentForkReadWork,
+    pub(crate) read: crate::runtime::control::RuntimeSubagentForkReadWork,
     pub(super) search_workspace: Option<Box<super::agent::SearchSuffixWorkspace>>,
 }
 

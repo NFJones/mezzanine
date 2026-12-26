@@ -627,6 +627,18 @@ impl MezError {
             == Some(VerifiedTranscriptMismatch::ReceiptCapacityRefused)
     }
 
+    /// The actor denied this receipt before it could enter storage.
+    pub(crate) fn transcript_receipt_quarantine_refusal() -> Self {
+        let mut error =
+            Self::conflict("original reuse history is quarantined; start a fresh conversation");
+        error.verified_transcript_mismatch = Some(VerifiedTranscriptMismatch::ReceiptQuarantined);
+        error
+    }
+
+    pub(crate) fn is_transcript_receipt_quarantine_refusal(&self) -> bool {
+        self.verified_transcript_mismatch == Some(VerifiedTranscriptMismatch::ReceiptQuarantined)
+    }
+
     /// Returns the store's exact-artifact absence observation and whether it
     /// settled prior history. These describe this call, not first dispatch or
     /// the absence of older effects.
@@ -637,7 +649,7 @@ impl MezError {
             Some(ReceiptOverlapArtifactsAbsent) => Some((true, false)),
             Some(ReceiptOverlapAfterRecovery) => Some((false, true)),
             Some(ReceiptOverlapArtifactsAbsentAfterRecovery) => Some((true, true)),
-            Some(Prefix | ReceiptCapacityRefused) | None => None,
+            Some(Prefix | ReceiptCapacityRefused | ReceiptQuarantined) | None => None,
         }
     }
 }
@@ -850,6 +862,7 @@ enum VerifiedTranscriptMismatch {
     ReceiptOverlapAfterRecovery,
     ReceiptOverlapArtifactsAbsentAfterRecovery,
     ReceiptCapacityRefused,
+    ReceiptQuarantined,
 }
 
 const MESSAGE_CAPACITY: u8 = 1 << 0;

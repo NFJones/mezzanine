@@ -64,6 +64,7 @@ pub(crate) struct RuntimeBookkeepingTranscriptReadWork {
     pane_id: String,
     turn_id: String,
     transcript_entries: u64,
+    transcript_high_water: u64,
     compaction_epoch: u64,
     committed_prefix_required: bool,
     pending: Vec<TranscriptEntry>,
@@ -73,6 +74,8 @@ pub(crate) struct RuntimeBookkeepingTranscriptReadWork {
     budget_root: Option<(String, String)>,
     /// The saved terminal read matched a join with this root at issuance.
     joined_terminal: bool,
+    /// The original terminal reuse iteration requires its exact append ACK.
+    pub(crate) reuse_terminal: bool,
     /// Completion handoff reads keep their original store/frontier/epoch even
     /// after the live pane moves. They confer no authority on a later binding.
     frozen_completion: bool,
@@ -163,7 +166,22 @@ impl RuntimeBookkeepingTranscriptReadWork {
                 &self.pending,
                 cancelled,
             )?;
-        Ok((view.logical, self.next_with_pending(next)?))
+        let logical_next = self.next_with_pending(next)?;
+        if self.reuse_terminal {
+            // Only a contiguous suffix of exact pending rows can account for
+            // any part of the captured frontier not on disk yet.
+            let pending: BTreeSet<_> = self.pending.iter().map(|row| row.sequence).collect();
+            let mut committed_required = self.transcript_high_water;
+            while committed_required > 0 && pending.contains(&committed_required) {
+                committed_required -= 1;
+            }
+            if next <= committed_required || logical_next <= self.transcript_high_water {
+                return Err(MezError::invalid_state(
+                    "required reuse transcript prefix is missing or shortened; start a fresh conversation",
+                ));
+            }
+        }
+        Ok((view.logical, logical_next))
     }
 
     fn next_with_pending(&self, committed: u64) -> Result<u64> {
@@ -254,7 +272,9 @@ impl RuntimeBookkeepingCandidate {
         conversation: &str,
         store: Option<&crate::storage::transcript::AgentTranscriptStore>,
     ) -> bool {
-        self.turn.conversation_id == conversation
+        (self.turn.conversation_id == conversation
+            || (self.read.reuse_terminal
+                && self.turn.conversation_id.eq_ignore_ascii_case(conversation)))
             && (!self.detached_native_diagnostic
                 || store.is_some_and(|store| self.same_target(store)))
     }
@@ -480,6 +500,12 @@ impl RuntimeBookkeepingCandidateWork {
                 })?
                 .execute(&self.read);
         }
+        if self.read.reuse_terminal {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            return self
+                .read
+                .execute_provider_read(|| std::time::Instant::now() >= deadline);
+        }
         Ok((self.read.execute()?, self.read.next_sequence()?))
     }
 }
@@ -502,6 +528,47 @@ impl RuntimeSessionService {
     ) -> bool {
         self.persistence
             .checked_archive_requires_transcript_attempt(path, batch)
+    }
+
+    /// Exposes a deny-only set for newly dispatched history work.
+    pub(crate) fn reuse_quarantined_conversations(&self) -> impl Iterator<Item = &String> {
+        self.persistence.reuse_quarantined_conversations()
+    }
+
+    /// Captures the original worker's deny-only receipt fence.
+    pub(crate) fn reuse_receipt_fences(
+        &self,
+    ) -> std::sync::Arc<std::sync::RwLock<BTreeSet<String>>> {
+        self.persistence.reuse_receipt_fences()
+    }
+
+    /// Identifies a reuse iteration's exact archive, including after Stop.
+    pub(crate) fn is_reuse_archive_append(
+        &self,
+        store: &crate::storage::transcript::AgentTranscriptStore,
+        path: &std::path::Path,
+        batch: &crate::storage::transcript::TranscriptAppendBatch,
+    ) -> bool {
+        self.persistence.is_reuse_archive_append(store, path, batch)
+    }
+
+    /// Keeps the original proposal fenced when its journal cannot be admitted.
+    pub(crate) fn retain_reuse_archive_receipt_refusal(
+        &mut self,
+        store: &crate::storage::transcript::AgentTranscriptStore,
+        path: &std::path::Path,
+        batch: &crate::storage::transcript::TranscriptAppendBatch,
+    ) -> bool {
+        if !self.persistence.is_reuse_archive_append(store, path, batch) {
+            return false;
+        }
+        self.persistence.fail_terminal_bookkeeping_append(
+            path,
+            batch,
+            Some(store),
+            "original reuse archive receipt was refused; start a fresh conversation",
+        );
+        true
     }
 
     /// Identifies the original ordinary MCP append, not a matching turn or row.
@@ -530,6 +597,17 @@ impl RuntimeSessionService {
         self.persistence.bookkeeping_failure(conversation)
     }
 
+    /// A reuse iteration may only recapture history after its exact append ACK.
+    pub(super) fn reuse_loop_owns_bookkeeping(&self, turn: &AgentTurnRecord) -> bool {
+        self.agent_loop_turn(&turn.turn_id).is_some_and(|owner| {
+            self.agent_loop_state_by_id(&owner.loop_id).is_some_and(|state| {
+                state.mode == crate::runtime::agent_state::RuntimeAgentLoopMode::ReuseCurrentConversation
+                    && state.iteration == owner.iteration
+                    && state.execution_pane_id == turn.pane_id
+            })
+        })
+    }
+
     /// Capture while the exact join still owns the child. Later read refresh
     /// must not relabel it after the result has been handed to the parent.
     fn qualify_joined_terminal_read(
@@ -538,6 +616,7 @@ impl RuntimeSessionService {
         turn: &AgentTurnRecord,
         terminal: bool,
     ) {
+        read.reuse_terminal = terminal && self.reuse_loop_owns_bookkeeping(turn);
         read.joined_terminal = terminal
             && read.budget_root().is_some_and(|root| {
                 self.agent
@@ -615,7 +694,7 @@ impl RuntimeSessionService {
             && self.provider_bookkeeping_read_is_clear(&work.turn, read)
     }
 
-    fn provider_bookkeeping_read_is_clear(
+    pub(super) fn provider_bookkeeping_read_is_clear(
         &self,
         turn: &AgentTurnRecord,
         read: &RuntimeBookkeepingTranscriptReadWork,
@@ -684,6 +763,7 @@ impl RuntimeSessionService {
     ) -> RuntimeBookkeepingCandidateWork {
         let mut read_capture_error = None;
         let read = if !candidate.read.frozen_completion
+            && !candidate.read.reuse_terminal
             && self
                 .agent_shell_store()
                 .get(&candidate.turn.pane_id)
@@ -699,6 +779,7 @@ impl RuntimeSessionService {
                     read.occurrences.clone_from(&candidate.read.occurrences);
                     read.budget_root.clone_from(&candidate.read.budget_root);
                     read.joined_terminal = candidate.read.joined_terminal;
+                    read.reuse_terminal = candidate.read.reuse_terminal;
                     read
                 }
                 Err(error) => {
@@ -1087,8 +1168,22 @@ impl RuntimeSessionService {
                 .get_or_insert_with(|| Box::new(publication));
         }
         let detached_native_diagnostic = candidate.detached_native_diagnostic;
+        // A standalone reuse read owes history only to its own conversation.
+        // An independently checked completion source still owns its existing
+        // required-failure policy, even when it belongs to a reuse iteration.
+        let local_reuse_failure =
+            candidate.read.reuse_terminal && candidate.checked_source.is_none();
+        if local_reuse_failure {
+            self.persistence.quarantine_reuse_history(
+                &candidate.turn.conversation_id,
+                MezError::invalid_state(format!(
+                    "original reuse archive could not be checked: {}; start a fresh conversation",
+                    primary.message()
+                )),
+            );
+        }
         self.persistence.block_bookkeeping_candidate(candidate);
-        if !detached_native_diagnostic {
+        if !detached_native_diagnostic && !local_reuse_failure {
             self.record_completion_archive_failure(&primary);
         }
         Err(primary)
@@ -1304,10 +1399,15 @@ impl RuntimeSessionService {
             turn_id: turn.turn_id.clone(),
             budget_root,
             joined_terminal: false,
+            reuse_terminal: false,
             transcript_entries: self
                 .agent_shell_store()
                 .get(&turn.pane_id)
                 .map_or(0, |session| session.transcript_entries),
+            transcript_high_water: self
+                .agent_shell_store()
+                .get(&turn.pane_id)
+                .map_or(0, |session| session.transcript_high_water),
             compaction_epoch: self.agent_compaction_epoch(&turn.pane_id),
             committed_prefix_required,
             pending,
@@ -1719,6 +1819,37 @@ impl RuntimeSessionService {
             u64,
         )>,
     ) -> Result<usize> {
+        self.persist_turn_transcript(turn, execution, prepared, None)
+    }
+
+    /// Hands the withdrawn phase's original store and frontier to bookkeeping.
+    pub(super) fn queue_withdrawn_reuse_transcript(
+        &mut self,
+        turn: &AgentTurnRecord,
+        execution: &AgentTurnExecution,
+        read: RuntimeBookkeepingTranscriptReadWork,
+    ) -> Result<usize> {
+        read.check_owner(self)?;
+        if !self.persistence.transcript_uses_adapter()
+            || !self.reuse_loop_owns_bookkeeping(turn)
+            || self.agent_turn_transcript_store(&turn.turn_id).as_ref() != Some(&read.store)
+        {
+            return Err(MezError::conflict("original reuse archive owner changed"));
+        }
+        self.persist_turn_transcript(turn, execution, None, Some(read))
+    }
+
+    fn persist_turn_transcript(
+        &mut self,
+        turn: &AgentTurnRecord,
+        execution: &AgentTurnExecution,
+        prepared: Option<(
+            RuntimeBookkeepingTranscriptReadWork,
+            Vec<TranscriptEntry>,
+            u64,
+        )>,
+        withdrawn_read: Option<RuntimeBookkeepingTranscriptReadWork>,
+    ) -> Result<usize> {
         // This legacy API returns a count, never a completion handoff receipt.
         // The original group owner exclusively admits its frozen target/policy
         // at continuation/finalization/forced-retirement boundaries instead.
@@ -1759,7 +1890,10 @@ impl RuntimeSessionService {
                 | mez_agent::AgentTurnState::Interrupted
         );
         if prepared.is_none() && self.persistence.transcript_uses_adapter() {
-            let mut read = self.capture_bookkeeping_transcript_read(store.clone(), turn)?;
+            let mut read = match withdrawn_read {
+                Some(read) => read,
+                None => self.capture_bookkeeping_transcript_read(store.clone(), turn)?,
+            };
             self.qualify_joined_terminal_read(&mut read, turn, terminal);
             let timestamp = current_unix_seconds().max(1);
             let entries = self.runtime_transcript_entries_for_execution(
@@ -1785,20 +1919,12 @@ impl RuntimeSessionService {
                     entries,
                     append_proposal: None,
                     ordinary_mcp_append: false,
-                    terminal_append_required: RuntimeTranscriptProjection::live(
-                        self,
-                        &turn.turn_id,
-                    )
-                    .requires_terminal_append(
-                        &conversation_id,
-                        execution.final_turn
-                            || matches!(
-                                execution.terminal_state,
-                                mez_agent::AgentTurnState::Completed
-                                    | mez_agent::AgentTurnState::Failed
-                                    | mez_agent::AgentTurnState::Interrupted
-                            ),
-                    )?,
+                    terminal_append_required: (terminal && self.reuse_loop_owns_bookkeeping(turn))
+                        || RuntimeTranscriptProjection::live(self, &turn.turn_id)
+                            .requires_terminal_append(
+                                &conversation_id,
+                                execution.final_turn || terminal,
+                            )?,
                     detached_native_diagnostic: false,
                     awaiting_terminal_append: false,
                     directory,
@@ -1846,16 +1972,10 @@ impl RuntimeSessionService {
             let path = store.transcript_path(&conversation_id)?;
             let batch =
                 crate::storage::transcript::TranscriptAppendBatch::owned_rows(entries.clone())?;
-            if RuntimeTranscriptProjection::live(self, &turn.turn_id).requires_terminal_append(
-                &conversation_id,
-                execution.final_turn
-                    || matches!(
-                        execution.terminal_state,
-                        mez_agent::AgentTurnState::Completed
-                            | mez_agent::AgentTurnState::Failed
-                            | mez_agent::AgentTurnState::Interrupted
-                    ),
-            )? {
+            if (terminal && self.reuse_loop_owns_bookkeeping(turn))
+                || RuntimeTranscriptProjection::live(self, &turn.turn_id)
+                    .requires_terminal_append(&conversation_id, execution.final_turn || terminal)?
+            {
                 // The prepared read has already passed its original source
                 // gate. Retain only its actual append proposal; no second
                 // worker read or durability acknowledgment is manufactured.

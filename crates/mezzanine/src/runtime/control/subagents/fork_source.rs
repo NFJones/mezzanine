@@ -73,6 +73,21 @@ impl PartialEq for RuntimeSubagentForkReadWork {
 impl Eq for RuntimeSubagentForkReadWork {}
 
 impl RuntimeSubagentForkReadWork {
+    /// Names the frozen durable input for ordered persistence routing. An
+    /// in-memory copy does not open a transcript store on the worker.
+    pub(crate) fn storage_source(
+        &self,
+    ) -> Option<(&crate::storage::transcript::AgentTranscriptStore, &str)> {
+        self.memory
+            .is_none()
+            .then_some((&self.store, &self.source_conversation_id))
+    }
+
+    /// Even a frozen in-memory source has a durable child destination.
+    pub(crate) fn destination_store(&self) -> &crate::storage::transcript::AgentTranscriptStore {
+        &self.store
+    }
+
     /// Signals that the blocking reader has started in actor tests.
     #[cfg(test)]
     pub(crate) fn signal_worker_started(&self) {
@@ -117,6 +132,11 @@ impl RuntimeSubagentForkReadWork {
             ));
         }
         Ok(())
+    }
+
+    /// Identifies the live parent binding separately from its durable source.
+    pub(super) fn parent_conversation(&self) -> &str {
+        &self.parent_conversation_id
     }
 
     /// Checks the captured history without accessing live runtime state.
@@ -659,6 +679,25 @@ impl RuntimeSubagentForkSnapshot {
 
 /// Renders initial model history from the same captured payload that admission
 /// will persist. This pure projection performs no archive I/O on the actor.
+pub(super) fn empty_child_history(
+    pane: &str,
+    child: &str,
+) -> crate::runtime::control::RuntimeAgentTranscriptContext {
+    super::super::context::runtime_agent_history_epoch_from_snapshot(
+        super::super::context::RuntimeAgentHistoryEpochInputs {
+            pane_id: pane.into(),
+            conversation_id: child.into(),
+            ephemeral_source_entries: None,
+            active_entries: Some(0),
+            pending_entries: Default::default(),
+        },
+        None,
+        Vec::new(),
+        None,
+    )
+}
+
+/// Renders a nonempty initial proposal without opening the destination.
 pub(super) fn child_history(
     pane_id: &str,
     batch: &crate::storage::transcript::TranscriptAppendBatch,

@@ -75,6 +75,7 @@ pub use stable::{StableRecordCapture, TranscriptStableSnapshot};
 pub use store::{
     AgentModelProfileSelection, BudgetBindingLease, ConversationTranscriptRead,
     DEFAULT_SAVED_AGENT_SESSION_LIMIT, DEFAULT_SAVED_AGENT_SESSION_RETENTION_DAYS, ForkPublication,
+    SubagentForkTargetLease,
 };
 pub use transcript_row::{decode_transcript_entry, encode_transcript_entry};
 pub use types::{

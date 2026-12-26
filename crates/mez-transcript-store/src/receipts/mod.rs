@@ -1133,6 +1133,31 @@ impl AgentTranscriptStore {
             .map_err(|error| error.after_prior_history_recovery(recovered_history))
     }
 
+    /// Publishes and settles an initial child receipt without releasing or
+    /// recovering the original destination lane.
+    pub(super) fn publish_fork_initial_receipt_locked(
+        &self,
+        batch: &TranscriptAppendBatch,
+        lease: &fs::File,
+    ) -> Result<()> {
+        if !batch.has_initial_authority() {
+            return Err(TranscriptStoreError::invalid_args(
+                "fork history requires an initial authority proposal",
+            ));
+        }
+        let receipt = AppendReceipt::from_batch(batch, 1)?;
+        let admitted =
+            self.accept_prepared_transcript_receipt_locked(batch, &receipt, lease, false)?;
+        self.settle_append_receipt_in_directory(
+            batch,
+            &receipt,
+            lease,
+            None,
+            &admitted.directory,
+            Some(&admitted),
+        )
+    }
+
     /// Syncs an ordinary receipt and returns its original physical selection.
     /// The caller owns the selection until write settlement or explicit recovery.
     pub fn accept_ordinary_receipt_selection(

@@ -5,7 +5,152 @@
 //! while holding its target lease and rollback journal. It creates no parent
 //! files, append receipt, effect queue or controller capability.
 
+use std::os::unix::fs::DirBuilderExt;
+
 use super::*;
+use crate::TranscriptAppendBatch;
+
+/// Noncloneable ownership of one fresh child destination. The worker selects
+/// the lock without recovery; the admitted actor can initialize only that
+/// store and child. Dropping the token never reads, repairs or deletes history.
+#[derive(Debug)]
+pub struct SubagentForkTargetLease {
+    store: AgentTranscriptStore,
+    target: String,
+    lease: std_fs::File,
+    directory: Option<std_fs::File>,
+    contract_published: bool,
+}
+
+impl SubagentForkTargetLease {
+    /// Compares immutable routing identity without touching the filesystem.
+    pub fn matches_target(&self, store: &AgentTranscriptStore, target: &str) -> bool {
+        self.store.shares_handle_identity(store) && self.target == target
+    }
+
+    /// Checks the exact captured store handle, destination and live lock.
+    pub fn check_target(&self, store: &AgentTranscriptStore, target: &str) -> Result<()> {
+        if !self.matches_target(store, target) {
+            return Err(TranscriptStoreError::conflict(
+                "fork target lease differs from its route",
+            ));
+        }
+        self.store
+            .check_acquired_conversation_lock(&self.target, &self.lease)
+    }
+
+    /// Exclusively creates the target and makes its restrictive contract
+    /// durable before any recoverable initial history is admitted.
+    pub fn publish_contract(
+        &mut self,
+        lineage: mez_agent::SubagentSessionLineage,
+        actions: AllowedActionSet,
+        persistent: Option<(&str, &str, mez_agent::SubagentScopeDeclaration)>,
+    ) -> Result<()> {
+        self.check_target(&self.store, &self.target)?;
+        self.store
+            .check_unowned_subagent_fork_target(&self.target, &self.lease)?;
+        let persistent = persistent
+            .map(|(parent, objective, scope)| -> Result<_> {
+                validate_conversation_id(parent)?;
+                Ok((
+                    parent,
+                    mez_agent::messaging::normalize_objective(objective)?,
+                    scope,
+                ))
+            })
+            .transpose()?;
+        let path = self.store.session_dir_path(&self.target)?;
+        std_fs::DirBuilder::new().mode(0o700).create(&path)?;
+        self.directory = Some(
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(&path)?,
+        );
+        self.check_owned_directory()?;
+        self.store.save_subagent_conversation_contract_locked(
+            &self.target,
+            lineage,
+            actions,
+            persistent
+                .as_ref()
+                .map(|(parent, objective, scope)| (*parent, objective.as_str(), scope.clone())),
+        )?;
+        self.contract_published = true;
+        Ok(())
+    }
+
+    /// Writes and retires the exact initial proposal without another lock or
+    /// asynchronous append offer. Errors leave uncertain receipts intact.
+    pub fn publish_history(&self, batch: &TranscriptAppendBatch) -> Result<()> {
+        self.check_contract()?;
+        if batch.conversation_id() != self.target {
+            return Err(TranscriptStoreError::conflict(
+                "fork history targets another conversation",
+            ));
+        }
+        self.store
+            .publish_fork_initial_receipt_locked(batch, &self.lease)
+    }
+
+    /// Writes initial model identity using the same directory ownership.
+    pub fn publish_model_identity(
+        &self,
+        name: &str,
+        selection: Option<&AgentModelProfileSelection>,
+    ) -> Result<()> {
+        self.check_contract()?;
+        self.store
+            .save_conversation_model_identity_locked(&self.target, name, selection)
+    }
+
+    /// Deletes only an owned generation with no unresolved initial append.
+    /// Returns false for an untouched lease or an initial receipt left for recovery.
+    pub fn compensate(&self) -> Result<bool> {
+        if self.directory.is_none() {
+            return Ok(false);
+        }
+        self.check_owned_directory()?;
+        if self
+            .store
+            .has_unsettled_append_receipts_locked(&self.target, &self.lease)?
+        {
+            return Err(TranscriptStoreError::conflict(
+                "fork history retained for checked recovery",
+            ));
+        }
+        self.store.compensate_failed_fork_locked(&self.target)
+    }
+
+    /// Requalifies the lock and directory before any post-creation mutation.
+    fn check_owned_directory(&self) -> Result<()> {
+        self.check_target(&self.store, &self.target)?;
+        let named = std_fs::symlink_metadata(self.store.session_dir_path(&self.target)?)?;
+        let owned = self
+            .directory
+            .as_ref()
+            .ok_or_else(|| TranscriptStoreError::conflict("fork target directory is not owned"))?
+            .metadata()?;
+        if !named.is_dir() || (named.dev(), named.ino()) != (owned.dev(), owned.ino()) {
+            return Err(TranscriptStoreError::conflict(
+                "fork target directory changed",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Requires a restrictive contract under this exact directory selection.
+    fn check_contract(&self) -> Result<()> {
+        self.check_owned_directory()?;
+        if !self.contract_published {
+            return Err(TranscriptStoreError::invalid_state(
+                "fork target contract is not published",
+            ));
+        }
+        Ok(())
+    }
+}
 
 impl AgentTranscriptStore {
     /// Publishes the exact frozen source as a fresh saved conversation. Until
@@ -76,6 +221,33 @@ impl AgentTranscriptStore {
             .lock()
             .map_err(|_| TranscriptStoreError::invalid_state("fork lease poisoned"))? = Some(lease);
         Ok(publication)
+    }
+
+    /// Reserves a freshly allocated child ID without waiting or recovering
+    /// history. Only the original ordered spawn may adopt the returned lease.
+    pub fn reserve_fresh_subagent_fork_target(
+        &self,
+        target: &str,
+    ) -> Result<SubagentForkTargetLease> {
+        let lease = self.try_acquire_conversation_lock_without_recovery(target)?;
+        self.check_unowned_subagent_fork_target(target, &lease)?;
+        Ok(SubagentForkTargetLease {
+            store: self.clone(),
+            target: target.into(),
+            lease,
+            directory: None,
+            contract_published: false,
+        })
+    }
+
+    /// Checks absence without dropping or recovering the selected lane.
+    fn check_unowned_subagent_fork_target(&self, target: &str, lease: &std_fs::File) -> Result<()> {
+        if self.has_unsettled_append_receipts_locked(target, lease)? {
+            return Err(TranscriptStoreError::conflict(
+                "target conversation has unsettled append ownership",
+            ));
+        }
+        self.check_fork_target_available_locked(target)
     }
 
     /// Both saved-copy publishers must prove target absence under its existing

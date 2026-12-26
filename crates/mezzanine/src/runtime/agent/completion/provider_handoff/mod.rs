@@ -32,6 +32,7 @@ pub(crate) enum ProviderHandoffRejection {
     LeaseRejected,
     AdmittedLeaseQueueRejected,
     AdmittedLeaseRetainedSuffix,
+    ReusePersistenceTimeout,
 }
 
 /// Existing-group metadata only; never a copy of the completion payload.
@@ -280,6 +281,7 @@ impl RuntimeSessionService {
             group.transcript,
             CompletionTranscriptTarget::Original { .. }
         ) && owner.original_snapshot.is_none()
+            && owner.rejection != Some(ProviderHandoffRejection::ReusePersistenceTimeout)
         {
             return Err(MezError::invalid_state(
                 "negative completion lost original archive qualification",
@@ -319,6 +321,105 @@ impl RuntimeSessionService {
         self.ensure_provider_refusal_failed_source(turn, state)?;
         self.detach_failed_completion_backing(&turn.turn_id);
         self.ensure_provider_refusal_failed_source(turn, state)
+    }
+
+    /// Retires only the exact phase removed by the reuse deadline. The group
+    /// keeps its original execution and receipts rather than exporting a copy
+    /// with a synthetic terminal state or requiring an accepted archive.
+    pub(in crate::runtime::agent) fn finish_expired_reuse_persistence(
+        &mut self,
+        turn: &AgentTurnRecord,
+        generation: u64,
+        mut execution: AgentTurnExecution,
+        reason: &str,
+        error: &MezError,
+    ) -> Result<()> {
+        let id = &turn.turn_id;
+        let Some(group) = self.agent.completion_settlements.groups.get(id) else {
+            execution.terminal_state = AgentTurnState::Failed;
+            self.emit_subagent_task_result_for_failure(turn, &execution, true)?;
+            return self.complete_running_agent_turn_and_start_ready(
+                turn,
+                AgentTurnState::Failed,
+                reason,
+            );
+        };
+        // A sibling receipt may advance the canonical action results after
+        // the SQLite descriptor was captured. Retire the same group, not the
+        // stale action projection carried by the worker.
+        let canonical = self.agent_turn_executions().get(id).ok_or_else(|| {
+            MezError::invalid_state("reuse timeout canonical execution is unavailable")
+        })?;
+        if canonical.request != execution.request || canonical.response != execution.response {
+            return Err(MezError::invalid_state(
+                "reuse timeout execution differs from its original response",
+            ));
+        }
+        self.ensure_completion_settlement_source_current(turn, canonical)?;
+        execution = canonical.clone();
+        if !self.reuse_loop_owns_bookkeeping(turn)
+            || group.provider_handoff.is_some()
+            || group.failed_backing.is_some()
+            || group.task_result != CompletionMilestone::NotEntered
+            || group.scheduler != CompletionMilestone::NotEntered
+            || self.agent_provider_persistence_generation(id).is_some()
+            || !self.agent_turn_contexts().contains_key(id)
+            || !self
+                .agent_shell_store()
+                .get(&turn.pane_id)
+                .is_some_and(|shell| {
+                    shell.session_id == turn.conversation_id
+                        && shell.running_turn_id.as_deref() == Some(id)
+                })
+        {
+            return Err(MezError::invalid_state(
+                "reuse timeout no longer owns original completion",
+            ));
+        }
+        let identity = Arc::new(());
+        let permit = CompletionProviderHandoff {
+            turn: turn.clone(),
+            generation,
+            disposition: CompletionProviderClaimDisposition::Ordinary,
+            original: Some((
+                group.identity.clone(),
+                identity.clone(),
+                group.group.clone(),
+            )),
+        };
+        let group = self
+            .agent
+            .completion_settlements
+            .groups
+            .get_mut(id)
+            .unwrap();
+        group.provider_handoff = Some(ProviderHandoffOwner {
+            identity,
+            generation,
+            original_snapshot: group
+                .handoff
+                .as_ref()
+                .and_then(|handoff| handoff.witness.clone()),
+            rejection: Some(ProviderHandoffRejection::ReusePersistenceTimeout),
+            local_pressure_reserved: false,
+            local_pressure_settled: false,
+            local_pressure_overflow: false,
+            settlement: CompletionMilestone::Entered,
+            context_consumers_open: true,
+            task_disposition: None,
+            routed: CompletionMilestone::NotEntered,
+            routed_result: None,
+            source_frozen: true,
+            own_loop_restore: None,
+            #[cfg(test)]
+            consumer_probe: None,
+        });
+        self.record_local_reuse_persistence_timeout(id, error);
+        execution.terminal_state = AgentTurnState::Failed;
+        let result = self
+            .capture_completion_before_provider_error(turn)
+            .and_then(|()| self.finalize_completion_provider_refusal(turn, &execution, reason));
+        self.finish_completion_provider_refusal(permit, result)
     }
 
     /// Completes only the same negative task/scheduler suffix. The original
@@ -686,6 +787,9 @@ impl RuntimeSessionService {
             }
             CompletionMilestone::NotEntered => {}
         }
+        let reuse_timeout = group.provider_handoff.as_ref().is_some_and(|owner| {
+            owner.rejection == Some(ProviderHandoffRejection::ReusePersistenceTimeout)
+        });
         if let Some(group) = self
             .agent
             .completion_settlements
@@ -720,7 +824,11 @@ impl RuntimeSessionService {
                 "injected required refusal context consumer failure",
             ));
         }
-        let disposition = self.emit_subagent_task_result_for_execution(turn, execution)?;
+        let disposition = if reuse_timeout {
+            self.emit_subagent_task_result_for_failure(turn, execution, true)?
+        } else {
+            self.emit_subagent_task_result_for_execution(turn, execution)?
+        };
         if let Some(group) = self
             .agent
             .completion_settlements

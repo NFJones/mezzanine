@@ -1933,7 +1933,12 @@ impl RuntimeSessionService {
             && !self.agent_turn_transcript_is_ephemeral(turn)
             && let Some(store) = self.agent_turn_transcript_store(&turn.turn_id)
         {
-            let read = self.capture_bookkeeping_transcript_read(store, turn)?;
+            let mut read = self.capture_bookkeeping_transcript_read(store, turn)?;
+            read.reuse_terminal = self.reuse_loop_owns_bookkeeping(turn)
+                && matches!(
+                    execution.terminal_state,
+                    AgentTurnState::Completed | AgentTurnState::Failed
+                );
             self.queue_provider_settlement_phase(
                 turn,
                 model_profile,
@@ -1964,7 +1969,7 @@ impl RuntimeSessionService {
 
     /// Settles scheduler and terminal state only after bookkeeping history is accepted.
     #[allow(clippy::too_many_arguments)]
-    fn finish_agent_provider_execution_state(
+    pub(super) fn finish_agent_provider_execution_state(
         &mut self,
         turn: &AgentTurnRecord,
         model_profile: &ModelProfile,

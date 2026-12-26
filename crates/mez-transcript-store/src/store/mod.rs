@@ -9,6 +9,7 @@
 mod budget;
 pub use budget::BudgetBindingLease;
 mod frozen_copy;
+pub use frozen_copy::SubagentForkTargetLease;
 #[cfg(any(test, feature = "test-support"))]
 mod legacy_fixtures;
 mod presentation_append;
@@ -2444,13 +2445,23 @@ impl AgentTranscriptStore {
         profile_name: &str,
         selection: Option<&AgentModelProfileSelection>,
     ) -> Result<()> {
+        let _conversation_lock = self.acquire_conversation_lock(conversation_id)?;
+        self.save_conversation_model_identity_locked(conversation_id, profile_name, selection)
+    }
+
+    /// Writes the model identity without reacquiring the conversation lane.
+    fn save_conversation_model_identity_locked(
+        &self,
+        conversation_id: &str,
+        profile_name: &str,
+        selection: Option<&AgentModelProfileSelection>,
+    ) -> Result<()> {
         validate_conversation_id(conversation_id)?;
         if profile_name.trim().is_empty() {
             return Err(TranscriptStoreError::invalid_args(
                 "agent model profile name must not be empty",
             ));
         }
-        let _conversation_lock = self.acquire_conversation_lock(conversation_id)?;
         let mut metadata = self.read_conversation_metadata_locked(conversation_id)?;
         metadata.agent_model_profile = Some(profile_name.to_string());
         metadata.agent_model_profile_selection = selection.cloned();
@@ -2501,6 +2512,23 @@ impl AgentTranscriptStore {
         allowed_actions: AllowedActionSet,
         persistent: Option<(&str, &str, mez_agent::SubagentScopeDeclaration)>,
     ) -> Result<()> {
+        let _conversation_lock = self.acquire_conversation_lock(conversation_id)?;
+        self.save_subagent_conversation_contract_locked(
+            conversation_id,
+            lineage,
+            allowed_actions,
+            persistent,
+        )
+    }
+
+    /// Publishes the immutable contract while the caller owns the target lane.
+    fn save_subagent_conversation_contract_locked(
+        &self,
+        conversation_id: &str,
+        lineage: mez_agent::SubagentSessionLineage,
+        allowed_actions: AllowedActionSet,
+        persistent: Option<(&str, &str, mez_agent::SubagentScopeDeclaration)>,
+    ) -> Result<()> {
         lineage
             .validate_persisted()
             .map_err(TranscriptStoreError::invalid_args)?;
@@ -2512,7 +2540,6 @@ impl AgentTranscriptStore {
                 "terminal subagent conversation metadata cannot contain spawn_agent",
             ));
         }
-        let _conversation_lock = self.acquire_conversation_lock(conversation_id)?;
         let metadata_path = self
             .session_dir_for(conversation_id)?
             .join(SESSION_METADATA_FILE_NAME);
@@ -6925,13 +6952,53 @@ impl AgentTranscriptStore {
         records: &[AgentSessionMetadata],
         native_origin: Option<&super::active_metadata::NativeMetadataOrigin>,
     ) -> Result<usize> {
+        self.save_agent_session_metadata_checkpoint_inner(
+            mezzanine_session_id,
+            records,
+            native_origin,
+            &Default::default(),
+        )
+    }
+
+    /// Publishes the full checkpoint in order without recovering or modifying
+    /// any conversation history named by the caller's folded quarantine set.
+    /// Refuses the checkpoint if a protected sidecar needs to change or its
+    /// original lock cannot be acquired without waiting.
+    pub fn save_agent_session_metadata_checkpoint_preserving_history(
+        &self,
+        mezzanine_session_id: &str,
+        records: &[AgentSessionMetadata],
+        protected: &std::collections::BTreeSet<String>,
+    ) -> Result<usize> {
+        self.save_agent_session_metadata_checkpoint_inner(
+            mezzanine_session_id,
+            records,
+            None,
+            protected,
+        )
+    }
+
+    fn save_agent_session_metadata_checkpoint_inner(
+        &self,
+        mezzanine_session_id: &str,
+        records: &[AgentSessionMetadata],
+        native_origin: Option<&super::active_metadata::NativeMetadataOrigin>,
+        protected: &std::collections::BTreeSet<String>,
+    ) -> Result<usize> {
+        let preserves_history = |id: &str| protected.contains(&id.to_ascii_lowercase());
         let ids = records
             .iter()
             .map(|record| record.conversation_id.clone())
             .collect::<std::collections::BTreeSet<_>>();
         let _locks = ids
             .iter()
-            .map(|id| self.acquire_conversation_lock(id))
+            .map(|id| {
+                if preserves_history(id) {
+                    self.try_acquire_conversation_lock_without_recovery(id)
+                } else {
+                    self.acquire_conversation_lock(id)
+                }
+            })
             .collect::<Result<Vec<_>>>()?;
         let _metadata_lock = self.lock_agent_session_metadata(mezzanine_session_id)?;
         if let Some(origin) = native_origin {
@@ -6974,6 +7041,11 @@ impl AgentTranscriptStore {
                     }
                 }
                 if update {
+                    if preserves_history(&record.conversation_id) {
+                        return Err(TranscriptStoreError::invalid_state(
+                            "active binding checkpoint requires a quarantined conversation sidecar update",
+                        ));
+                    }
                     validate_conversation_metadata_contract(&metadata)?;
                     let path = self.conversation_metadata_path_for(&record.conversation_id)?;
                     let previous = match std_fs::read(&path) {

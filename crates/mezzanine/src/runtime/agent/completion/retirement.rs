@@ -719,6 +719,22 @@ impl RuntimeSessionService {
         self.record_required_failure(turn_id, stage, action_id, attempt, error, false);
     }
 
+    /// Records a failed reuse settlement on its original group, not the session.
+    pub(super) fn record_local_reuse_persistence_timeout(
+        &mut self,
+        turn_id: &str,
+        error: &MezError,
+    ) {
+        self.record_required_failure(
+            turn_id,
+            "reuse_persistence_timeout",
+            None,
+            None,
+            error,
+            true,
+        );
+    }
+
     /// The archive observer has qualified the exact joined producer and RAW
     /// mismatch. Keep the original group's gates closed, not session admission.
     pub(super) fn record_local_filesystem_archive_mismatch(

@@ -10,6 +10,7 @@
 
 mod provider_phase;
 pub(super) use provider_phase::ProviderPhaseCustody;
+pub(super) use provider_phase::execute_ordered_fork;
 
 use super::side_effects::{
     AsyncPersistenceSideEffectServiceReport, AsyncRuntimeSideEffectServiceConfig,

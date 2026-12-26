@@ -106,6 +106,11 @@ impl RuntimeReplayEpochPublication {
     pub(crate) fn generation(&self) -> u64 {
         self.0.generation
     }
+    /// A captured ephemeral publication never opens a transcript destination.
+    pub(crate) fn is_memory_only(&self) -> bool {
+        self.0.source.ephemeral
+    }
+
     /// The original store and conversation whose durable replay history may change.
     pub(crate) fn storage_conversation(
         &self,
