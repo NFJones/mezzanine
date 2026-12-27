@@ -182,10 +182,11 @@ fn new_session_daemon_startup_waits_for_control_probe_response() {
             ))
             .unwrap();
     });
-    let mut command = std::process::Command::new("/bin/sh");
+    // Use a single direct child: terminating a wrapper shell can leave its
+    // sleeping descendant alive in the test harness's process group.
+    let mut command = std::process::Command::new("/bin/sleep");
     command
-        .arg("-c")
-        .arg("sleep 5")
+        .arg("5")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
