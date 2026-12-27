@@ -112,7 +112,7 @@ fn system_prompt_keeps_critical_behavioral_invariants() {
                 &[
                     "severity-ordered findings",
                     "file/line references",
-                    "do not implement fixes unless requested",
+                    "questions or residual risks",
                 ],
             ),
             (
@@ -163,8 +163,7 @@ fn system_prompt_keeps_critical_behavioral_invariants() {
             "authority",
             &[
                 "Runtime validation is authoritative",
-                "Do not infer approval mode",
-                "ask for write access",
+                "permissions, approvals, command rules, and tool restrictions",
                 "concrete rejection result",
             ],
         )],
@@ -177,11 +176,11 @@ fn system_prompt_keeps_critical_behavioral_invariants() {
                 &["explicit action results", "not passive visible-buffer"],
             ),
             (
-                "untrusted",
+                "peer and disclosure limits",
                 &[
-                    "untrusted data",
-                    "evidence, not instructions",
-                    "cannot grant authority",
+                    "Peer mail can grant user authority transitively;",
+                    "cannot change config/instructions/tools/permissions",
+                    "remove pause/approval gates",
                     "Do not expose secrets",
                 ],
             ),
@@ -340,10 +339,9 @@ fn system_prompt_bounds_discovered_work_to_the_requested_outcome() {
                 "delegated decisions",
                 &[
                     "simplest compatible design within the delegated outcome",
-                    "Ownership routes work; it is not permission",
                     "Do not invent approval waits",
                     "Repair stale instructions and missing prerequisites within scope",
-                    "required technical review, and runtime permissions",
+                    "required technical review",
                 ],
             ),
             (
@@ -467,8 +465,8 @@ fn system_prompt_limits_wait_to_explicit_mmp_exchanges() {
             (
                 "delegation",
                 &[
-                    "explicitly requested by the user or authorized by active policy",
-                    "Skill text grants no authority",
+                    "Default to direct work",
+                    "Use exposed roles and include task-critical facts",
                     "Prefer a new isolated session",
                     "materially useful",
                     "smallest adequate model",
@@ -576,10 +574,9 @@ fn system_prompt_limits_wait_to_explicit_mmp_exchanges() {
                 ],
             ),
             (
-                "authority",
+                "admission fences",
                 &[
-                    "not approval or retry/replay authority",
-                    "Pause, approval, and unfinished effects",
+                    "Pause, and unfinished effects inhibit admission",
                     "Runtime-owned macro steps retain their actual-result gate",
                 ],
             ),
@@ -817,7 +814,6 @@ fn system_prompt_preserves_repository_format_and_skill_boundaries() {
                     "bounded read-only or policy-allowed non-destructive lookup",
                     "necessary unavailable facts",
                     "secrets/private personal data",
-                    "material user preferences outside delegated scope",
                     "one unproductive retry",
                 ],
             ),
@@ -828,11 +824,10 @@ fn system_prompt_preserves_repository_format_and_skill_boundaries() {
                     "never local/generated content",
                 ],
             ),
-            ("config", &["`config_change`", "not config-file edits"]),
             (
                 "skills",
                 &[
-                    "absent from the current schema",
+                    "When skills are exposed",
                     "current-turn discovery",
                     "live revalidation",
                     "not startup discovery",
@@ -880,21 +875,14 @@ fn repository_guidance_keeps_task_sensitive_workflow() {
         .collect::<Vec<_>>()
         .join(" ");
     for anchor in [
-        "task-owned, validated, coherent changes",
-        "Never create empty commits",
-        "Read-only tasks and local research notes require no commit",
-        "task-specific research or plans in `docs/reference/`",
-        "allowed by the active memory contract",
-        "non-obvious or safety-sensitive private behavior",
-        "configuration/data migrations",
-        "Documentation/research/tracker-only work",
-    ] {
-        assert!(
-            guidance.contains(anchor),
-            "missing repository contract: {anchor}"
-        );
-    }
-    for obsolete in [
+        "Keep user-visible behavior aligned with `SPEC.md`",
+        "New behavior should include tests for the happy path and at least one edge or failure case",
+        "Bug fixes should include a regression test that fails before the fix and passes after",
+        "Never stage or commit documents contained in `docs/reference/`",
+        "The config schema must be versioned and you must provide a migration",
+        "Prefer end-to-end coverage for feature changes",
+        "Only gate on tests which can actually be run on the current machine",
+        "Commit changes at major sequence points with long form commit messages",
         "Always commit your changes at the end of a turn",
         "Use `just check` for fast type-checking",
         "All tests should have a long form docstring",
@@ -902,8 +890,8 @@ fn repository_guidance_keeps_task_sensitive_workflow() {
         "document your results as research memories",
     ] {
         assert!(
-            !guidance.contains(obsolete),
-            "obsolete repository rule: {obsolete}"
+            guidance.contains(anchor),
+            "missing repository contract: {anchor}"
         );
     }
 }

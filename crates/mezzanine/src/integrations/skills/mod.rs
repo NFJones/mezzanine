@@ -1371,8 +1371,8 @@ mod tests {
                 .contains("prefer work that unlocks other in-scope issues")
         );
         for contract in [
-            "use one persistent `explorer` (`size: large`, `reasoning_effort: high`)",
-            "when delegation is requested or explicitly authorized by active policy",
+            "On first need, use one persistent `explorer` (`size: large`, `reasoning_effort: high`)",
+            "If the required reviewer cannot run, report the concrete review constraint; do not waive review",
             "one MMP `send_message` per complete candidate",
             "sends the main agent a correlated MMP reply",
             "task-status notifications are not verdicts",
