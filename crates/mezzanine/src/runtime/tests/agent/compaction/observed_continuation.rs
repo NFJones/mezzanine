@@ -250,6 +250,9 @@ impl Drop for NativeCleanup {
     }
 }
 
+/// A settled native group can fit the raw tail while earlier history is
+/// summarized. Its result and observation must survive publication exactly,
+/// without claiming the provider early or repeating the shell effect.
 #[test]
 fn runtime_observed_input_limit_compacts_before_deferred_action_continuation_claim() {
     let (service, store, turn) = observed_history::prepared_with_cap(40_000, true);
@@ -343,18 +346,11 @@ fn runtime_observed_input_limit_compacts_before_deferred_action_continuation_cla
         });
     assert!(task.replay_source.is_some());
     assert_eq!(task.source, "observed-input-limit");
-    assert!(
-        !task
-            .request
-            .as_ref()
-            .unwrap()
-            .messages
-            .last()
-            .unwrap()
-            .content
-            .contains("printf deferred")
-    );
+    let input = crate::test_support::compaction_source::rendered_source(task).unwrap();
+    assert!(input.contains("TYPED_OLD_WORK"));
+    assert!(!input.contains("printf deferred"));
     let before = service.agent_turn_contexts()[&turn].clone();
+    let planned = task.replay_source.as_ref().unwrap().frozen_plan();
     let result = before
         .chronology()
         .iter()
@@ -379,6 +375,13 @@ fn runtime_observed_input_limit_compacts_before_deferred_action_continuation_cla
             .content
             .contains("automatic_replay_allowed")
     );
+    for event in result.iter().chain(&evidence) {
+        assert!(
+            planned
+                .retained_raw_events()
+                .any(|original| original == event)
+        );
+    }
     complete_runtime_test_compaction(service, "%1", "completed earlier source summary");
     replay_observed::adopt(service, &turn);
     replay_observed::assert_head(service, &store, &turn, "completed earlier source summary");

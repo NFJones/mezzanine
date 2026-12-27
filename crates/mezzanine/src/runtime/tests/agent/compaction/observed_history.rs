@@ -91,6 +91,10 @@ pub(super) fn prepared_with_preludes(
     let store = AgentTranscriptStore::new(temp_root("observed-canonical-history"));
     service.set_agent_transcript_store(store.clone());
     let shell_mode = if native_shell { "native" } else { "pane" };
+    // The native fixture needs enough optional tail for the complete settled
+    // execution and its observation, with older work still outside that tail.
+    let retention = if native_shell { 10 } else { 1 };
+    let old_work_repetitions = if native_shell { 2_500 } else { 80 };
     let permissions = if native_shell {
         "[permissions]\nsandbox=\"policy-only\"\n"
     } else {
@@ -108,7 +112,7 @@ pub(super) fn prepared_with_preludes(
 default_provider="runtime-batch"
 default_model_profile="observed-canonical-history"
 shell_mode="{shell_mode}"
-compaction_raw_retention_percent=1
+compaction_raw_retention_percent={retention}
 [providers.runtime-batch]
 kind="openai"
 models=["test"]
@@ -139,7 +143,7 @@ max_input_tokens={input_limit}
     let turn = crate::test_support::compaction_source::complete_task_and_admit_successor(
         &mut service,
         &primary,
-        &"TYPED_OLD_WORK ".repeat(80),
+        &"TYPED_OLD_WORK ".repeat(old_work_repetitions),
         "the original work completed",
         "CURRENT_USER_PROMPT Continue with the collected evidence.",
         mez_agent::ProviderApiCompatibility::OpenAiResponses,

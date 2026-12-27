@@ -32,6 +32,13 @@ fn routed_worker_first_request_preserves_typed_head_and_frozen_raw_source() {
         )
         .unwrap();
         assert_eq!(expected.revision().get(), 2);
+        // The second epoch covers the first task's former tail. Its newer
+        // intervening task is the raw history that must reach the worker.
+        let retained_marker = "actual intervening task completed";
+        assert!(expected.context().chronology().iter().any(|event| {
+            event.block().source == ContextSourceKind::ActionResult
+                && event.block().content.contains(retained_marker)
+        }));
         let profile = service.agent_turn_model_profile(&parent).unwrap().clone();
         service
             .apply_routing_selected_transition(
@@ -146,8 +153,9 @@ fn routed_worker_first_request_preserves_typed_head_and_frozen_raw_source() {
                 .count(),
             1
         );
-        assert!(requests[0].contains("ORIGINAL_PARENT_RAW_TAIL"));
+        assert!(requests[0].contains(retained_marker));
         assert!(requests[0].contains("PARENT_COMPLETED_BEFORE_ROUTING"));
+        assert!(!requests[0].contains("ORIGINAL_PARENT_RAW_TAIL"));
         assert!(!requests[0].contains("COVERED_PARENT_SOURCE"));
         assert!(!requests[0].contains("LATER_PARENT_APPEND_MUST_NOT_LEAK"));
         assert!(

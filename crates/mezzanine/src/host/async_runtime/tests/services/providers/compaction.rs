@@ -150,29 +150,36 @@ pub(super) async fn qualify(attached: bool, typed: bool) {
             }
         })
         .collect::<Vec<_>>();
-    // The completed task also owns a canonical committed-evidence member.
-    // Qualify its actual framing rather than assuming only assistant/result.
-    let selected_kinds = original
+    // The first request commits recovery facts and its request state before
+    // the assistant response. They are separate evidence in the same group.
+    let selected_members = original
         .iter()
         .filter_map(|row| {
             match mez_agent::TranscriptContextEvent::from_transcript_content(&row.content) {
                 Some(mez_agent::TranscriptContextEvent::ExecutionBlock {
                     source,
+                    label,
                     execution_group_id: Some(group),
                     ..
-                }) if group == groups[0] => Some(source),
+                }) if group == groups[0] => Some((source, label)),
                 _ => None,
             }
         })
         .collect::<Vec<_>>();
-    assert_eq!(
-        selected_kinds,
-        [
-            mez_agent::ContextSourceKind::CommittedEvidence,
-            mez_agent::ContextSourceKind::TranscriptAssistant,
-            mez_agent::ContextSourceKind::ActionResult,
-        ]
-    );
+    use mez_agent::ContextSourceKind::{ActionResult, CommittedEvidence, TranscriptAssistant};
+    let [
+        (CommittedEvidence, recovery),
+        (CommittedEvidence, state),
+        (TranscriptAssistant, assistant),
+        (ActionResult, result),
+    ] = selected_members.as_slice()
+    else {
+        panic!("unexpected selected execution members: {selected_members:?}");
+    };
+    assert_eq!(recovery, "canonical recovery facts");
+    assert_eq!(state, "Mezzanine request state");
+    assert!(assistant.starts_with("assistant response for "));
+    assert_eq!(result, "action result say-1");
     let expected_markers = selected_records
         .iter()
         .map(|content| content.matches("typed-result-1").count())

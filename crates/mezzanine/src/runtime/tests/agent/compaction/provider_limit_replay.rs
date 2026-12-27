@@ -36,50 +36,6 @@ fn runtime_provider_context_limit_error_compacts_context_multiple_times() {
             );
         }
         let before = service.agent_turn_contexts()[&turn_id].clone();
-        let original = mez_agent::ReplayEpochContext::from_owned_context(
-            mez_agent::ReplayConversationId::new(&conversation).unwrap(),
-            before.clone(),
-        )
-        .unwrap();
-        let selected = match original
-            .prepare_compaction(mez_agent::ReplayTailPolicy::new(40_000, 10).unwrap())
-            .unwrap()
-        {
-            mez_agent::ReplayCompactionPreparation::Ready(plan) => plan,
-            other => panic!("expected original closed source for epoch {attempt}: {other:?}"),
-        };
-        let expected_tail = before.chronology()[selected.summary_input().len()..].to_vec();
-        if attempt == 1 {
-            let group = expected_tail
-                .iter()
-                .find(|event| event.block().source == ContextSourceKind::TranscriptAssistant)
-                .unwrap()
-                .execution_group_id()
-                .unwrap();
-            inherited = expected_tail
-                .iter()
-                .filter(|event| event.execution_group_id() == Some(group))
-                .cloned()
-                .collect();
-            assert!(
-                !inherited.is_empty(),
-                "first epoch must retain a closed group"
-            );
-        } else {
-            let group_source = if attempt == 2 {
-                &expected_tail[..]
-            } else {
-                selected.summary_input()
-            };
-            assert!(
-                inherited.iter().all(|event| group_source.contains(event)),
-                "second epoch retains the group, third consumes its original occurrences"
-            );
-            assert_eq!(
-                selected.summary_input()[0].record().occurrence_id(),
-                previous_head.unwrap()
-            );
-        }
         assert!(
             service
                 .recover_agent_provider_context_limit_failure(
@@ -92,18 +48,78 @@ fn runtime_provider_context_limit_error_compacts_context_multiple_times() {
         );
         assert_eq!(service.agent_turn_contexts()[&turn_id], before);
         assert!(!service.agent_provider_task_is_pending(&turn_id));
-        let input = crate::test_support::compaction_source::rendered_source(
-            service
-                .pending_agent_compaction_task_for_tests("%1")
-                .unwrap(),
-        )
-        .unwrap();
+        let task = service
+            .pending_agent_compaction_task_for_tests("%1")
+            .unwrap();
+        let selected = task.replay_source.as_ref().unwrap().frozen_plan();
+        // A capture that silently drops an occurrence must not also shrink
+        // the publication oracle. Keep the original order, including any
+        // protected islands before the retained suffix.
+        let removed = selected
+            .summary_input()
+            .iter()
+            .map(|event| event.record().occurrence_id())
+            .collect::<std::collections::BTreeSet<_>>();
+        let expected_tail = before
+            .chronology()
+            .iter()
+            .filter(|event| !removed.contains(&event.record().occurrence_id()))
+            .cloned()
+            .collect::<Vec<_>>();
+        assert!(selected.retained_raw_events().eq(expected_tail.iter()));
+        if attempt == 1 {
+            let group = before
+                .chronology()
+                .iter()
+                .find(|event| {
+                    event.block().source == ContextSourceKind::TranscriptAssistant
+                        && event.block().content.contains("ORIGINAL_INHERITED_TAIL")
+                })
+                .unwrap()
+                .execution_group_id()
+                .unwrap();
+            inherited = before
+                .chronology()
+                .iter()
+                .filter(|event| event.execution_group_id() == Some(group))
+                .cloned()
+                .collect();
+            assert!(
+                selected
+                    .retained_raw_events()
+                    .filter(|event| event.execution_group_id() == Some(group))
+                    .eq(inherited.iter()),
+                "first epoch must retain the complete original group in order"
+            );
+        } else {
+            let group = inherited[0].execution_group_id().unwrap();
+            assert!(
+                expected_tail
+                    .iter()
+                    .all(|event| event.execution_group_id() != Some(group)),
+                "the original group must not survive its selection or reappear later"
+            );
+            let expected_selected = if attempt == 2 { &inherited[..] } else { &[] };
+            assert!(
+                selected
+                    .summary_input()
+                    .iter()
+                    .filter(|event| event.execution_group_id() == Some(group))
+                    .eq(expected_selected.iter()),
+                "the second epoch consumes the original group, and the third must not reread it"
+            );
+            assert_eq!(
+                selected.summary_input()[0].record().occurrence_id(),
+                previous_head.unwrap()
+            );
+        }
+        let input = crate::test_support::compaction_source::rendered_source(task).unwrap();
         if attempt == 1 {
             assert!(input.contains("ORIGINAL_FIRST_EPOCH_SOURCE"));
             assert!(!input.contains("ORIGINAL_INHERITED_TAIL"));
         } else {
             assert_eq!(input.matches(previous_summary.unwrap()).count(), 1);
-            assert_eq!(input.contains("ORIGINAL_INHERITED_TAIL"), attempt == 3);
+            assert_eq!(input.contains("ORIGINAL_INHERITED_TAIL"), attempt == 2);
             assert!(!input.contains("ORIGINAL_FIRST_EPOCH_SOURCE"));
         }
         let summary = match attempt {
