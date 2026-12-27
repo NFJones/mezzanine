@@ -5,6 +5,147 @@
 use super::*;
 use futures_util::FutureExt;
 
+/// A durable same-root receipt can exhaust unchanged policy after selection.
+/// The original monitor must repark without HTTP and send once after a lift.
+#[tokio::test]
+async fn budget_reconsideration_late_receipt_reparks_selected_inference() {
+    Box::pin(qualify_late_receipt()).await;
+}
+
+/// Steps the original monitor through both selection windows. The earlier
+/// attempt is a fixture registration; its receipt and the resumed send use
+/// the real budget store and native admission path respectively.
+async fn qualify_late_receipt() {
+    use crate::storage::token_usage::budget::receipts::{BudgetAttempt, BudgetReceipt};
+    use mez_agent::token_budget::{BudgetAttemptId, UsageSnapshot};
+
+    let Prepared {
+        mut service,
+        mut dispatch,
+        store,
+        member,
+        mut root,
+    } = prepared_case(BudgetLimits {
+        input: TokenLimit::Limited(0),
+        output: TokenLimit::Unlimited,
+    })
+    .await;
+    let attempt = BudgetAttempt {
+        namespace: member.namespace.clone(),
+        id: BudgetAttemptId::new("late-previous-attempt").unwrap(),
+        root: member.root.clone(),
+        conversation: member.conversation.clone(),
+        model: mez_agent::ModelTokenUsageKey::new("local-chat", "fixture"),
+        purpose: BudgetAttemptPurpose::Execution,
+        reporting_origin: None,
+    };
+    service.set_config_root(root.0.as_ref().unwrap().clone());
+    let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+    dispatch
+        .budget_owner
+        .as_mut()
+        .unwrap()
+        .gate_title_grant_for_tests(gate.clone());
+    service.cancel_agent_session_title_task(&member.conversation);
+    let sends = Arc::new(AtomicUsize::new(0));
+    let (provider, server) = combined::endpoint(false, sends.clone()).await;
+    dispatch.provider = provider;
+    let turn = dispatch.turn.turn_id.clone();
+    let agent = AgentId::opaque(dispatch.turn.agent_id.clone()).unwrap();
+    let drains = ProviderObservationDrains::default();
+    let (handle, actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+    let control = async {
+        let mut worker = Some(tokio::spawn(monitor_runtime_agent_provider_dispatch(
+            handle.clone(),
+            agent,
+            turn.clone(),
+            dispatch,
+            drains.clone(),
+        )));
+        let wait_for_park = || async {
+            tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    if handle.drain_timer_side_effects(64).await.unwrap().iter().any(|effect| matches!(effect,
+                        RuntimeSideEffect::CancelTimer { key } if key.kind == crate::runtime::RuntimeTimerKind::ProviderClaim && key.owner_id == turn
+                    )) { break; }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.expect("original inference did not park");
+        };
+        let exercise = std::panic::AssertUnwindSafe(async {
+            wait_for_park().await;
+            super::super::remember_retirement::publish_policy(&store, "late-first-lift", 'c', BudgetLimits {
+                input: TokenLimit::Limited(11), output: TokenLimit::Unlimited,
+            }).await;
+            tokio::time::timeout(Duration::from_secs(8), gate.0.notified()).await.unwrap();
+            let policy = store.budget_policy_projection().unwrap();
+            let writer = store.clone();
+            let receipt = tokio::task::spawn_blocking(move || {
+                // Seed a synthetic expense source only after selection. A
+                // pre-existing nonterminal row independently blocks finite-root selection.
+                assert!(writer.register_budget_attempt(&attempt).unwrap());
+                writer.commit_budget_receipt(&BudgetReceipt {
+                    id: BudgetReceiptId::new("late-terminal-usage").unwrap(),
+                    attempt,
+                    snapshot: UsageSnapshot { input: Some(11), output: Some(3), terminal: true },
+                    reporting: None,
+                })
+            }).await.unwrap().unwrap();
+            assert_eq!(receipt.known, UsageTotals { input: 11, output: 3 });
+            assert_eq!(store.budget_policy_projection().unwrap(), policy);
+            gate.1.notify_one();
+            wait_for_park().await;
+            assert_eq!(sends.load(Ordering::SeqCst), 0);
+            assert!(!worker.as_ref().unwrap().is_finished());
+
+            super::super::remember_retirement::publish_policy(&store, "late-second-lift", 'd', BudgetLimits {
+                input: TokenLimit::Limited(100), output: TokenLimit::Unlimited,
+            }).await;
+            tokio::time::timeout(Duration::from_secs(8), gate.0.notified()).await.unwrap();
+            assert_eq!(sends.load(Ordering::SeqCst), 0);
+            gate.1.notify_one();
+            let joined = tokio::time::timeout(Duration::from_secs(10), worker.as_mut().unwrap()).await.unwrap();
+            worker.take();
+            let (event, _) = joined.unwrap().unwrap().unwrap();
+            assert!(matches!(event, RuntimeEvent::AgentProvider(AgentProviderEvent::BudgetSettled { completion, .. }) if matches!(completion.as_ref(), AgentProviderEvent::Completed { .. })));
+        }).catch_unwind().await;
+        if let Some(worker) = worker {
+            worker.abort();
+            let _ = worker.await;
+        }
+        let server = join_server(server, Duration::from_secs(2)).await;
+        let pending: Vec<_> = drains.lock().unwrap().values().cloned().collect();
+        for drain in pending {
+            drain.abort.abort();
+            drain.completed.observe().await;
+            flush_pending_provider_observations(&handle, &drain.pending)
+                .await
+                .unwrap();
+        }
+        handle.shutdown().await.unwrap();
+        (exercise, server)
+    };
+    let ((exercise, server), mut exit) = tokio::join!(control, actor.run());
+    exit.service.terminate_all_pane_processes().unwrap();
+    drop((exit, handle, drains));
+    if let Err(panic) = exercise {
+        std::panic::resume_unwind(panic);
+    }
+    assert!(
+        server.is_ok(),
+        "loopback request did not complete: {server:?}"
+    );
+    assert_eq!(sends.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        store.budget_account(&member.root).unwrap().known,
+        UsageTotals {
+            input: 22,
+            output: 6
+        }
+    );
+    root.cleanup();
+}
+
 #[tokio::test]
 async fn budget_fresh_title_cannot_overtake_selected_ordinary_window() {
     Box::pin(qualify(false)).await;

@@ -620,12 +620,24 @@ async fn request_bound_actor_exhausted_root_settles_original_reply_without_reacq
         Box::pin(qualify_exhausted_request_wait(
             enroll_before_wait,
             storeless,
+            false,
         ))
         .await;
     }
 }
 
-async fn qualify_exhausted_request_wait(enroll_before_wait: bool, storeless: bool) {
+/// A sufficient durable lift clears only the numeric hold. The selected
+/// request must still settle before the original parent becomes runnable.
+#[tokio::test(flavor = "current_thread")]
+async fn request_bound_actor_budget_lift_does_not_settle_pending_wait() {
+    Box::pin(qualify_exhausted_request_wait(true, false, true)).await;
+}
+
+async fn qualify_exhausted_request_wait(
+    enroll_before_wait: bool,
+    storeless: bool,
+    lift_before_reply: bool,
+) {
     use mez_agent::messaging::{Envelope, MessageScope, Recipient};
 
     let (mut actor, parent, _, mut generations, primary) = Box::pin(actor_fixture_with_lifetime(
@@ -770,6 +782,29 @@ async fn qualify_exhausted_request_wait(enroll_before_wait: bool, storeless: boo
         .service
         .execute_terminal_command(&primary, "list-panes")
         .unwrap();
+    if lift_before_reply {
+        Box::pin(lift_original_wait_budget(&actor, &parent)).await;
+        Box::pin(refresh_original_wait_budget(&mut actor, &parent)).await;
+        assert!(
+            actor
+                .service
+                .budget_activity_observed_unlimited_input_for_tests(&parent.turn_id)
+        );
+        assert_ne!(
+            actor.service.tracked_message_request_usage(),
+            ((0, 0, 0), 0)
+        );
+        assert_eq!(
+            actor
+                .service
+                .agent_turn_ledger()
+                .turn(&parent.turn_id)
+                .unwrap()
+                .state,
+            AgentTurnState::Blocked
+        );
+        assert_original_wait_offers(&actor, &parent, 0);
+    }
     let now = async_runtime_current_unix_millis();
     actor
         .service
@@ -822,6 +857,13 @@ async fn qualify_exhausted_request_wait(enroll_before_wait: bool, storeless: boo
         actor.service.tracked_message_request_usage(),
         ((0, 0, 0), 0)
     );
+    if lift_before_reply {
+        for _ in 0..2 {
+            Box::pin(refresh_original_wait_budget(&mut actor, &parent)).await;
+            assert_original_wait_offers(&actor, &parent, 1);
+        }
+        return;
+    }
     let report = actor
         .service
         .runtime_budget_root_report(&root)
@@ -849,6 +891,79 @@ async fn qualify_exhausted_request_wait(enroll_before_wait: bool, storeless: boo
         "{screen}"
     );
     Box::pin(assert_budget_held_reacquisition(&mut actor, &parent)).await;
+    Box::pin(lift_original_wait_budget(&actor, &parent)).await;
+    for _ in 0..2 {
+        Box::pin(refresh_original_wait_budget(&mut actor, &parent)).await;
+        assert_original_wait_offers(&actor, &parent, 1);
+    }
+}
+
+/// Counts only provider offers for the original parent, not independent work.
+fn assert_original_wait_offers(
+    actor: &DialogueActor,
+    parent: &mez_agent::AgentTurnRecord,
+    count: usize,
+) {
+    assert_eq!(
+        actor
+            .service
+            .pending_agent_provider_tasks()
+            .iter()
+            .filter(|offer| offer.turn_id == parent.turn_id)
+            .count(),
+        count,
+        "unexpected provider offer count for the original parent"
+    );
+}
+
+/// Changes only the fixture root's durable input limit, not its wait or usage.
+async fn lift_original_wait_budget(actor: &DialogueActor, parent: &mez_agent::AgentTurnRecord) {
+    use crate::storage::token_usage::TokenUsageStore;
+    use crate::storage::token_usage::budget::operations::BudgetPolicyOperation;
+    use mez_agent::token_budget::{BudgetOverride, TokenLimit};
+
+    let store = TokenUsageStore::new(actor.1.join("usage.sqlite"));
+    let conversation = parent.conversation_id.clone();
+    tokio::task::spawn_blocking(move || {
+        let (member, _) = store.budget_membership(&conversation).unwrap().unwrap();
+        store.commit_budget_policy(&BudgetPolicyOperation {
+            id: "wait-fixture-lift-original".into(),
+            namespace: member.namespace,
+            root: member.root,
+            input: Some(BudgetOverride::Explicit(TokenLimit::Unlimited)),
+            output: None,
+        })
+    })
+    .await
+    .unwrap()
+    .unwrap();
+}
+
+/// Uses the ordinary actor adoption and scheduler wake after an off-actor read.
+async fn refresh_original_wait_budget(
+    actor: &mut DialogueActor,
+    parent: &mez_agent::AgentTurnRecord,
+) {
+    let work = actor
+        .service
+        .prepare_budget_activity_read(&parent.turn_id)
+        .unwrap()
+        .unwrap();
+    let read = tokio::task::spawn_blocking(move || work.execute())
+        .await
+        .unwrap();
+    let (reply, received) = tokio::sync::oneshot::channel();
+    assert!(
+        !Box::pin(
+            actor.handle_request(AsyncRuntimeRequest::ApplyBudgetActivityRead {
+                read,
+                wake_provider: true,
+                reply,
+            })
+        )
+        .await
+    );
+    assert!(received.await.unwrap().unwrap());
 }
 
 /// Installs a real numeric hold without changing the original conversation or
