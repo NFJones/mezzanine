@@ -296,7 +296,7 @@ fn deepseek_shim_arguments_to_maap_json(
         DeepSeekParseError::invalid_args("DeepSeek shim arguments must be a JSON object")
     })?;
     let rationale = required_deepseek_shim_string(object, "rationale")?;
-    let action = match shim_kind {
+    let mut action = match shim_kind {
         DeepSeekMaapShimKind::CapabilityDecision => serde_json::json!({
             "type": "request_capability",
             "capability": required_deepseek_shim_string(object, "capability")?,
@@ -313,6 +313,9 @@ fn deepseek_shim_arguments_to_maap_json(
         }),
         DeepSeekMaapShimKind::ActionDispatch => unreachable!("handled above"),
     };
+    if let Some(filter) = object.get("filter_shell_command") {
+        action["filter_shell_command"] = filter.clone();
+    }
     Ok(serde_json::json!({
         "rationale": rationale,
         "actions": [action]
@@ -914,6 +917,33 @@ mod tests {
         AllowedActionSet, MAAP_ACTION_BATCH_TOOL_NAME as OPENAI_MAAP_FUNCTION_TOOL_NAME,
         ModelInteractionKind, ModelMessage,
     };
+
+    /// Legacy control shims must not discard a filter field while rebuilding
+    /// a canonical action. It still needs the canonical pre-execution check.
+    #[test]
+    fn deepseek_control_shims_do_not_drop_filter_fields() {
+        for kind in [
+            DeepSeekMaapShimKind::CapabilityDecision,
+            DeepSeekMaapShimKind::RespondOnly,
+        ] {
+            let args = serde_json::json!({
+                "rationale": "test",
+                "status": "final",
+                "text": "done",
+                "capability": "shell_command",
+                "reason": "test",
+                "filter_shell_command": "head -1"
+            });
+            let batch = deepseek_shim_arguments_to_maap_json(&args.to_string(), kind).unwrap();
+            let error =
+                parse_maap_action_batch_json_for_turn(&batch, "turn-1", "agent-1").unwrap_err();
+            assert!(
+                error
+                    .message()
+                    .starts_with("actions[0].filter_shell_command")
+            );
+        }
+    }
 
     /// Builds a minimal DeepSeek model request for provider-shape tests.
     fn deepseek_test_request(messages: Vec<ModelMessage>) -> ModelRequest {

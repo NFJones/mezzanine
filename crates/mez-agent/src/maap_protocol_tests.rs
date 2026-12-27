@@ -684,6 +684,52 @@ fn maap_parser_rejects_removed_action_metadata() {
     }
 }
 
+/// A control action cannot request an executable output filter. Reject the
+/// entire batch and point to the actual field, even after an executable sibling.
+#[test]
+fn maap_parser_rejects_filter_on_final_control_action() {
+    let raw = serde_json::json!({
+        "rationale": "test action batch rationale",
+        "actions": [
+            {"type": "shell_command", "summary": "Print a value", "command": "printf test"},
+            {"type": "say", "status": "final", "text": "done", "filter_shell_command": "head -1"}
+        ]
+    });
+    let error =
+        parse_maap_action_batch_json_for_turn(&raw.to_string(), "turn-1", "agent-1").unwrap_err();
+    assert!(
+        error
+            .message()
+            .starts_with("actions[1].filter_shell_command")
+    );
+}
+
+/// Unsupported filtering must not silently run the base action. Only an
+/// omitted or explicitly null modifier may leave the ordinary action intact.
+#[test]
+fn maap_parser_rejects_non_null_filter_on_executable_action() {
+    let mut raw = serde_json::json!({
+        "rationale": "test action batch rationale",
+        "actions": [{"type": "shell_command", "summary": "Print a value", "command": "printf test"}]
+    });
+    let parse = |value: &serde_json::Value| {
+        parse_maap_action_batch_json_for_turn(&value.to_string(), "turn-1", "agent-1")
+    };
+    let original = parse(&raw).unwrap();
+    raw["actions"][0]["filter_shell_command"] = serde_json::Value::Null;
+    assert_eq!(parse(&raw).unwrap(), original);
+
+    for invalid in [serde_json::json!("head -1"), serde_json::json!(true)] {
+        raw["actions"][0]["filter_shell_command"] = invalid;
+        let error = parse(&raw).unwrap_err();
+        assert!(
+            error
+                .message()
+                .starts_with("actions[0].filter_shell_command")
+        );
+    }
+}
+
 #[test]
 /// Verifies compact provider-native MAAP output can omit runtime-owned batch
 /// fields and default shell fields. Mezzanine stamps identity locally and

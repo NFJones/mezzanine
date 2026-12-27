@@ -1496,6 +1496,14 @@ fn parse_maap_action_value(
         .as_object()
         .ok_or_else(|| MaapContractError::invalid_args("maap action must be a JSON object"))?;
     let action_type = required_string(object, "type")?;
+    // A non-null filter is a second executable operation, not an ignorable
+    // option. Until compound authorization and result custody are wired, do
+    // not admit the original action on its own.
+    if optional_string(object, "filter_shell_command")?.is_some() {
+        return Err(MaapContractError::invalid_args(
+            "maap field filter_shell_command is not supported",
+        ));
+    }
     if object.contains_key("rationale") {
         return Err(MaapContractError::invalid_args(
             "maap action contains unsupported field rationale",
