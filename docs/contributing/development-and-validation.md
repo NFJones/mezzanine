@@ -136,6 +136,32 @@ with all targets and features using Cargo's `test-opt1` profile. That profile
 keeps debug assertions and overflow checks. The runner takes each harness's
 working directory and environment from Cargo and uses the short physical `/tmp`.
 
+If a cold Linux build exceeds the runner's deadline or the compiler is killed
+before discovery, prebuild the same test matrix in a fresh artifact directory.
+The following procedure reached named test execution with Rust 1.95.0 and two
+Cargo build jobs. Run both commands from the workspace root with the same
+sources and environment. If the bounded prebuild times out, first confirm it
+has stopped, then resume it using the same directory and build settings.
+
+```sh
+mkdir -p target
+build_dir="$(mktemp -d "$PWD/target/workspace-prebuild.XXXXXX")"
+export CARGO_TARGET_DIR="$build_dir" CARGO_BUILD_BUILD_DIR="$build_dir"
+export CARGO_BUILD_JOBS=2 RUSTUP_TOOLCHAIN=1.95.0
+export TMPDIR="$(cd /tmp && pwd -P)"
+timeout 1200s cargo test --profile test-opt1 --workspace --all-targets \
+  --all-features --no-fail-fast --locked --quiet --no-run
+# Run only after the prebuild succeeds.
+python3 -B scripts/run-workspace-tests.py
+```
+
+Do not share the artifact directory with another checkout. When qualifying a
+change that adds tests, verify the runner discovered those tests. A successful
+prebuild or discovery is not a passing suite: use the runner's final result
+and named outcomes. After the processes have stopped, remove the generated
+build directory if no longer needed; retain failure receipts separately when
+needed for diagnosis.
+
 On Linux, the runner splits the product library into disjoint batches with up
 to four six-thread harnesses and one four-thread lane, scaled down to available
 CPUs. Two timing-sensitive fixtures run once, serially after the parallel phase,
