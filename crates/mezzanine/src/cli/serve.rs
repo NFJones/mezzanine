@@ -664,11 +664,13 @@ impl ServeCliArgs {
 /// Pairs concrete foreground startup intent with its mandatory outer native
 /// owner. Callers obtain the owner from the retained CLI outcome before factory
 /// construction; this bundle supplies no default/untracked ownership fallback.
-pub(super) struct OwnedRuntimeDaemonStartup {
+pub(super) struct OwnedRuntimeDaemonStartup<Announce> {
     /// Initial/restore policy consumed by the existing session factory.
     pub(super) startup: RuntimeDaemonStartup,
     /// Exact cleanup owner independently retained by the outer CLI lifetime.
     pub(super) native: mez_mux::process::PaneProcessRetirementOwner,
+    /// Publishes the foreground startup record only after factory success.
+    pub(super) announce_ready: Announce,
 }
 
 /// Carries Runtime Daemon Startup state for this subsystem.
@@ -828,8 +830,6 @@ pub(super) async fn run_serve<W: Write>(
         options.message_socket.is_some(),
         options.event_socket.is_some(),
     );
-    write_json_or_plain(stdout, output_format, &startup)?;
-    stdout.flush()?;
 
     run_foreground_control_daemon(
         session,
@@ -846,6 +846,10 @@ pub(super) async fn run_serve<W: Write>(
                 explicit_command: None,
             },
             native: native.foreground(),
+            announce_ready: || {
+                write_json_or_plain(stdout, output_format, &startup)?;
+                Ok(stdout.flush()?)
+            },
         },
     )
     .await
@@ -970,11 +974,10 @@ pub(super) fn validate_serve_options(options: &ParsedServeOptions) -> Result<()>
     Ok(())
 }
 
-/// Runs the run foreground control daemon operation for this subsystem.
+/// Starts a foreground runtime, announces readiness, then serves it.
 ///
-/// The function keeps parsing, state changes, and error propagation in
-/// the owning module so callers receive typed results instead of relying
-/// on duplicated control-flow logic.
+/// A failed announcement still retires the exact runtime through its normal
+/// shutdown path, with cleanup failures reported alongside the I/O error.
 pub(super) async fn run_foreground_control_daemon(
     session: Session,
     socket_path: PathBuf,
@@ -982,9 +985,13 @@ pub(super) async fn run_foreground_control_daemon(
     created_at_unix_seconds: u64,
     config: LoadedRuntimeConfig,
     options: ParsedServeOptions,
-    owned_startup: OwnedRuntimeDaemonStartup,
+    owned_startup: OwnedRuntimeDaemonStartup<impl FnOnce() -> Result<()>>,
 ) -> Result<()> {
-    let OwnedRuntimeDaemonStartup { startup, native } = owned_startup;
+    let OwnedRuntimeDaemonStartup {
+        startup,
+        native,
+        announce_ready,
+    } = owned_startup;
     let attached_primary_client_id = options.attached_primary_client_id.clone();
     let config_layers = direct_unix_session_config_layers(config.layers);
     let runtime = SessionFactory::create_with_native_owner(
@@ -1045,6 +1052,14 @@ pub(super) async fn run_foreground_control_daemon(
             handle.actor().clone(),
             resize_client_id,
         )?);
+    }
+    if let Err(error) = announce_ready() {
+        let mut failures = crate::error::TeardownErrors::default();
+        failures.record("foreground readiness announcement", error);
+        if let Err(error) = runtime.run(Vec::new(), std::future::ready(())).await {
+            failures.record("foreground runtime shutdown", error);
+        }
+        return failures.finish();
     }
     let completion = runtime.run(services, foreground_shutdown_signal()).await?;
     let _ = (completion.service, completion.supervision);

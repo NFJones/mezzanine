@@ -57,6 +57,16 @@ daemon; add
 
 ## Foreground service options
 
+The token-usage ledger (`token-usage.sqlite`) and the shared agent transcript
+store (`agent-sessions/`) are required even when starting a session only for
+shell use. If either cannot initialize, foreground startup fails with a
+store-specific diagnostic and does not print `serving: true`. It does not
+substitute empty accounting or history. Resolve the storage or permission
+problem, or use a Mezzanine version that supports the reported newer schema,
+then start the session again. Preserve the original ledger and transcripts;
+do not delete them to make startup pass. A rebuilt derived catalog is not a
+replacement for these authoritative records.
+
 Ordinary daemon launch recovers independent transcript append receipts before
 restoring saved agent bindings. If a conversation's receipt conflicts with its
 saved source, its raw transcript is malformed, or its missing history cannot be

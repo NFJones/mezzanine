@@ -312,8 +312,6 @@ pub(super) async fn run_restored_snapshot_daemon<W: Write>(
         options.event_socket.is_some(),
         resume_plan_json(&restored.resume_plan),
     );
-    write_json_or_plain(stdout, output_format, &startup)?;
-    stdout.flush()?;
 
     run_foreground_control_daemon(
         restored.session,
@@ -331,6 +329,10 @@ pub(super) async fn run_restored_snapshot_daemon<W: Write>(
                 restart_command,
             },
             native: native.foreground(),
+            announce_ready: || {
+                write_json_or_plain(stdout, output_format, &startup)?;
+                Ok(stdout.flush()?)
+            },
         },
     )
     .await

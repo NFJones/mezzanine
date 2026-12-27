@@ -3077,6 +3077,13 @@ When `mez serve` or an equivalent foreground service command is used,
 Mezzanine MUST create a session, launch the initial pane shell on a
 pseudoterminal, bind the selected local control endpoint, and keep the service
 running until the session is terminated or the service is otherwise shut down.
+The session factory MUST initialize the token usage ledger and the shared
+agent transcript store before starting the pane, including for shell-only
+use. Whole-store initialization failure MUST abort startup with a diagnostic
+identifying the failing store; it MUST NOT substitute empty accounting or
+history. The foreground command MUST NOT announce `serving: true` before
+successful session startup. A refusal scoped to one saved conversation remains
+distinct from whole-store unavailability.
 The service command MUST NOT create a primary client by itself; primary
 attachment MUST happen through a verified interactive client attach flow. While
 the service is running, resumable session metadata SHOULD be visible through

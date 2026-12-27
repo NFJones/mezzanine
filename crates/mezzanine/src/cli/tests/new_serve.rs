@@ -386,6 +386,96 @@ fn serve_starts_foreground_control_daemon() {
     let _ = fs::remove_dir_all(home);
 }
 
+/// A whole-store refusal is fatal even for an ordinary shell session. A bad
+/// ledger or blocked transcript root must not be replaced, advertised as
+/// ready, or leave a control socket behind after the CLI returns.
+#[test]
+fn serve_refuses_unavailable_required_agent_stores_before_announcing() {
+    for (name, expected) in [
+        (
+            "token-usage.sqlite",
+            "required token usage store unavailable",
+        ),
+        (
+            "agent-sessions",
+            "required agent transcript store unavailable",
+        ),
+    ] {
+        let (env, home) = test_env(name);
+        let paths = env.config_paths().unwrap();
+        paths.ensure_default_config().unwrap();
+        let blocked = paths.root().join(name);
+        let original = b"intentionally not a database or directory";
+        fs::write(&blocked, original).unwrap();
+        let socket = home.join("runtime/serve.sock");
+        let mut stdout = Vec::new();
+        let result = run_with(
+            vec![
+                "mez".into(),
+                "-S".into(),
+                socket.to_str().unwrap().into(),
+                "serve".into(),
+                "--no-aux-sockets".into(),
+            ],
+            env,
+            false,
+            &mut stdout,
+            &mut Vec::new(),
+        );
+        let retained = fs::read(blocked);
+        let socket_left = socket.exists();
+        fs::remove_dir_all(home).unwrap();
+        let error = result.unwrap_err();
+        assert!(error.message().contains(expected), "{error}");
+        assert!(stdout.is_empty(), "{}", String::from_utf8_lossy(&stdout));
+        assert!(!socket_left);
+        assert_eq!(retained.unwrap(), original);
+    }
+}
+
+/// An output failure after factory success must preserve the I/O cause and
+/// retire the live startup resources instead of leaving a daemon behind.
+#[test]
+fn serve_retires_runtime_when_readiness_output_fails() {
+    struct BrokenOutput;
+    impl std::io::Write for BrokenOutput {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let (env, home) = test_env("serve-readiness-output-failure");
+    let socket = home.join("runtime/serve.sock");
+    let result = block_on_cli_code(crate::cli::run_with(
+        vec![
+            "mez".into(),
+            "-S".into(),
+            socket.to_str().unwrap().into(),
+            "serve".into(),
+            "--no-aux-sockets".into(),
+        ],
+        env,
+        false,
+        &mut BrokenOutput,
+        &mut Vec::new(),
+    ));
+    let socket_left = socket.exists();
+    fs::remove_dir_all(home).unwrap();
+    let error = result.unwrap_err();
+    assert_eq!(error.io_kind(), Some(std::io::ErrorKind::BrokenPipe));
+    assert!(
+        error
+            .message()
+            .contains("foreground readiness announcement")
+    );
+    assert!(!error.message().contains("also failed"), "{error}");
+    assert!(!socket_left);
+}
+
 /// Verifies synchronous control-response reads fail at the socket boundary when
 /// EOF arrives before a full protocol frame. Callers should not pass partial
 /// buffers to the strict frame decoder and leak its low-level header diagnostic

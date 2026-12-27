@@ -811,12 +811,18 @@ async fn initialize_session_dependencies(
 ) -> Result<(SnapshotRepository, Option<InitialTranscriptRestore>)> {
     service.set_config_root(config.root.clone());
     let token_usage_store = TokenUsageStore::under_config_root(&config.root);
-    token_usage_store.initialize(created_at_unix_seconds)?;
+    token_usage_store
+        .initialize(created_at_unix_seconds)
+        .map_err(|error| error.with_context("required token usage store unavailable"))?;
     service.set_token_usage_store(token_usage_store);
     let transcript_store = AgentTranscriptStore::under_config_root(config.root.clone());
+    let transcript_error =
+        |error| MezError::from(error).with_context("required agent transcript store unavailable");
     let initial_transcript = if ordinary_initial {
         let session = service.session();
-        let records = transcript_store.load_agent_session_metadata(session.id.as_str())?;
+        let records = transcript_store
+            .load_agent_session_metadata(session.id.as_str())
+            .map_err(transcript_error)?;
         let eligible = records
             .iter()
             .filter(|record| {
@@ -829,16 +835,23 @@ async fn initialize_session_dependencies(
             })
             .map(|record| record.conversation_id.as_str())
             .collect();
-        let refusals =
-            transcript_store.initialize_for_initial_startup(created_at_unix_seconds, &eligible)?;
+        let refusals = transcript_store
+            .initialize_for_initial_startup(created_at_unix_seconds, &eligible)
+            .map_err(transcript_error)?;
         (!refusals.is_empty()).then_some(InitialTranscriptRestore { records, refusals })
     } else {
-        transcript_store.initialize(created_at_unix_seconds)?;
+        transcript_store
+            .initialize(created_at_unix_seconds)
+            .map_err(transcript_error)?;
         None
     };
     // Select once before restoration and visibility. Both direct reservations
     // and ordered effects retain this same destination and writer protocol.
-    service.set_agent_transcript_store(transcript_store.with_recorded_presentation()?);
+    service.set_agent_transcript_store(
+        transcript_store
+            .with_recorded_presentation()
+            .map_err(transcript_error)?,
+    );
     service.set_auth_store(AuthStore::new(AuthPaths::under_config_root(&config.root)));
     let trust_path = default_trust_database_path(&config.root);
     service.set_project_trust_store(
