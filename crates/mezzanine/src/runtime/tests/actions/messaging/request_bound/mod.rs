@@ -355,4 +355,77 @@ fn spawn_child(service: &mut RuntimeSessionService, parent: &AgentTurnRecord) ->
         .clone()
 }
 
+/// Finish the initial spawn before starting a user-owned loop. In the plain
+/// branch, prove its exact native occurrence spends a separate wake, so it
+/// cannot masquerade as the later loop or Stop event under test.
+fn finish_spawn_before_explicit_loop(
+    service: &mut RuntimeSessionService,
+    parent: &AgentTurnRecord,
+    child: &AgentTurnRecord,
+    tracked: bool,
+) {
+    if !tracked {
+        execute(
+            service,
+            parent,
+            AgentAction {
+                id: "wait-for-initial-spawn".into(),
+                payload: AgentActionPayload::Wait {
+                    for_message: None,
+                    from_agent: None,
+                },
+            },
+        );
+        assert_eq!(
+            service
+                .agent_turn_ledger()
+                .turn(&parent.turn_id)
+                .unwrap()
+                .state,
+            AgentTurnState::Blocked
+        );
+        assert!(!service.agent_provider_task_is_pending(&parent.turn_id));
+    }
+    service
+        .complete_running_agent_turn_and_start_ready(
+            child,
+            AgentTurnState::Completed,
+            "idle persistent child before explicit loop",
+        )
+        .unwrap();
+    if !tracked {
+        service
+            .deliver_pending_runtime_agent_messages(current_unix_millis())
+            .unwrap();
+        assert_eq!(
+            service
+                .agent_turn_ledger()
+                .turn(&parent.turn_id)
+                .unwrap()
+                .state,
+            AgentTurnState::Running
+        );
+        assert!(service.agent_provider_task_is_pending(&parent.turn_id));
+        assert_eq!(
+            service.agent_turn_executions()[&parent.turn_id].action_results[0]
+                .structured_content_json
+                .as_deref(),
+            Some(r#"{"state":"owned_child_completed"}"#)
+        );
+        let label = format!("owned-child-completion:{}", child.turn_id);
+        let mut exact = service.agent_turn_contexts()[&parent.turn_id]
+            .blocks()
+            .iter()
+            .filter(|block| block.label == label);
+        assert!(
+            exact
+                .next()
+                .unwrap()
+                .content
+                .contains("completed without provider output")
+        );
+        assert!(exact.next().is_none());
+    }
+}
+
 mod source;

@@ -27,13 +27,7 @@ fn request_bound_requested_stop_and_redirection_preserve_exact_owner_gates() {
             let child = if mode == "direct" {
                 initial.clone()
             } else {
-                service
-                    .complete_running_agent_turn_and_start_ready(
-                        &initial,
-                        AgentTurnState::Completed,
-                        "idle persistent child before explicit loop",
-                    )
-                    .unwrap();
+                finish_spawn_before_explicit_loop(&mut service, &parent, &initial, tracked);
                 service.execute_agent_shell_loop_command(&initial.pane_id,
                     "/loop --limit 3 --goal 'do independent work' perform the current iteration").unwrap();
                 service
@@ -98,6 +92,16 @@ fn request_bound_requested_stop_and_redirection_preserve_exact_owner_gates() {
                     AgentTurnState::Running
                 );
             }
+            assert_eq!(
+                service
+                    .agent_turn_ledger()
+                    .turn(&parent.turn_id)
+                    .unwrap()
+                    .state,
+                AgentTurnState::Blocked,
+                "{mode}/{tracked} before Stop"
+            );
+            assert!(!service.agent_provider_task_is_pending(&parent.turn_id));
             service
                 .execute_agent_shell_command_for_pane(&primary, &child.pane_id, "/stop")
                 .unwrap();

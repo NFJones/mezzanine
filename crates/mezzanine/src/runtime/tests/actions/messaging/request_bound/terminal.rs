@@ -213,7 +213,8 @@ fn request_bound_terminal_state_only_success_is_not_intentional_retirement() {
 /// A real goal-loop iteration can complete while its logical controller retains
 /// the result and creates later work. Only the accepted exact iteration may
 /// satisfy the tracked request; its result cannot be lost at the controller's
-/// early return or replaced by the new iteration. Plain waits remain parked.
+/// early return or replaced by the new iteration. A plain wait resumes for the
+/// initial owned spawn, not for the later user-started loop iteration.
 #[test]
 fn request_bound_terminal_loop_continuation_preserves_exact_iteration_result() {
     for tracked in [false, true] {
@@ -226,13 +227,7 @@ fn request_bound_terminal_loop_continuation_preserves_exact_iteration_result() {
                 .unwrap()
         );
         service.start_ready_agent_turns().unwrap();
-        service
-            .complete_running_agent_turn_and_start_ready(
-                &initial,
-                AgentTurnState::Completed,
-                "prepare persistent loop task",
-            )
-            .unwrap();
+        finish_spawn_before_explicit_loop(&mut service, &parent, &initial, tracked);
         service.execute_agent_shell_loop_command(&initial.pane_id,
             "/loop --limit 3 --goal 'complete the later iteration' produce the first iteration result").unwrap();
         let child = service
@@ -271,6 +266,15 @@ fn request_bound_terminal_loop_continuation_preserves_exact_iteration_result() {
                 .state,
             AgentTurnState::Running
         );
+        assert_eq!(
+            service
+                .agent_turn_ledger()
+                .turn(&parent.turn_id)
+                .unwrap()
+                .state,
+            AgentTurnState::Blocked
+        );
+        assert!(!service.agent_provider_task_is_pending(&parent.turn_id));
         let execution = execute(
             &mut service,
             &child,
@@ -342,12 +346,39 @@ fn request_bound_terminal_loop_continuation_preserves_exact_iteration_result() {
                     .state,
                 AgentTurnState::Blocked
             );
-            assert!(
-                !service.agent_turn_contexts()[&parent.turn_id]
-                    .blocks()
-                    .iter()
-                    .any(|b| b.label.starts_with("request-handoff:"))
+            assert!(!service.agent_provider_task_is_pending(&parent.turn_id));
+            let iteration_label = format!("owned-child-completion:{}", child.turn_id);
+            let later_label = format!("owned-child-completion:{}", later.turn_id);
+            let blocks = service.agent_turn_contexts()[&parent.turn_id]
+                .blocks()
+                .to_vec();
+            assert!(!blocks.iter().any(|block| {
+                block.label.starts_with("request-handoff:")
+                    || block.label == iteration_label
+                    || block.label == later_label
+            }));
+            let turns = service.agent_turn_ledger().turns().len();
+            service
+                .emit_subagent_task_result_for_execution(&child, &execution)
+                .unwrap();
+            service
+                .deliver_pending_runtime_agent_messages(current_unix_millis())
+                .unwrap();
+            assert_eq!(
+                service
+                    .agent_turn_ledger()
+                    .turn(&parent.turn_id)
+                    .unwrap()
+                    .state,
+                AgentTurnState::Blocked
             );
+            assert!(!service.agent_provider_task_is_pending(&parent.turn_id));
+            assert_eq!(service.agent_turn_ledger().turns().len(), turns);
+            assert_eq!(
+                service.agent_turn_contexts()[&parent.turn_id].blocks(),
+                blocks
+            );
+            assert_eq!(service.tracked_message_request_usage(), ((0, 0, 0), 0));
         }
         // Cleanup stays with the fixture's real lifecycle owners.
         service.terminate_all_pane_processes().unwrap();
