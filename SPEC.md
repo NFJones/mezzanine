@@ -22590,8 +22590,25 @@ The bounded delay receipt MUST be retained before attempting reacquisition.
 It settles only the wait control, with neither dependency satisfaction nor a
 progress witness. Backpressure or context faults MUST NOT discard the receipt
 or override a matching reply. The original request remains selectable and can
-still receive a genuine late reply. No automatic resend, task restart, cycle
-detection, or periodic inference is authorized. Plain waits are unchanged.
+still receive a genuine late reply. No automatic resend, task restart, or
+periodic inference is authorized. Plain waits are unchanged.
+
+Independently of that deadline, the runtime MAY detect a cycle of two or more
+exact native turns parked on explicit tracked waits. An edge requires canonical
+delivery of the selected request to the exact recipient turn that is now parked;
+addresses, correlation strings, child ancestry and natural-language expectations
+do not establish edges. Detection uses bounded, resumable local traversal, not
+provider polling. The runtime elects one eligible original turn deterministically
+by native agent, conversation and turn identity. Genuine outcomes and pending
+canonical work take precedence; independent holds still apply.
+
+The runtime MUST retain the election across transient refusal and commit the
+privacy-safe `dependency_cycle` wait result before fair reacquisition. It
+settles only the elected turn's wait control, without satisfying or consuming
+the request or witnessing progress. Unchanged repark and message-ID churn MUST
+NOT authorize another cycle continuation. No private peer work is disclosed,
+and no send, task, or action is replayed. This is not a general deadlock detector
+or a restart/replay guarantee.
 
 An authoritative **local owned-child unexpected terminal occurrence** MUST
 also permit the exact owning parent's peer wait to resume. Eligibility MUST

@@ -330,6 +330,7 @@ impl RuntimeSessionService {
                         retry: None,
                     }),
                 });
+                self.note_request_cycle_retry();
             }
             Some(NativeReceipt::Acknowledged { .. }) => (),
             _ => {

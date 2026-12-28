@@ -63,6 +63,7 @@ impl MessageService {
         let sequence = queued.sequence;
         self.insert_queue_indexes(&queued);
         self.pending.insert(sequence, queued.clone());
+        self.observe_watched_acceptance_reply(&queued);
         self.queue.push_back(queued);
         while self.queue.len() > self.retention_messages || self.queued_bytes > self.retention_bytes
         {

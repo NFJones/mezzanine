@@ -432,6 +432,11 @@ impl AgentScheduler {
         self.blocked.values()
     }
 
+    /// Looks up the exact waiting claim, excluding queued reacquisition.
+    pub fn waiting_turn(&self, turn_id: &str) -> Option<&RunningWork> {
+        self.waiting.get(turn_id)
+    }
+
     /// Iterates parent turns waiting for routed or joined dependent work.
     pub fn waiting_turns(&self) -> impl Iterator<Item = &RunningWork> {
         self.waiting.values()

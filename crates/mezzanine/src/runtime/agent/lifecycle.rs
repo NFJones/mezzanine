@@ -876,6 +876,8 @@ impl RuntimeSessionService {
                 scheduler.resume_blocked(id).ok()
             });
             let Some(running) = running else { break };
+            // Dequeuing work can free the capacity a cycle election needs.
+            self.note_request_cycle_retry();
             let Some(turn) = self
                 .agent_turn_ledger()
                 .turns()

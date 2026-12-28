@@ -555,6 +555,10 @@ impl RuntimeSessionService {
         );
         let terminal_task = slot.task.clone();
         self.agent.request_waits.edges.remove(&turn.turn_id);
+        if progress {
+            self.agent.request_waits.cycles.progress(&turn.turn_id);
+        }
+        self.note_request_cycle_topology_change();
         if terminal_outcome && let Some(task) = terminal_task {
             for slots in self.agent.request_waits.recipient_sets_mut() {
                 for slot in slots {

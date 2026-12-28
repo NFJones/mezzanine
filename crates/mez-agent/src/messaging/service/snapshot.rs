@@ -503,6 +503,7 @@ impl MessageService {
             lease_registrations: HashSet::new(),
             native_bindings: Default::default(),
             acceptance_history_through: snapshot.next_sequence - 1,
+            acceptance_reply_watch: HashMap::new(),
             native_recovery_available: false,
             next_sequence: snapshot.next_sequence,
             retention_messages: snapshot.retention_messages,

@@ -50,6 +50,7 @@ impl RuntimeSessionService {
         self.agent
             .agent_scheduler
             .set_queue_limits(max_queued_turns, max_queued_bytes)?;
+        self.note_request_cycle_retry();
         Ok(())
     }
 

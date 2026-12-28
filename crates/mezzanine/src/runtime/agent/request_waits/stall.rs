@@ -28,6 +28,7 @@ impl RuntimeSessionService {
         if let Some(edge) = self.agent.request_waits.edges.get_mut(id) {
             edge.stall_parked_at_ms.get_or_insert(now_ms);
             edge.stall_deferred_epoch = None;
+            self.agent.request_waits.cycles.invalidate();
         }
     }
 
@@ -36,6 +37,7 @@ impl RuntimeSessionService {
     pub(crate) fn note_request_stall_settlement(&mut self) {
         let waits = &mut self.agent.request_waits;
         waits.stall_settlement_epoch = waits.stall_settlement_epoch.wrapping_add(1);
+        waits.cycles.recheck();
     }
 
     /// Lets the actor distinguish a real settlement from a read-only request.
@@ -104,10 +106,15 @@ impl RuntimeSessionService {
         if results.is_empty() {
             return;
         }
+        let incarnation = self
+            .agent_shell_store()
+            .get(&turn.pane_id)
+            .map(|shell| shell.native_message_incarnation.clone());
         let now_ms = super::super::current_unix_millis();
         let messages = self.control.message_service();
         let waits = &mut self.agent.request_waits;
         let mut changed = false;
+        let mut cycle_owner = false;
         for (generation, slots) in &mut waits.recipients {
             let Some(receipt) = waits.requests.receipt(*generation) else {
                 continue;
@@ -116,12 +123,20 @@ impl RuntimeSessionService {
                 if recipient.as_str() != turn.agent_id
                     || slot.outcome.is_some()
                     || !messages.acceptance_recipient_is_current(receipt.proof(), recipient)
-                    || slot.task.as_ref().is_none_or(|task| {
-                        task.turn != turn.turn_id
-                            || task.conversation != turn.conversation_id
-                            || task.started != turn.started_at_unix_seconds
-                    })
                 {
+                    continue;
+                }
+                let matches_turn = |task: &TaskAttempt| {
+                    task.turn == turn.turn_id
+                        && task.conversation == turn.conversation_id
+                        && task.started == turn.started_at_unix_seconds
+                };
+                let stall_owner = slot.task.as_ref().is_some_and(matches_turn);
+                cycle_owner |= slot.delivered_to.as_ref().is_some_and(|delivery| {
+                    matches_turn(&delivery.attempt)
+                        && incarnation.as_ref() == Some(&delivery.incarnation)
+                });
+                if !stall_owner {
                     continue;
                 }
                 for digest in &results {
@@ -138,52 +153,36 @@ impl RuntimeSessionService {
                 }
             }
         }
+        if cycle_owner
+            && waits.cycles.record_output(turn_id, &results)
+            && self.request_cycle_successor(turn_id).is_some()
+        {
+            self.note_request_cycle_topology_change();
+        }
         if changed {
             self.note_request_stall_settlement();
         }
     }
 
-    /// Selects the exact still-parked wait, excluding incomplete siblings and
-    /// independent holds. This does not confer provider admission.
-    fn parked_stall_wait(&self, turn: &AgentTurnRecord, edge: &Edge) -> Option<&ActionResult> {
+    /// Identifies the exact still-parked wait without treating holds as absent
+    /// dependencies. This is graph membership, never provider admission.
+    pub(super) fn parked_explicit_wait(
+        &self,
+        turn: &AgentTurnRecord,
+        edge: &Edge,
+    ) -> Option<&ActionResult> {
         if turn.state != AgentTurnState::Blocked
             || turn.started_at_unix_seconds != edge.started
-            || self.session.lifecycle_state() != crate::runtime::RuntimeLifecycleState::Running
-            || self.message_restore_pending()
-            || self.agent_turn_is_human_paused(&turn.turn_id)
-            || self.budget_activity_inhibits_turn(&turn.turn_id)
-            || self.agent_turn_has_blocked_approval(&turn.turn_id)
-            || self.agent_turn_has_issued_work(&turn.turn_id)
-            || self.parent_has_pending_joined_tasks(&turn.turn_id)
-            || self.message_completion_pending(&turn.turn_id)
-            || self.agent_provider_failure_is_refused(&turn.turn_id)
-            || self.provider_offer_has_completion_progress_owner(&turn.turn_id)
-            || self.persistence.bookkeeping_pending_at(
-                &turn.conversation_id,
-                self.agent_turn_transcript_store(&turn.turn_id).as_ref(),
-            )
-            || self.canonical_message_pending_for_conversation(&turn.conversation_id)
-            || self.owned_child_completion_context_pending(turn)
             || self
-                .ensure_completion_required_gates_ready(&turn.turn_id)
-                .is_err()
-            || !self.agent.agent_scheduler.waiting_turns().any(|work| {
-                work.turn_id == turn.turn_id && work.conversation_id == turn.conversation_id
-            })
+                .agent
+                .agent_scheduler
+                .waiting_turn(&turn.turn_id)
+                .is_none_or(|work| work.conversation_id != turn.conversation_id)
             || self
                 .agent_shell_store()
                 .get(&turn.pane_id)
                 .is_none_or(|shell| shell.session_id != turn.conversation_id)
         {
-            return None;
-        }
-        let slot = self
-            .agent
-            .request_waits
-            .recipients
-            .get(&edge.generation)?
-            .get(edge.recipient)?;
-        if slot.outcome.is_some() || slot.stall_delay == DelayReceipt::Offered {
             return None;
         }
         let execution = self.agent_turn_executions().get(&turn.turn_id)?;
@@ -200,16 +199,64 @@ impl RuntimeSessionService {
         }) {
             return None;
         }
-        if execution.action_results.iter().any(|result| {
-            result.status != ActionStatus::Succeeded && result.action_id != edge.wait_action_id
-        }) {
-            return None;
-        }
         execution.action_results.iter().find(|result| {
             result.action_id == edge.wait_action_id
                 && result.action_type == "wait"
                 && result.status == ActionStatus::Running
         })
+    }
+
+    /// Holds on the original turn that bar a non-authoritative continuation.
+    pub(super) fn explicit_wait_wake_is_eligible(
+        &self,
+        turn: &AgentTurnRecord,
+        edge: &Edge,
+    ) -> bool {
+        self.session.lifecycle_state() == crate::runtime::RuntimeLifecycleState::Running
+            && !self.message_restore_pending()
+            && !self.completion_admission_is_inhibited()
+            && !self.completion_finalization_holds_new_work()
+            && !self.agent_turn_is_human_paused(&turn.turn_id)
+            && !self.budget_activity_inhibits_turn(&turn.turn_id)
+            && !self.agent_turn_has_blocked_approval(&turn.turn_id)
+            && !self.agent_turn_has_issued_work(&turn.turn_id)
+            && !self.parent_has_pending_joined_tasks(&turn.turn_id)
+            && !self.message_completion_pending(&turn.turn_id)
+            && !self.agent_provider_failure_is_refused(&turn.turn_id)
+            && !self.provider_offer_has_completion_progress_owner(&turn.turn_id)
+            && !self.persistence.bookkeeping_pending_at(
+                &turn.conversation_id,
+                self.agent_turn_transcript_store(&turn.turn_id).as_ref(),
+            )
+            && !self.canonical_message_pending_for_conversation(&turn.conversation_id)
+            && !self.owned_child_completion_context_pending(turn)
+            && self
+                .ensure_completion_required_gates_ready(&turn.turn_id)
+                .is_ok()
+            && self
+                .agent_turn_executions()
+                .get(&turn.turn_id)
+                .is_some_and(|execution| {
+                    execution.action_results.iter().all(|result| {
+                        result.status == ActionStatus::Succeeded
+                            || result.action_id == edge.wait_action_id
+                    })
+                })
+    }
+
+    /// Selects a parked wait that can spend its independent stall allowance.
+    fn parked_stall_wait(&self, turn: &AgentTurnRecord, edge: &Edge) -> Option<&ActionResult> {
+        let result = self.parked_explicit_wait(turn, edge)?;
+        let slot = self
+            .agent
+            .request_waits
+            .recipients
+            .get(&edge.generation)?
+            .get(edge.recipient)?;
+        (slot.outcome.is_none()
+            && slot.stall_delay != DelayReceipt::Offered
+            && self.explicit_wait_wake_is_eligible(turn, edge))
+        .then_some(result)
     }
 
     /// Determines whether this edge is eligible for the delay decision. For
@@ -413,6 +460,7 @@ impl RuntimeSessionService {
             changed = true;
         }
         if changed {
+            self.note_request_cycle_topology_change();
             self.start_ready_agent_turns()?;
         }
         Ok(changed)

@@ -214,6 +214,15 @@ impl RuntimeSessionService {
         };
         let identity =
             Self::received_peer_message_presentation_id(&recipient_agent_id, sequence, &envelope);
+        if !self
+            .agent
+            .received_peer_message_presentations
+            .contains_key(&identity)
+        {
+            // New canonical input custody can preempt a ring member even
+            // before the durable receive or ordinary-mail wake is complete.
+            self.note_request_cycle_turn_change(&turn.turn_id);
+        }
         if durable_input.is_some()
             && self
                 .agent

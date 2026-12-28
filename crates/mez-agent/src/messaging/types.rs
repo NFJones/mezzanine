@@ -733,6 +733,8 @@ pub struct MessageService {
     pub(super) native_bindings: HashMap<AgentId, super::service::native_binding::LiveNativeBinding>,
     /// Restored history is not a live acceptance event in this runtime.
     pub(super) acceptance_history_through: MessageSequence,
+    /// Bounded, payload-free observations for one in-flight cycle check.
+    pub(super) acceptance_reply_watch: HashMap<String, super::service::AcceptanceReplyWatch>,
     /// One-use unpublished cold-recovery capability, never serialized.
     pub(super) native_recovery_available: bool,
     /// Stores the ids value for this data structure.

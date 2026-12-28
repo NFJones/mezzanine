@@ -616,6 +616,7 @@ impl AsyncRuntimeSessionActor {
                     trust_slots = Some(slots);
                 }
             }
+            let cycle_pending = self.service.request_cycle_scan_pending();
             let custody_wakeup = self.message_custody_wakeup();
             let envelope = if let Some(envelope) = returned_hook.or_else(|| self.dequeue_request())
             {
@@ -652,6 +653,10 @@ impl AsyncRuntimeSessionActor {
                         self.request_scheduler.requests_since_clipboard_cleanup = 0;
                         // A cleanup is cancellation bookkeeping rather than an actor request.
                         // Re-enter the loop so ingress is checked before another cleanup.
+                        continue;
+                    }
+                    () = tokio::task::yield_now(), if cycle_pending => {
+                        self.publish_request_cycle_offers();
                         continue;
                     }
                 }
@@ -720,6 +725,14 @@ impl AsyncRuntimeSessionActor {
                 Box::pin(self.handle_request(envelope.request)).await
             };
             let _ = self.service.reconcile_human_pauses();
+            if !should_shutdown
+                && !matches!(
+                    envelope.family,
+                    crate::host::async_runtime::AsyncRuntimeRequestFamily::Event
+                )
+            {
+                self.publish_request_cycle_offers();
+            }
             if !should_shutdown
                 && stall_epoch != self.service.request_stall_settlement_epoch()
                 && let Err(error) = self.queue_request_stall_timer_if_needed()

@@ -8,6 +8,8 @@
 //! explicit edge. Restore discards these capabilities rather than replaying work.
 
 mod admission;
+mod cycle;
+mod cycle_walk;
 mod handoff;
 mod stall;
 pub(crate) use admission::RuntimePreparedTrackedMessage;
@@ -107,6 +109,9 @@ enum Outcome {
 struct RecipientState {
     /// Optional locally owned task proven at send acceptance.
     task: Option<TaskAttempt>,
+    /// First exact recipient turn that committed the original delivery. This
+    /// is cycle topology evidence only, never an owned terminal capability.
+    delivered_to: Option<DeliveredTurn>,
     /// First authenticated response or authoritative lifecycle outcome.
     outcome: Option<Outcome>,
     /// Another outstanding request already consumed this same captured task.
@@ -123,6 +128,13 @@ struct RecipientState {
     stall_progress: Vec<[u8; 32]>,
     /// Most recent qualified progress; not a reply or lifecycle result.
     stall_progress_at_ms: u64,
+}
+
+/// Canonical delivery to one precise task and shell binding.
+#[derive(Debug)]
+struct DeliveredTurn {
+    attempt: TaskAttempt,
+    incarnation: mez_agent::messaging::MessageNativeIncarnation,
 }
 
 /// One selected dependency for an exact native waiting task.
@@ -158,6 +170,8 @@ pub(super) struct RuntimeRequestWaits {
     pending: Option<admission::PendingTrackedMessage>,
     /// At most one selected edge per waiting turn; unchanged reparks reuse it.
     edges: BTreeMap<String, Edge>,
+    /// Volatile bounded cycle traversal and recovery receipts.
+    cycles: cycle::Cycles,
     /// Last attempt in the bounded stall sweep, including refused offers.
     stall_sweep_after: Option<String>,
     /// Local generation of events that may clear an independent hold.
@@ -177,6 +191,7 @@ impl Default for RuntimeRequestWaits {
             recipients: BTreeMap::new(),
             pending: None,
             edges: BTreeMap::new(),
+            cycles: cycle::Cycles::default(),
             stall_sweep_after: None,
             stall_settlement_epoch: 0,
             anchors: BTreeMap::new(),
@@ -428,6 +443,7 @@ impl RuntimeSessionService {
             }
             slots.push(RecipientState {
                 task,
+                delivered_to: None,
                 outcome: None,
                 terminal_consumed: false,
                 peer_source: None,
@@ -648,6 +664,7 @@ impl RuntimeSessionService {
         else {
             return Ok(());
         };
+        self.record_request_delivery_turn(turn, &reply, &envelope.id);
         let mut matched = Vec::new();
         for receipt in self.agent.request_waits.requests.receipts() {
             if receipt.origin().agent_id.as_str() != turn.agent_id
@@ -693,6 +710,13 @@ impl RuntimeSessionService {
             .map(|event| event.sequence())
             .ok_or_else(|| super::MezError::invalid_state("matching response commit is missing"))?;
         context.retain_pending_peer_message(event)?;
+        let affects_cycle = self
+            .agent
+            .request_waits
+            .edges
+            .get(&turn.turn_id)
+            .is_some_and(|edge| matched.contains(&(edge.generation, edge.recipient)))
+            && self.request_cycle_successor(&turn.turn_id).is_some();
         for (generation, index) in matched {
             if let Some(slot) = self
                 .agent
@@ -705,7 +729,81 @@ impl RuntimeSessionService {
                 slot.peer_source = Some((turn.turn_id.clone(), event));
             }
         }
+        if affects_cycle {
+            self.note_request_cycle_topology_change();
+        }
         Ok(())
+    }
+
+    /// Binds only the accepted delivery occurrence, not a live agent selector
+    /// or a correlated answer. The caller has committed canonical input to
+    /// this exact turn, inline or through the durable native proof path.
+    fn record_request_delivery_turn(
+        &mut self,
+        turn: &AgentTurnRecord,
+        delivery: &mez_agent::messaging::MessageAcceptanceProof,
+        message_id: &str,
+    ) {
+        if delivery.message_id() != message_id
+            || turn.turn_id.len() + turn.conversation_id.len() > TASK_IDENTITY_BYTES
+        {
+            return;
+        }
+        let Some(shell) = self.agent_shell_store().get(&turn.pane_id) else {
+            return;
+        };
+        if shell.session_id != turn.conversation_id {
+            return;
+        }
+        let incarnation = shell.native_message_incarnation.clone();
+        let target_parked = self
+            .agent
+            .request_waits
+            .edges
+            .get(&turn.turn_id)
+            .is_some_and(|edge| {
+                self.agent_turn_ledger()
+                    .turn(&turn.turn_id)
+                    .is_some_and(|current| self.parked_explicit_wait(current, edge).is_some())
+            });
+        let ledger = self.control.message_service();
+        let waits = &mut self.agent.request_waits;
+        let Some(receipt) = waits.requests.receipts().find(|receipt| {
+            receipt.proof().sequence() == delivery.sequence()
+                && receipt.delivery().message_id == message_id
+        }) else {
+            return;
+        };
+        let Some((index, _)) = receipt.proof().recipients().enumerate().find(|(_, id)| {
+            id.as_str() == turn.agent_id
+                && ledger.acceptance_recipient_is_current(receipt.proof(), id)
+        }) else {
+            return;
+        };
+        if let Some(slot) = waits
+            .recipients
+            .get_mut(&receipt.generation())
+            .and_then(|slots| slots.get_mut(index))
+            && slot.delivered_to.is_none()
+        {
+            slot.delivered_to = Some(DeliveredTurn {
+                attempt: TaskAttempt {
+                    turn: turn.turn_id.clone(),
+                    conversation: turn.conversation_id.clone(),
+                    started: turn.started_at_unix_seconds,
+                },
+                incarnation,
+            });
+            if target_parked
+                && waits.edges.iter().any(|(owner, edge)| {
+                    edge.generation == receipt.generation()
+                        && edge.recipient == index
+                        && self.agent.agent_scheduler.waiting_turn(owner).is_some()
+                })
+            {
+                waits.cycles.invalidate();
+            }
+        }
     }
 
     /// Retains the exact accepted terminal execution before controller work can
@@ -966,6 +1064,7 @@ impl RuntimeSessionService {
                 .receipt(*generation)
                 .is_some()
         });
+        let edge_count = self.agent.request_waits.edges.len();
         self.agent.request_waits.edges.retain(|_, edge| {
             self.agent
                 .request_waits
@@ -973,6 +1072,9 @@ impl RuntimeSessionService {
                 .receipt(edge.generation)
                 .is_some()
         });
+        if self.agent.request_waits.edges.len() != edge_count {
+            self.note_request_cycle_topology_change();
+        }
         let ended = self
             .agent
             .request_waits
@@ -990,8 +1092,12 @@ impl RuntimeSessionService {
             })
             .cloned()
             .collect::<Vec<_>>();
+        if !ended.is_empty() {
+            self.note_request_cycle_topology_change();
+        }
         for turn in ended {
             self.agent.request_waits.edges.remove(&turn);
+            self.agent.request_waits.cycles.retire(&turn);
         }
         self.agent.request_waits.anchors.retain(|generation, _| {
             self.agent
@@ -1151,6 +1257,9 @@ impl RuntimeSessionService {
         for generation in generations {
             self.release_request_sources(generation);
         }
+        self.control
+            .message_service_mut()
+            .clear_acceptance_reply_watch();
         self.agent.request_waits = RuntimeRequestWaits::default();
         Ok(())
     }
@@ -1244,7 +1353,11 @@ impl RuntimeSessionService {
     /// Revokes a terminal task's subscription without erasing conversation-owned
     /// accepted request receipts or allowing a later task to inherit its edge.
     pub(super) fn retire_request_wait_edge(&mut self, turn: &str) {
-        self.agent.request_waits.edges.remove(turn);
+        if self.agent.request_waits.edges.remove(turn).is_some() {
+            self.note_request_cycle_topology_change();
+        }
+        self.agent.request_waits.cycles.retire(turn);
+        self.note_request_cycle_retry();
         self.refresh_budget_drain_transition_notices();
     }
 

@@ -454,6 +454,7 @@ impl RuntimeSessionService {
         }
         self.append_action_result_context_if_absent(&turn.turn_id, &settled_wait)?;
         self.agent.agent_scheduler = scheduler;
+        self.note_request_cycle_turn_change(&turn.turn_id);
         if let Some(execution) = self.agent_turn_executions_mut().get_mut(&turn.turn_id) {
             if let Some(wait) = execution
                 .action_results

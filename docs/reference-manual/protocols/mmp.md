@@ -1721,4 +1721,14 @@ and terminal outcomes precedence. Changed, nonempty committed results of the
 exact captured owned task can renew the interval; ACKs, status, unchanged reads,
 unrelated work, and reparking cannot. A delay is not a reply or a failure:
 the original request remains selectable and a late reply can still arrive.
-There is no automatic retry, task restart, or cycle detector.
+There is no automatic retry or task restart.
+
+Separately, if two or more native turns are parked on tracked requests that
+were canonically delivered to one another's exact turns, the runtime can elect
+one eligible original turn and resume it with `dependency_cycle` without waiting
+for the stall deadline. The receipt asks the turn to reassess; it is not a reply,
+does not consume the request, and discloses no private peer work. Genuine
+outcomes, pending canonical work and existing holds retain precedence. Reparking
+or changing only request IDs does not earn another cycle continuation. This
+detects explicit local cycles, not arbitrary missing answers or universal
+deadlocks, and does not restore a workflow after restart.

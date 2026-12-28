@@ -321,6 +321,9 @@ impl AsyncRuntimeSessionActor {
                 .runtime_event_global_reconciliation_skipped
                 .saturating_add(1);
         }
+        if stall_settlement {
+            self.service.note_request_stall_settlement();
+        }
         registry_persistence_queued = registry_persistence_queued
             || side_effects_include_registry_persistence(&batch_side_effects);
         report.side_effects = report.side_effects.saturating_add(batch_side_effects.len());
@@ -356,9 +359,6 @@ impl AsyncRuntimeSessionActor {
             })?;
             report.side_effects = report.side_effects.saturating_add(1);
         }
-        if stall_settlement {
-            self.service.note_request_stall_settlement();
-        }
         if stall_settlement || peer_delivery_fired {
             match self.queue_request_stall_timer_if_needed() {
                 Ok(true) => report.side_effects = report.side_effects.saturating_add(1),
@@ -367,6 +367,11 @@ impl AsyncRuntimeSessionActor {
                     eprintln!("mez: could not schedule retained tracked wait check: {error}")
                 }
             }
+        }
+        if !provisional_progress_batch {
+            report.side_effects = report
+                .side_effects
+                .saturating_add(self.publish_request_cycle_offers());
         }
         // Even an empty batch can create its first display obligation. Publish
         // only a watch wake after all mandatory work; the timer worker's typed
@@ -1721,6 +1726,42 @@ impl AsyncRuntimeSessionActor {
         }
         self.queue_runtime_side_effects(transition.side_effects)?;
         Ok(queued)
+    }
+
+    /// Advances one bounded slice without making local recovery a prerequisite
+    /// for an already-applied event or unrelated actor ingress.
+    pub(super) fn advance_request_cycle_work(&mut self) -> bool {
+        match self
+            .service
+            .advance_request_cycle_scan(crate::runtime::current_unix_millis())
+        {
+            Ok(offered) => offered,
+            Err(error) => {
+                eprintln!("mez: tracked wait cycle reconciliation failed: {error}");
+                false
+            }
+        }
+    }
+
+    /// Publishes newly ready offers without failing unrelated ingress on
+    /// backpressure. The committed dispatcher retains refused provider sources.
+    pub(super) fn publish_request_cycle_offers(&mut self) -> usize {
+        if !self.advance_request_cycle_work() {
+            return 0;
+        }
+        match self
+            .pending_provider_dispatch_side_effects()
+            .and_then(|effects| {
+                let count = effects.len();
+                self.admit_committed_side_effects(effects)?;
+                Ok(count)
+            }) {
+            Ok(count) => count,
+            Err(error) => {
+                eprintln!("mez: could not publish tracked wait cycle offers: {error}");
+                0
+            }
+        }
     }
 
     /// Rearms tracked waits after a park or a hold clears, without scanning

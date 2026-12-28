@@ -219,7 +219,11 @@ provider schema may omit from a particular turn:
   After 120 seconds without qualified progress, an explicit tracked wait may
   resume once for the unchanged state with `answer_delayed`. This settles only
   the wait control, not the request, and does not bypass live work or other
-  holds. See [native request-bound waits](mmp.md#native-request-bound-waits).
+  holds. A proven local cycle of explicitly parked tracked waits can instead
+  offer one eligible original turn `dependency_cycle` without waiting for that
+  deadline. Neither result is a dependency or progress witness. Reassess or
+  continue authorized independent work; do not automatically resend or replay.
+  See [native request-bound waits](mmp.md#native-request-bound-waits).
 - `list_agents`: optional `agent_type` of `primary` (the default), `subagent`,
   `internal`, or `all`; optional nullable `scope` of `project` (the default) or
   `session`.

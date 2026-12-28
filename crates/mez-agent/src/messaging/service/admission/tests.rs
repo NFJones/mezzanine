@@ -185,6 +185,62 @@ fn original_is_invisible_until_qualified_storage_commit_is_adopted_once() {
         "storage adoption must install one canonical source for custody and dedup"
     );
 }
+
+/// Only publication of an authenticated reverse send signals an in-flight
+/// cycle check. A copied correlation ID from another sender, physical storage
+/// completion without adoption, and duplicate adoption cannot signal it.
+#[test]
+fn cycle_reply_watch_signals_only_on_exact_publication() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut service = MessageService::default();
+    let sender = service.register_agent(None, None, "sender", vec![]);
+    let target = service.register_agent(None, None, "target", vec![]);
+    let other = service.register_agent(None, None, "other", vec![]);
+    let (_, proof) = service
+        .accept_at_with_scope_and_proof(
+            &sender.agent_id,
+            mail(&sender, &target.agent_id, "request"),
+            MessageScope::Session,
+            1,
+            4096,
+        )
+        .unwrap();
+    let signal = Arc::new(AtomicBool::new(false));
+    assert!(service.watch_acceptance_reply(&proof, &target.agent_id, &signal));
+    let mut unrelated = mail(&other, &sender.agent_id, "unrelated");
+    unrelated.correlation_id = Some("request".into());
+    service
+        .accept_at_with_scope(&other.agent_id, unrelated, MessageScope::Session, 2)
+        .unwrap();
+    assert!(!signal.load(Ordering::Relaxed));
+
+    let mut reply = mail(&target, &sender.agent_id, "reply");
+    reply.correlation_id = Some("request".into());
+    let ticket = service
+        .prepare_acceptance(
+            &target.agent_id,
+            reply,
+            MessageScope::Session,
+            3,
+            4096,
+            None,
+        )
+        .unwrap();
+    let write = service.begin_acceptance_write(&ticket).unwrap();
+    let MessageAcceptanceWriteOutcome::Committed(committed) = write.persist(&mut Store {
+        calls: 0,
+        uncertain: false,
+    }) else {
+        panic!("store should commit")
+    };
+    assert!(!signal.load(Ordering::Relaxed));
+    service.publish_acceptance(&committed).unwrap();
+    assert!(signal.swap(false, Ordering::Relaxed));
+    service.publish_acceptance(&committed).unwrap();
+    assert!(!signal.load(Ordering::Relaxed));
+}
+
 /// A slow storage operation cannot monopolize recipient progress. An existing
 /// original remains receivable/acknowledgeable, and a tail subscription created
 /// while a new original is unpublished must not skip that later publication.

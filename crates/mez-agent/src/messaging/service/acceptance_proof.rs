@@ -9,6 +9,16 @@
 //! APIs neither allocate subscriptions nor acknowledge or offer any mail.
 
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// One selected reverse route, bounded by the caller's live graph.
+#[derive(Debug)]
+pub(in crate::messaging) struct AcceptanceReplyWatch {
+    sequence: MessageSequence,
+    sender: (AgentId, MessageSequence),
+    recipient: (AgentId, MessageSequence),
+    changed: Arc<AtomicBool>,
+}
 
 /// Trusted headroom reserved for one fresh tracked acceptance transaction.
 /// This is local resource policy, never a model, wire, or snapshot field.
@@ -297,6 +307,86 @@ impl MessageService {
         now_ms: u64,
         qualifies: impl Fn(&Envelope) -> bool,
     ) -> bool {
+        self.pending_acceptance_send_matches(request, recipient, now_ms, |row| {
+            row.envelope
+                .resident()
+                .is_ok_and(|envelope| qualifies(&envelope))
+        })
+    }
+
+    /// Checks for an authenticated pending `send` using acceptance metadata
+    /// alone. This can defer a diagnostic before hydration, but cannot prove
+    /// canonical delivery, dependency settlement, or authority to wake.
+    pub fn has_pending_acceptance_send(
+        &self,
+        request: &MessageAcceptanceProof,
+        recipient: &AgentId,
+        now_ms: u64,
+    ) -> bool {
+        self.pending_acceptance_send_matches(request, recipient, now_ms, |_| true)
+    }
+
+    /// Watches a selected request during one bounded, possibly multi-slice
+    /// validation. Publication signals only an authenticated reverse send;
+    /// the caller still checks pending custody when installing the watch.
+    pub fn watch_acceptance_reply(
+        &mut self,
+        request: &MessageAcceptanceProof,
+        recipient: &AgentId,
+        changed: &Arc<AtomicBool>,
+    ) -> bool {
+        const MAX_WATCHED_REQUESTS: usize = 4096;
+        if !self.acceptance_sender_is_current(request)
+            || !self.acceptance_recipient_is_current(request, recipient)
+            || self.acceptance_reply_watch.len() >= MAX_WATCHED_REQUESTS
+            || self
+                .acceptance_reply_watch
+                .contains_key(request.message_id())
+        {
+            return false;
+        }
+        let Some(recipient) = request.recipients.iter().find(|(id, _)| id == recipient) else {
+            return false;
+        };
+        self.acceptance_reply_watch.insert(
+            request.message_id.clone(),
+            AcceptanceReplyWatch {
+                sequence: request.sequence,
+                sender: request.sender.clone(),
+                recipient: recipient.clone(),
+                changed: changed.clone(),
+            },
+        );
+        true
+    }
+
+    /// Releases the single local validation's observations; no message custody
+    /// or request outcome is affected.
+    pub fn clear_acceptance_reply_watch(&mut self) {
+        self.acceptance_reply_watch.clear();
+    }
+
+    /// Signals actual publication, never reservation or duplicate adoption.
+    pub(super) fn observe_watched_acceptance_reply(&self, row: &QueuedEnvelope) {
+        if row.envelope.message_type == "send"
+            && let Some(id) = row.envelope.correlation_id.as_deref()
+            && let Some(watch) = self.acceptance_reply_watch.get(id)
+            && row.sequence > watch.sequence
+            && row.envelope.sender.agent_id == watch.recipient.0
+            && row.sender_registered_after_sequence == Some(watch.recipient.1)
+            && row.recipient_bindings.contains(&watch.sender)
+        {
+            watch.changed.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn pending_acceptance_send_matches(
+        &self,
+        request: &MessageAcceptanceProof,
+        recipient: &AgentId,
+        now_ms: u64,
+        qualifies: impl Fn(&QueuedEnvelope) -> bool,
+    ) -> bool {
         if !self.acceptance_sender_is_current(request) {
             return false;
         }
@@ -329,10 +419,7 @@ impl MessageService {
                         &row.recipient_bindings,
                         row.envelope.correlation_id.as_deref(),
                     )
-                    && row
-                        .envelope
-                        .resident()
-                        .is_ok_and(|envelope| qualifies(&envelope))
+                    && qualifies(row)
             })
     }
 

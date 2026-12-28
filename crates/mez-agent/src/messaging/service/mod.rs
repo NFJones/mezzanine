@@ -74,6 +74,7 @@ pub use admission::{
     decode_message_acceptance_metadata, decode_message_acceptance_metadata_evidence,
 };
 mod discovery;
+pub(super) use acceptance_proof::AcceptanceReplyWatch;
 pub use acceptance_proof::{MessageAcceptanceProof, MessageAcceptanceReservation};
 pub(super) mod native_binding;
 pub use native_binding::{MessageNativeIncarnation, MessageNativeOwner, MessageNativeRegistration};
@@ -190,6 +191,7 @@ impl MessageService {
             lease_registrations: HashSet::new(),
             native_bindings: HashMap::new(),
             acceptance_history_through: 0,
+            acceptance_reply_watch: HashMap::new(),
             native_recovery_available: false,
             ids: IdFactory::default(),
             registered: HashMap::new(),
