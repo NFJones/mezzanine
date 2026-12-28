@@ -211,6 +211,15 @@ separately from snapshots. Use `/resume` to select a saved conversation,
 pane for a copied conversation branch. After a restart, an active turn that
 cannot be reconnected is marked interrupted rather than silently resumed.
 
+The staged root-session budget tests distinguish exhaustion from Stop. Numeric
+exhaustion holds new autonomous work for the original root while issued results,
+accounting, and required cleanup can still settle. A root is quiescent only
+after those obligations are proved settled. Independent roots and human
+terminal controls remain available. A sufficient policy revision clears only
+the numeric hold; it does not restart interrupted work or replay effects. See
+[Providers and models](../agent/providers-and-models.md) for the staged report
+and the limits of this coverage. Production session budgets are not enabled.
+
 Ordinary presentation output can be visible before its log write is acknowledged.
 If that write fails, the running session keeps the accepted output and can refuse
 to rebuild the pane, resume the saved conversation, or fork it from incomplete

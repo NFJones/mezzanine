@@ -3394,6 +3394,65 @@ pub(in crate::host::async_runtime) use tests::budget_receipts::{
     queue_independent_title, settle_independent_title_in_fixture,
 };
 
+/// Drives the original concrete provider monitor while the fixture services
+/// actor ingress. Successful return includes the worker's unmodified event.
+#[cfg(test)]
+pub(in crate::host::async_runtime) async fn monitor_budget_dispatch_for_fixture(
+    handle: AsyncRuntimeSessionHandle,
+    dispatch: RuntimeAgentProviderDispatch,
+    mut cancel: tokio::sync::watch::Receiver<bool>,
+) -> Result<Option<RuntimeEvent>> {
+    let agent = AgentId::opaque(dispatch.turn.agent_id.clone()).unwrap();
+    let turn = dispatch.turn.turn_id.clone();
+    let drains = ProviderObservationDrains::default();
+    let result = tokio::select! {
+        biased;
+        _ = cancel.wait_for(|cancelled| *cancelled) => Ok(None),
+        result = monitor_runtime_agent_provider_dispatch(
+            handle.clone(),
+            agent,
+            turn,
+            dispatch,
+            drains.clone(),
+        ) => result,
+    };
+    let pending: Vec<_> = drains.lock().unwrap().values().cloned().collect();
+    for drain in pending {
+        drain.abort.abort();
+        drain.completed.observe().await;
+        flush_pending_provider_observations(&handle, &drain.pending).await?;
+    }
+    result.map(|result| result.map(|(event, _)| event))
+}
+
+/// Runs and joins the exact issued native shell. The fixture controls when
+/// its original result reaches the serialized actor. Progress presentation
+/// stays local so actor request pumping cannot interrupt the owned join.
+#[cfg(test)]
+pub(in crate::host::async_runtime) async fn join_budget_shell_for_fixture(
+    dispatch: RuntimeNativeShellDispatch,
+) -> Result<RuntimeNativeShellOutcome> {
+    let owner = NativeWorkerOwner::register(&dispatch)
+        .ok_or_else(|| MezError::invalid_state("original native shell already owned"))?;
+    let (progress, _receiver) = watch::channel(None);
+    let result = async {
+        owner
+            .start(
+                dispatch,
+                progress,
+                crate::runtime::execute_native_shell_dispatch_with_progress,
+            )
+            .await?;
+        owner.join().await
+    }
+    .await;
+    if let Err(error) = result {
+        owner.retire("fixture native worker failed").await?;
+        return Err(error);
+    }
+    owner.take_completed().await
+}
+
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use tests::incomplete::prepare_audited_sibling;
 

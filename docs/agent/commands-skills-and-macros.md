@@ -129,6 +129,12 @@ also starts fresh and clears the view; it does not undo file changes. See
 [Context and continuity](context-and-continuity.md) for retention, archives,
 context documents, and the difference between history and persistent memory.
 
+`/session-budget` is not available in ordinary sessions. Internal budget tests
+exercise durable policy revisions, not a released slash command. In that staged
+path, a revision permits ordinary reacquisition only when both dimensions allow
+work. It does not clear Pause, supply approval, undo Stop, or reset usage. Human
+terminal and lifecycle controls remain separate from the autonomous hold.
+
 Input accepted while `/compact` is running is held for the original
 conversation. If compaction fails, that failure is reported separately from
 the held prompt’s submission status. A prompt waiting for a submit hook or a

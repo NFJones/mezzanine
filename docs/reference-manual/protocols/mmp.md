@@ -1662,6 +1662,13 @@ Approved inline sends reserve their original completion owner before acceptance;
 later publication or scheduler-start cleanup retains that original result
 instead of making the consumed approval available for replay.
 
+Under staged root-budget inhibition, an authenticated correlated reply can
+settle its original native wait while new autonomous claims remain held. A
+policy revision is not a reply, permission grant, or instruction to resend.
+Once both dimensions allow work, the original continuation still needs ordinary
+reacquisition and must satisfy all other gates. This does not change the MMP
+envelope or enable session budgets in production.
+
 MAAP `send_message.expect_reply` and `wait.for_message`/`from_agent` are native
 conversation controls, not new MMP envelope fields. Tracking freezes the actual
 accepted recipient registrations and optional exact owned task at send time.

@@ -11,6 +11,8 @@
 use super::*;
 use crate::host::async_runtime::actor::coalesce::async_runtime_current_unix_millis;
 
+mod integrated_budget;
+
 /// An exact owned terminal outcome may arrive while the original parent owns
 /// an actual native command result. It must neither settle that Running action
 /// nor admit a concurrent provider. The real native callback completes first;

@@ -94,6 +94,13 @@ If you pause an answer before an action is issued, explicit Resume cancels the
 old unissued candidate and lets the parent reevaluate the same task under current
 policy. It preserves the original child await and never replays accepted work.
 
+In staged root-budget tests, a descendant's settled usage can exhaust the
+original root without cancelling its joins or tracked waits. Exact results can
+settle once during exhaustion, but settlement is not permission to run again.
+Only when both budget dimensions permit work can the ordinary scheduler reoffer
+an eligible original continuation. Pause, approval, trust and outstanding
+dependencies still apply. This does not enable budgets in ordinary sessions.
+
 While a provider response waits on joined children, Mez retains its original
 spawn source independently of the latest response slot. A later response cannot
 silently replace the original action or transfer it into a new conversation.
