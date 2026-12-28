@@ -1191,9 +1191,17 @@ impl RuntimeSessionService {
         generation: u64,
         now_ms: u64,
     ) -> RuntimeTransition {
-        if timer_active || !self.has_pending_peer_messages(now_ms) {
+        if timer_active {
             return RuntimeTransition::default();
         }
+        if !self.has_pending_peer_messages(now_ms) {
+            return RuntimeTransition::default();
+        }
+        Self::schedule_peer_message_delivery_timer(generation)
+    }
+
+    /// Builds the shared delivery timer for an independently qualified obligation.
+    pub(crate) fn schedule_peer_message_delivery_timer(generation: u64) -> RuntimeTransition {
         RuntimeTransition {
             applied: false,
             side_effects: vec![RuntimeSideEffect::ScheduleTimer {
@@ -1228,22 +1236,20 @@ impl RuntimeSessionService {
         self.reconcile_committed_runtime_peer_messages()?;
         let _ = self.flush_received_peer_message_presentations();
         let handed_off = self.handoff_runtime_message_delivery_outcomes()?;
-        let side_effects = if self.has_pending_peer_messages(now_ms) {
-            vec![RuntimeSideEffect::ScheduleTimer {
-                key: RuntimeTimerKey::new(
-                    RuntimeTimerKind::PeerMessageDelivery,
-                    "peer-message-delivery",
-                    generation,
-                ),
-                delay_ms: PEER_MESSAGE_DELIVERY_INTERVAL_MS,
-            }]
+        if committed > 0 || terminal > 0 || handed_off > 0 {
+            self.note_request_stall_settlement();
+        }
+        let reassessed = self.reassess_stalled_requests(now_ms)?;
+        // Ordinary mail retains its existing committed timer admission. The
+        // actor rearms a stall-only check separately, without making that
+        // optional schedule part of the already-applied delivery callback.
+        let mut transition = if self.has_pending_peer_messages(now_ms) {
+            Self::schedule_peer_message_delivery_timer(generation)
         } else {
-            Vec::new()
+            RuntimeTransition::default()
         };
-        Ok(RuntimeTransition {
-            applied: committed > 0 || terminal > 0 || handed_off > 0,
-            side_effects,
-        })
+        transition.applied = committed > 0 || terminal > 0 || handed_off > 0 || reassessed;
+        Ok(transition)
     }
 
     /// Runs the execute running message actions for turn operation for this subsystem.

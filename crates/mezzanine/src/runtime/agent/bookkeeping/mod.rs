@@ -1024,6 +1024,8 @@ impl RuntimeSessionService {
             {
                 return self.block_bookkeeping_after_error(candidate, error);
             }
+            // There is no append callback to reopen deferred checks here.
+            self.note_request_stall_settlement();
             return Ok(true);
         }
         let store = candidate.read.store.clone();
@@ -1368,6 +1370,37 @@ impl RuntimeSessionService {
             );
         }
         result.map_err(crate::error::MezError::from)
+    }
+
+    /// Installs an empty projection behind the normal checked bookkeeping fence.
+    #[cfg(test)]
+    pub(crate) fn queue_empty_bookkeeping_candidate_for_tests(
+        &mut self,
+        turn: &AgentTurnRecord,
+    ) -> Result<()> {
+        let store = self
+            .agent_turn_transcript_store(&turn.turn_id)
+            .ok_or_else(|| MezError::invalid_state("test turn has no original transcript store"))?;
+        let read = self.capture_bookkeeping_transcript_read(store, turn)?;
+        self.persistence
+            .queue_bookkeeping_candidate(RuntimeBookkeepingCandidate {
+                generation: 0,
+                checked_source: None,
+                turn: turn.clone(),
+                read,
+                persistence_key: (turn.conversation_id.clone(), turn.turn_id.clone()),
+                entries: Vec::new(),
+                append_proposal: None,
+                terminal_append_required: false,
+                ordinary_mcp_append: false,
+                detached_native_diagnostic: false,
+                awaiting_terminal_append: false,
+                directory: None,
+                blocked: false,
+                failure: None,
+                publication_failure: None,
+            });
+        Ok(())
     }
 
     /// Captures the current transcript owner and pending receipts for checked bookkeeping.

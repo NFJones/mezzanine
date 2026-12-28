@@ -11,6 +11,7 @@ mod memory_retirement;
 mod partial_send;
 mod protocol;
 mod retention;
+mod stall;
 mod storage;
 mod terminal;
 

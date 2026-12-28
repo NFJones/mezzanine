@@ -216,6 +216,10 @@ provider schema may omit from a particular turn:
   non-empty correlation id of at most 256 characters; the runtime defaults it
   to the current turn id.
 - `wait`: optional nullable `for_message` selects a prior accepted tracked send in this conversation. Optional `from_agent` selects one frozen recipient and is required for fanout; self selection is invalid. Unrelated mail may resume inference without consuming the explicit edge. Matching authenticated replies or exact captured owned-task terminal results can settle it; nonowned retirement yields opaque unavailability only. Context precedes fair wake admission, and neither outcome nor tracking authorizes resending or restarting work.
+  After 120 seconds without qualified progress, an explicit tracked wait may
+  resume once for the unchanged state with `answer_delayed`. This settles only
+  the wait control, not the request, and does not bypass live work or other
+  holds. See [native request-bound waits](mmp.md#native-request-bound-waits).
 - `list_agents`: optional `agent_type` of `primary` (the default), `subagent`,
   `internal`, or `all`; optional nullable `scope` of `project` (the default) or
   `session`.

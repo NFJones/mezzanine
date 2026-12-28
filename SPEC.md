@@ -22572,8 +22572,26 @@ worker-returned content and numeric event high-water alone grant no proof.
 Dependency generation allocation is not progress: only a matching committed
 response or once-consumed exact task terminal result can supply a content-free
 progress witness. Unavailability, ACKs, heartbeats, arbitrary status and new
-request IDs MUST NOT do so. No stall timer, cycle detector, automatic resend or
-automatic task restart is implied by request tracking.
+request IDs MUST NOT do so.
+
+An explicitly selected wait MAY receive one same-turn `answer_delayed`
+continuation after 120 seconds of unchanged relevant activity, measured from
+actual parking or subsequent qualified progress, whichever is later. The
+local check MUST give genuine matching outcomes and pending canonical custody
+precedence. Live qualified work defers to its existing settlement or deadline;
+independent holds and ordinary fair scheduler admission still apply. Qualified
+activity is a newly committed nonempty, changed non-messaging result on the
+captured owned task, or authoritative settlement of that exact task. Result
+fingerprints are private bounded evidence; nonowned work exposes only coarse
+local availability. IDs, unchanged reads, unrelated work and repark alone MUST
+NOT renew an allowance.
+
+The bounded delay receipt MUST be retained before attempting reacquisition.
+It settles only the wait control, with neither dependency satisfaction nor a
+progress witness. Backpressure or context faults MUST NOT discard the receipt
+or override a matching reply. The original request remains selectable and can
+still receive a genuine late reply. No automatic resend, task restart, cycle
+detection, or periodic inference is authorized. Plain waits are unchanged.
 
 An authoritative **local owned-child unexpected terminal occurrence** MUST
 also permit the exact owning parent's peer wait to resume. Eligibility MUST

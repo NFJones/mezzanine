@@ -235,11 +235,25 @@ impl AsyncRuntimeSessionActor {
         let mut registry_persistence_queued = false;
         let mut registry_persistence_required = false;
         let mut global_reconciliation_required = false;
+        let mut stall_settlement = false;
+        let mut peer_delivery_fired = false;
         for event in batch.prioritized_events() {
+            peer_delivery_fired |= matches!(&event, RuntimeEvent::Timer(timer)
+                if timer.key.kind == RuntimeTimerKind::PeerMessageDelivery
+                    && self.timers.peer_message_delivery.as_ref() == Some(&timer.key));
             let event_requires_registry_persistence =
                 runtime_event_requires_registry_persistence(&event);
             let event_requires_global_reconciliation =
                 runtime_event_requires_global_reconciliation(&event);
+            let may_clear_stall_hold = event_requires_global_reconciliation
+                && !matches!(&event, RuntimeEvent::Timer(timer)
+                    if matches!(timer.key.kind,
+                        RuntimeTimerKind::PeerMessageDelivery
+                            | RuntimeTimerKind::CursorBlink
+                            | RuntimeTimerKind::StatusRefresh
+                            | RuntimeTimerKind::ProviderPoll
+                            | RuntimeTimerKind::ResizeDebounce
+                            | RuntimeTimerKind::SynchronizedOutput));
             let resumed = if matches!(&event, RuntimeEvent::Timer(timer)
                 if timer.key.kind == RuntimeTimerKind::IdleCleanup
                     && self.timers.idle_cleanup.as_ref() == Some(&timer.key))
@@ -258,6 +272,7 @@ impl AsyncRuntimeSessionActor {
                     registry_persistence_required || event_requires_registry_persistence;
                 global_reconciliation_required =
                     global_reconciliation_required || event_requires_global_reconciliation;
+                stall_settlement |= may_clear_stall_hold;
                 report.applied = report.applied.saturating_add(1);
             }
             registry_persistence_queued = registry_persistence_queued
@@ -340,6 +355,18 @@ impl AsyncRuntimeSessionActor {
                 runtime_event_queue_error_after_service_drain(error, report.applied)
             })?;
             report.side_effects = report.side_effects.saturating_add(1);
+        }
+        if stall_settlement {
+            self.service.note_request_stall_settlement();
+        }
+        if stall_settlement || peer_delivery_fired {
+            match self.queue_request_stall_timer_if_needed() {
+                Ok(true) => report.side_effects = report.side_effects.saturating_add(1),
+                Ok(false) => {}
+                Err(error) => {
+                    eprintln!("mez: could not schedule retained tracked wait check: {error}")
+                }
+            }
         }
         // Even an empty batch can create its first display obligation. Publish
         // only a watch wake after all mandatory work; the timer worker's typed
@@ -938,9 +965,14 @@ impl AsyncRuntimeSessionActor {
                     return Ok(RuntimeTransition::default());
                 }
                 self.timers.peer_message_delivery = None;
+                let generation = self.timers.next_peer_message_delivery_generation;
                 let transition = self
                     .service
-                    .apply_peer_message_delivery_timer(timer.now_ms, timer.key.generation)?;
+                    .apply_peer_message_delivery_timer(timer.now_ms, generation)?;
+                if !transition.side_effects.is_empty() {
+                    self.timers.next_peer_message_delivery_generation =
+                        generation.saturating_add(1);
+                }
                 if transition.applied {
                     self.notify_message_delivery();
                 } else {
@@ -1689,6 +1721,28 @@ impl AsyncRuntimeSessionActor {
         }
         self.queue_runtime_side_effects(transition.side_effects)?;
         Ok(queued)
+    }
+
+    /// Rearms tracked waits after a park or a hold clears, without scanning
+    /// ordinary mail on actor ingress that did not change messaging custody.
+    pub(super) fn queue_request_stall_timer_if_needed(&mut self) -> Result<bool> {
+        if self.timers.peer_message_delivery.is_some() || !self.service.has_request_stall_recheck()
+        {
+            return Ok(false);
+        }
+        let generation = self.timers.next_peer_message_delivery_generation;
+        let transition =
+            crate::runtime::RuntimeSessionService::schedule_peer_message_delivery_timer(generation);
+        match self.queue_runtime_side_effects(transition.side_effects) {
+            Ok(()) => {
+                self.timers.next_peer_message_delivery_generation = generation.saturating_add(1);
+                Ok(true)
+            }
+            // No timer was accepted. The original edge still owns the check,
+            // and lane drain progress can retry without replaying ingress.
+            Err(error) if super::queue::is_side_effect_queue_full_error(&error) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// Runs the provider dispatch is already queued operation for this subsystem.

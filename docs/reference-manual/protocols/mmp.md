@@ -1712,4 +1712,13 @@ the protected request reference remains until an accepted response from a real
 dispatch that included it. Failed commits retain source and defer admission.
 Restore drops same-runtime request authority rather than reconstructing it from
 history. Plain waits retain their ordinary-mail and existing unexpected-owned-
-failure rules. No retry, task restart, stall timer or cycle detector is implied.
+failure rules.
+
+An explicit tracked wait can resume the original turn with `answer_delayed`
+after 120 seconds without qualified progress, subject to existing holds and
+fair scheduling. The local check defers to live work and gives genuine replies
+and terminal outcomes precedence. Changed, nonempty committed results of the
+exact captured owned task can renew the interval; ACKs, status, unchanged reads,
+unrelated work, and reparking cannot. A delay is not a reply or a failure:
+the original request remains selectable and a late reply can still arrive.
+There is no automatic retry, task restart, or cycle detector.

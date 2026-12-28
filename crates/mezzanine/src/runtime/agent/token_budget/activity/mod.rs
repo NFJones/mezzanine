@@ -653,6 +653,7 @@ impl RuntimeSessionService {
         state.pane = Some(work.turn.pane_id.clone());
         let crossing = budgets.completion_crossings.get(&root);
         let was_exhausted = crossing.is_some() || state.exhausted();
+        let was_operationally_inhibited = state.operationally_inhibited();
         let mut policy_advanced = false;
         let mut adopted = false;
         match observed {
@@ -694,6 +695,12 @@ impl RuntimeSessionService {
         let exhausted = budgets.completion_crossings.contains_key(&root) || state.exhausted();
         let release_observed =
             was_exhausted && policy_advanced && !exhausted && !state.operationally_inhibited();
+        if (was_exhausted || was_operationally_inhibited)
+            && !exhausted
+            && !state.operationally_inhibited()
+        {
+            self.note_request_stall_settlement();
+        }
         let turns = self
             .agent_turn_ledger()
             .turns()

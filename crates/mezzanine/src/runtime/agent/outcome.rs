@@ -774,22 +774,25 @@ impl RuntimeSessionService {
             })
             .collect::<BTreeMap<_, _>>();
         let mut touched_groups = Vec::new();
+        let mut stall_progress = Vec::new();
         for (result, execution_group) in results.iter().zip(execution_groups) {
             if let Some(group) = execution_group.as_ref()
                 && !touched_groups.contains(group)
             {
                 touched_groups.push(group.clone());
             }
-            committed = committed.saturating_add(
-                match execution_group.as_ref() {
-                    Some(group) => context.commit_settled_action_results_in_group(
-                        std::slice::from_ref(result),
-                        group.clone(),
-                    ),
-                    None => context.commit_settled_action_results(std::slice::from_ref(result)),
-                }
-                .map_err(|error| MezError::invalid_state(error.to_string()))?,
-            );
+            let added = match execution_group.as_ref() {
+                Some(group) => context.commit_settled_action_results_in_group(
+                    std::slice::from_ref(result),
+                    group.clone(),
+                ),
+                None => context.commit_settled_action_results(std::slice::from_ref(result)),
+            }
+            .map_err(|error| MezError::invalid_state(error.to_string()))?;
+            committed = committed.saturating_add(added);
+            if added != 0 {
+                stall_progress.push(result);
+            }
             if let Some(content) = mez_agent::mcp_server_search_result_for_action_result(result) {
                 let label = format!(
                     "{}{}",
@@ -871,6 +874,7 @@ impl RuntimeSessionService {
         }
         self.agent_turn_contexts_mut()
             .insert(turn_id.to_string(), context);
+        self.record_request_stall_progress(turn_id, &stall_progress);
         Ok(committed)
     }
 

@@ -9,6 +9,7 @@
 
 mod admission;
 mod handoff;
+mod stall;
 pub(crate) use admission::RuntimePreparedTrackedMessage;
 
 use sha2::{Digest, Sha256};
@@ -116,6 +117,12 @@ struct RecipientState {
     handoff_source: Option<(String, mez_agent::ContextEventSequence)>,
     /// Fixed-size digest of the privately staged canonical handoff content.
     handoff_digest: Option<[u8; 32]>,
+    /// Delay receipt for the current progress epoch of this accepted recipient.
+    stall_delay: stall::DelayReceipt,
+    /// Recent private fingerprints of newly committed useful results.
+    stall_progress: Vec<[u8; 32]>,
+    /// Most recent qualified progress; not a reply or lifecycle result.
+    stall_progress_at_ms: u64,
 }
 
 /// One selected dependency for an exact native waiting task.
@@ -131,6 +138,10 @@ struct Edge {
     wait_action_id: String,
     /// Original qualified root, never inferred from a later binding or reply.
     budget_root: Option<super::token_budget::activity::RootKey>,
+    /// First actual park on this selection, distinct from the active-time clock.
+    stall_parked_at_ms: Option<u64>,
+    /// Settlement epoch in which this edge was last found held.
+    stall_deferred_epoch: Option<u64>,
 }
 
 /// Same-runtime owner, cleared on restore and original conversation retirement.
@@ -147,6 +158,10 @@ pub(super) struct RuntimeRequestWaits {
     pending: Option<admission::PendingTrackedMessage>,
     /// At most one selected edge per waiting turn; unchanged reparks reuse it.
     edges: BTreeMap<String, Edge>,
+    /// Last attempt in the bounded stall sweep, including refused offers.
+    stall_sweep_after: Option<String>,
+    /// Local generation of events that may clear an independent hold.
+    stall_settlement_epoch: u64,
     /// Fixed-size process evidence charged to reserved receipt overhead.
     anchors: BTreeMap<u64, ParentAnchor>,
     /// Fixed-size immutable native intent identity for safe partial-effect retry.
@@ -162,6 +177,8 @@ impl Default for RuntimeRequestWaits {
             recipients: BTreeMap::new(),
             pending: None,
             edges: BTreeMap::new(),
+            stall_sweep_after: None,
+            stall_settlement_epoch: 0,
             anchors: BTreeMap::new(),
             fingerprints: BTreeMap::new(),
         }
@@ -416,6 +433,9 @@ impl RuntimeSessionService {
                 peer_source: None,
                 handoff_source: None,
                 handoff_digest: None,
+                stall_delay: stall::DelayReceipt::Unchecked,
+                stall_progress: Vec::new(),
+                stall_progress_at_ms: 0,
             });
         }
         let anchor = self.capture_request_parent_anchor(turn);
@@ -532,6 +552,8 @@ impl RuntimeSessionService {
                         started: turn.started_at_unix_seconds,
                         wait_action_id: action.id.clone(),
                         budget_root,
+                        stall_parked_at_ms: None,
+                        stall_deferred_epoch: None,
                     },
                 );
             } else if let Some(result) = execution

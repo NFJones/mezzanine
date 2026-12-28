@@ -713,12 +713,19 @@ impl AsyncRuntimeSessionActor {
                     envelope.request,
                     AsyncRuntimeRequest::AcknowledgeMessageFanout { .. }
                 );
+            let stall_epoch = self.service.request_stall_settlement_epoch();
             let should_shutdown = if message_request {
                 self.dispatch_message_request(envelope.request)
             } else {
                 Box::pin(self.handle_request(envelope.request)).await
             };
             let _ = self.service.reconcile_human_pauses();
+            if !should_shutdown
+                && stall_epoch != self.service.request_stall_settlement_epoch()
+                && let Err(error) = self.queue_request_stall_timer_if_needed()
+            {
+                eprintln!("mez: could not schedule retained tracked wait check: {error}");
+            }
             self.side_effect_routes
                 .reconcile_retained_hook_launch(|owner| {
                     !should_shutdown && self.service.retained_prompt_hook_owner_is_current(owner)

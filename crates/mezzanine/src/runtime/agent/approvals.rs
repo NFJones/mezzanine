@@ -2022,7 +2022,7 @@ impl RuntimeSessionService {
                         execution.final_turn,
                     );
                     self.adopt_completion_canonical_transition(&turn, &expected, &execution)?;
-                    self.agent.blocked_agent_approval_refs.remove(approval_id);
+                    self.retire_stall_approval_hold(approval_id);
                     if execution.action_results[result_index].is_terminal() {
                         self.append_action_result_context_if_absent(
                             &turn.turn_id,
@@ -2064,7 +2064,7 @@ impl RuntimeSessionService {
                 // Own the authoritative result before any subsequent fallible
                 // publication or continuation. Cleanup must never recover the
                 // old Blocked slot after an irreversible native acceptance.
-                self.agent.blocked_agent_approval_refs.remove(approval_id);
+                self.retire_stall_approval_hold(approval_id);
                 execution.terminal_state = runtime_agent_turn_state_from_action_results(
                     &execution.action_results,
                     execution.final_turn,
@@ -2109,6 +2109,19 @@ impl RuntimeSessionService {
         self.finish_approved_action_execution(&turn, execution, approval_id, result_index)
     }
 
+    /// Retires one exact approval owner. A repeated decision or an absent
+    /// reference does not reopen deferred peer-wait checks.
+    fn retire_stall_approval_hold(&mut self, approval_id: &str) {
+        if self
+            .agent
+            .blocked_agent_approval_refs
+            .remove(approval_id)
+            .is_some()
+        {
+            self.note_request_stall_settlement();
+        }
+    }
+
     /// Common approval settlement, after the original effect has been issued.
     pub(super) fn finish_approved_action_execution(
         &mut self,
@@ -2117,7 +2130,7 @@ impl RuntimeSessionService {
         approval_id: &str,
         result_index: usize,
     ) -> Result<Option<usize>> {
-        self.agent.blocked_agent_approval_refs.remove(approval_id);
+        self.retire_stall_approval_hold(approval_id);
         if self.agent_provider_failure_is_refused(&turn.turn_id) {
             return Ok(Some(1));
         }
@@ -2440,7 +2453,7 @@ impl RuntimeSessionService {
                     for id in cancelled_prompts {
                         self.integration.blocked_approvals_mut().cancel_pending(&id);
                     }
-                    self.agent.blocked_agent_approval_refs.remove(approval_id);
+                    self.retire_stall_approval_hold(approval_id);
                     let mut deferred_rule = deferred_rule;
                     match audit {
                         Err(error) => {
@@ -2484,7 +2497,7 @@ impl RuntimeSessionService {
                     self.persist_runtime_agent_turn_execution_transcript(&turn, &execution)?;
                 self.emit_subagent_task_result_for_execution(&turn, &execution)?;
                 let _ = self.agent.agent_scheduler.cancel(&turn.turn_id);
-                self.agent.blocked_agent_approval_refs.remove(approval_id);
+                self.retire_stall_approval_hold(approval_id);
                 self.append_agent_error_text_to_terminal_buffer(
                     &turn.pane_id,
                     &format!(
@@ -2544,7 +2557,7 @@ impl RuntimeSessionService {
                     &execution.action_results,
                     execution.final_turn,
                 );
-                self.agent.blocked_agent_approval_refs.remove(approval_id);
+                self.retire_stall_approval_hold(approval_id);
                 self.append_agent_status_text_to_terminal_buffer(
                     &turn.pane_id,
                     &format!(

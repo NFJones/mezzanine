@@ -90,6 +90,8 @@ fn request_bound_wire_ttl_retires_tracking_after_ack_and_handoff_window() {
         assert_eq!(service.tracked_message_request_usage().0.0, 2);
         if selected {
             wait(&mut service, &parent, &finite.message_id, None);
+            // Keep the independent stall deadline outside the wire TTL sweep.
+            service.set_request_stall_park_time_for_test(&parent.turn_id, expiry + 600_001);
         } else {
             execute(
                 &mut service,

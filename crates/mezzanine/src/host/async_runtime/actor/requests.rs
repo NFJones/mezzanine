@@ -4057,6 +4057,7 @@ impl AsyncRuntimeSessionActor {
                         session.session_id == work.candidate.turn.conversation_id
                     })
                     && !self.service.pane_is_closing(&work.candidate.turn.pane_id);
+                let stall_epoch = self.service.request_stall_settlement_epoch();
                 let result = self.service.complete_bookkeeping_candidate(work, history);
                 if result.as_ref().is_ok_and(|applied| *applied) {
                     let _ = self.service.start_ready_agent_turns();
@@ -4081,6 +4082,11 @@ impl AsyncRuntimeSessionActor {
                             r#"{{"kind":"peer_receive_settlement_wake_failed","error_kind":"{:?}"}}"#,
                             error.kind(),
                         ));
+                    }
+                    if stall_epoch != self.service.request_stall_settlement_epoch()
+                        && let Err(error) = self.queue_request_stall_timer_if_needed()
+                    {
+                        eprintln!("mez: could not schedule retained tracked wait check: {error}");
                     }
                 }
                 if result.is_err() {

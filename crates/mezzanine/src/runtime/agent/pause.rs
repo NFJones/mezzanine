@@ -123,6 +123,7 @@ impl RuntimeSessionService {
                 // the canonical execution and needs no provider capacity.
                 self.agent.agent_scheduler.set_human_paused(turn_id, false);
                 self.agent.human_pauses.remove(&target.pane_id);
+                self.note_request_stall_settlement();
                 self.recover_retained_completion_settlement(turn_id)?;
                 return Ok(true);
             }
@@ -139,6 +140,7 @@ impl RuntimeSessionService {
                 // over its already-frozen request/context.
                 self.agent.agent_scheduler.set_human_paused(turn_id, false);
                 self.agent.human_pauses.remove(&target.pane_id);
+                self.note_request_stall_settlement();
                 return Ok(true);
             }
             // Stage fallible fair admission while human inhibition is still
@@ -294,6 +296,7 @@ impl RuntimeSessionService {
             }
         }
         self.agent.human_pauses.remove(&target.pane_id);
+        self.note_request_stall_settlement();
         if let Some(turn_id) = resumed_provider {
             self.resume_agent_turn_deadline(&turn_id, super::current_unix_millis())?;
             self.admit_completion_provider_continuation(&turn_id)?;
@@ -341,25 +344,27 @@ impl RuntimeSessionService {
             .any(|pause| pause.target.turn_id.as_deref() == Some(turn))
     }
 
-    /// Checks issued owners only; pending native dispatch markers are not effects.
+    /// Checks exact issued turn owners; pending dispatch markers are not effects.
+    pub(super) fn agent_turn_has_issued_work(&self, turn: &str) -> bool {
+        (self.agent.claimed_agent_provider_tasks.contains_key(turn)
+            && !self.budget_provider_claim_is_quiescent(turn))
+            || (self.agent.pending_agent_provider_persistence.contains(turn)
+                && !self.budget_persistence_claim_is_quiescent(turn))
+            || !self.agent_worker_attempts_for_turn(turn).is_empty()
+            || self
+                .running_shell_transaction_targets_for_turn(turn)
+                .iter()
+                .any(|(marker, _)| !self.native_shell_marker_has_worker_owner(marker))
+            || self
+                .integration
+                .pending_program_hook_continuations()
+                .iter()
+                .any(|work| work.turn_id == turn)
+    }
+
+    /// Checks issued work on the paused turn or its pane.
     fn human_pause_has_issued_work(&self, pane: &str, turn: Option<&str>) -> bool {
-        let turn_work = turn.is_some_and(|turn| {
-            (self.agent.claimed_agent_provider_tasks.contains_key(turn)
-                && !self.budget_provider_claim_is_quiescent(turn))
-                || (self.agent.pending_agent_provider_persistence.contains(turn)
-                    && !self.budget_persistence_claim_is_quiescent(turn))
-                || !self.agent_worker_attempts_for_turn(turn).is_empty()
-                || self
-                    .running_shell_transaction_targets_for_turn(turn)
-                    .iter()
-                    .any(|(marker, _)| !self.native_shell_marker_has_worker_owner(marker))
-                || self
-                    .integration
-                    .pending_program_hook_continuations()
-                    .iter()
-                    .any(|work| work.turn_id == turn)
-        });
-        turn_work
+        turn.is_some_and(|turn| self.agent_turn_has_issued_work(turn))
             || self
                 .agent
                 .claimed_agent_compaction_tasks

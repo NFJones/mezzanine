@@ -352,7 +352,9 @@ impl RuntimeSessionService {
                 self.agent_turn_ledger_mut()
                     .finish_turn(turn_id, AgentTurnState::Blocked)?;
                 if waiting_for_peer_message {
-                    self.park_agent_turn_deadline(turn_id, current_unix_millis());
+                    let now_ms = current_unix_millis();
+                    self.park_agent_turn_deadline(turn_id, now_ms);
+                    self.record_request_stall_park(turn_id, now_ms);
                 }
                 self.joined_coordination_response_parked(turn_id);
                 self.reconcile_active_turn_sleep_inhibition();

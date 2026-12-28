@@ -118,6 +118,9 @@ impl AsyncRuntimeSessionActor {
             self.queue_steering_presentation_retry_idle_wake();
             let _ = self.queue_pending_deferred_agent_command_side_effects();
             self.source_refill_cursor = (self.source_refill_cursor + 1) % 4;
+            // Optional enrollment must not replace effects already taken by
+            // this drain. The tracked edge remains the owner on refusal.
+            let _ = self.queue_request_stall_timer_if_needed();
         }
         self.metrics.runtime_side_effects_drained = self
             .metrics
