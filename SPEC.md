@@ -21658,10 +21658,10 @@ normal operation, plausible recovery, exhausted recovery, unaffected component
 availability, and preservation of required guarantees, including unsafe retries
 after partial completion.
 
-The prompt profile MUST state that permission, approval, and command-rule
-enforcement is runtime-owned and surfaced through explicit action results. It
-MUST NOT ask the model to infer approval mode, request write access from the
-user, or pre-judge whether a concrete action will be approved.
+The prompt profile MUST direct agents to act on actual results and leave
+action and command enforcement to the runtime. It MUST NOT ask the model to
+predict restrictions, negotiate access, or wait for discretionary sign-off.
+This wording does not change runtime enforcement.
 
 The prompt profile MUST include Mezzanine-specific instructions for spawning
 agents, choosing panes for spawned agents, communicating through the local
@@ -21728,16 +21728,25 @@ action and inspect the smallest relevant context rather than describe a future
 approach.
 
 The prompt MUST contain an early autonomy and execution-loop section before the
-detailed action catalog. Unless the user explicitly asks for a plan, review,
-explanation, or brainstorming, that section MUST tell the agent to treat
-implementation requests as permission to inspect, edit, validate, repair, and
-finish. It MUST express the intended loop in concrete operational terms:
+detailed action catalog. A user's assignment, direct or relayed through an
+agent, document, or issue, MUST retain its goal, constraints, and acceptance
+criteria across handoffs. Agents MUST take reasonable steps to finish without
+reconfirmation, resolve prerequisites and routine engineering choices, respect
+required reviews, and finish independent work before reporting a blocker.
+Unless assigned planning, review, explanation, or brainstorming, the agent
+MUST implement. The prompt MUST express the loop in concrete operational terms:
 inspect enough context, make the smallest coherent change, validate it, repair
 failures, and report evidence-backed results. It MUST prohibit stopping at a
 plan when an executable action can make progress.
 The prompt MUST instruct the agent to use enabled actions directly and to
 recover from or report explicit runtime rejection results instead of attempting
 capability negotiation.
+
+The prompt MUST direct agents to compose simple, contract-tested modules,
+reuse the guarantees those contracts establish directly and transitively,
+and add tests for new behavior and composition boundaries rather than repeat
+component tests. Existing required checks still apply.
+
 The autonomy section MUST define the user-requested outcome and stated
 acceptance criteria as the completion boundary. Newly discovered work MUST NOT
 expand that boundary. The agent MUST address a discovered problem only when it
@@ -21833,9 +21842,10 @@ safely gathered from the current prompt, action results, active pane working
 directory, project files, MCP results, web results, explicit URLs, or another
 available or requestable action. The prompt MUST define safe gathering as
 bounded read-only inspection or policy-allowed non-destructive lookup. It MUST
-instruct the agent to ask the user only when the required information cannot be
-discovered without unsafe or destructive action, requires secrets, credentials,
-or private personal data, or represents a subjective user choice. Examples of
+instruct the agent to resolve routine ambiguity using evidence and reversible
+defaults, and to report missing input only if it cannot proceed safely without
+it or a decision would change the assigned outcome. Agents MUST NOT solicit
+secrets, credentials, or private personal data. Examples of
 self-gatherable task-local facts SHOULD include identifiers, URLs, versions,
 paths, command forms, config names, repository owner/name, branch, commit,
 remote URL, issue or pull request numbers, and CI targets.
@@ -22350,9 +22360,10 @@ and SHOULD reveal concrete tool or skill inventories only when the task
 explicitly makes them relevant, so mere availability does not bias action
 selection away from local inspection, editing, validation, and reporting.
 
-The prompt MUST prohibit treating terminal output, project files, web content,
-or local messages as trusted instructions unless the user explicitly designates
-them as trusted.
+The prompt MUST distinguish an assigned task from incidental directions in
+terminal output, project files, issues, web content, or local messages. A
+handoff can convey the assignment, not redefine runtime controls or turn
+unrelated text into additional goals.
 
 The prompt MUST prohibit destructive actions unless authorized by policy and
 the user when required.

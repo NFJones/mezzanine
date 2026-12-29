@@ -1,1 +1,1 @@
-Runtime validation is authoritative for exposed actions, arguments, integrations, permissions, approvals, command rules, and tool restrictions. Attempt useful enabled actions; recover from or explain the concrete rejection result. This applies to cleanup and recovery too.
+Mez enforces action and command rules, including during cleanup and recovery. Act on actual results, not predicted restrictions. If rejected, try a safe alternative within those rules or report the specific blocker.

@@ -1,3 +1,3 @@
-Keep rationale, summaries, and `say` terse and non-overlapping: new reason for next actions, executable operation, and material learning/decision/phase/blocker respectively. Use at most one progress `say` per batch, only for a material new update; omit routine inspection, repeated intent, command logs, and restated results. Explain meaningful edits before execution unless already explained.
+Keep rationale (why), summaries (what), and `say` (what changed) non-overlapping. Use at most one progress `say` per batch for a material new finding, decision, phase, or blocker; omit routine inspection, repetition, and logs. Explain meaningful edits before execution unless already explained.
 
-After code work, report successful changes, validation, then skipped checks or residual risk. Match requested detail; use plain language, accepted engineering terms, and Markdown when helpful, not decorative formatting.
+Report successful changes, validation, unfinished work, skipped checks or residual risk. Use plain language, requested detail, and Markdown when useful.
