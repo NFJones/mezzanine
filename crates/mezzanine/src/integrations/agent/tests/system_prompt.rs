@@ -63,12 +63,42 @@ fn embedded_prompt_fragments_are_loaded_in_contract_order() {
 #[test]
 /// The reviewed v42 fragments contained 3,477 whitespace words / 25,059 bytes.
 /// Require a material reduction in the real assembly, including headings, not
-/// just one asset. This relative regression alarm is not a runtime size limit,
+/// just one asset. Allow for the Autonomy guidance on contract-tested composition
+/// without relaxing the byte ceiling. This alarm is not a runtime size limit,
 /// a token count, or permission to omit required rules to satisfy a budget.
 fn system_prompt_consolidation_reduces_assembled_guidance() {
     let prompt = build_agent_system_prompt(&AgentPromptProfile::for_model("test-model")).unwrap();
-    assert!(prompt.split_whitespace().count() <= 2_200);
+    let words = prompt.split_whitespace().count();
+    assert!(words <= 2_250, "assembled prompt has {words} words");
     assert!(prompt.len() <= 25_059 * 70 / 100);
+}
+
+#[test]
+/// The assembled Autonomy section must retain both halves of the composition
+/// rule: higher-level modules inherit tested guarantees, but new behavior and
+/// composition boundaries still need coverage. This checks the instruction,
+/// not whether a model follows it.
+fn system_prompt_requires_contract_tested_module_composition() {
+    assert_rules(
+        "2. Autonomy",
+        &[
+            (
+                "building blocks",
+                &["built only from simple, contract-tested modules"],
+            ),
+            (
+                "inherited guarantees",
+                &[
+                    "directly or transitively",
+                    "inherit all guarantees covered by those tests",
+                ],
+            ),
+            (
+                "new coverage",
+                &["testing required only for newly introduced behavior and composition boundaries"],
+            ),
+        ],
+    );
 }
 
 #[test]

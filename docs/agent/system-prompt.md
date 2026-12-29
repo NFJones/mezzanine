@@ -10,6 +10,11 @@ protect its required instructions; configured model input limits govern requests
 
 ## Compact built-in profile
 
+Autonomy directs agents to build complex behavior from simple, contract-tested
+modules. Composition inherits the guarantees established by those tests, directly
+or transitively; add coverage for new behavior and for composition boundaries
+rather than retesting guarantees already covered by the component contracts.
+
 Profile v46 distinguishes delegated engineering decisions from real external
 blockers, and technical review from discretionary sign-off. It permits
 delegation only on explicit user request or under active policy, not on the
