@@ -6,7 +6,6 @@ authors.workspace = true
 categories.workspace = true
 description = "Inert control wire contracts: framing, strict request parsing, initialize encoding, and visible-event notifications"
 documentation.workspace = true
-homepage.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true

@@ -6,7 +6,6 @@ authors.workspace = true
 categories.workspace = true
 description = "Terminal parsing, state, history, width, and protocol engine for Mezzanine"
 documentation.workspace = true
-homepage.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true

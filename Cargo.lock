@@ -2838,9 +2838,7 @@ version = "0.5.1"
 dependencies = [
  "libc",
  "mez-agent",
- "mez-http",
  "reqwest",
- "secrecy",
  "serde_json",
  "tokio",
 ]

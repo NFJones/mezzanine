@@ -855,25 +855,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "mez-http"
-version = "0.5.1"
-dependencies = [
- "mez-agent",
- "reqwest",
- "secrecy",
- "serde_json",
- "tokio",
-]
-
-[[package]]
 name = "mez-mcp-transport"
 version = "0.5.1"
 dependencies = [
  "libc",
  "mez-agent",
- "mez-http",
  "reqwest",
- "secrecy",
  "serde_json",
  "tokio",
 ]

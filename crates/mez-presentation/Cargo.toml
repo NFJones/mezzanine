@@ -6,7 +6,6 @@ authors.workspace = true
 categories.workspace = true
 description = "Pure terminal and agent presentation calculations for Mezzanine"
 documentation.workspace = true
-homepage.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true

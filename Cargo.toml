@@ -35,7 +35,6 @@ authors = ["Neil F Jones"]
 categories = ["command-line-utilities", "development-tools"]
 documentation = "https://github.com/NFJones/mezzanine#readme"
 edition = "2024"
-homepage = "https://github.com/NFJones/mezzanine"
 license = "Apache-2.0"
 repository = "https://github.com/NFJones/mezzanine"
 rust-version = "1.95"

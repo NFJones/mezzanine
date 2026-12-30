@@ -6,7 +6,6 @@ authors.workspace = true
 categories.workspace = true
 description = "Inert terminal style, cell, and output-mode view codecs for Mezzanine"
 documentation.workspace = true
-homepage.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
